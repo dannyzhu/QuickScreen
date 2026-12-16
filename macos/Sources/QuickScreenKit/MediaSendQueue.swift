@@ -1,0 +1,195 @@
+import Foundation
+
+/// Bounded, strictly-ordered media send queue preventing unbounded unstructured `Task`
+/// spawning under network backpressure.
+///
+/// Capacities:
+/// - Video: max 8 frames (drops oldest non-CSD frame when full and requests `FORCE_IDR`)
+/// - Audio: max 32 packets (drops oldest packet when full)
+public final class MediaSendQueue: @unchecked Sendable {
+    public struct Stats: Sendable, Equatable {
+        public let droppedVideoFrames: Int
+        public let droppedAudioPackets: Int
+    }
+
+    private enum QueueItem: Sendable {
+        case video(EncodedVideoFrame)
+        case audio(EncodedAudioPacket)
+    }
+
+    public let maxVideoFrames: Int
+    public let maxAudioPackets: Int
+
+    private let transport: any CastTransporting
+    private let onVideoFrameDropped: @Sendable () -> Void
+
+    private let lock = NSLock()
+    private var generation: UInt64 = 0
+    private var videoQueue: [EncodedVideoFrame] = []
+    private var audioQueue: [EncodedAudioPacket] = []
+    private var isDraining = false
+    private var drainTask: Task<Void, Never>?
+    private var droppedVideoFrames = 0
+    private var droppedAudioPackets = 0
+    private var isClosed = false
+
+    public init(
+        transport: any CastTransporting,
+        maxVideoFrames: Int = 8,
+        maxAudioPackets: Int = 32,
+        onVideoFrameDropped: @escaping @Sendable () -> Void = {}
+    ) {
+        self.transport = transport
+        self.maxVideoFrames = max(1, maxVideoFrames)
+        self.maxAudioPackets = max(1, maxAudioPackets)
+        self.onVideoFrameDropped = onVideoFrameDropped
+    }
+
+    public var stats: Stats {
+        lock.withLock {
+            Stats(droppedVideoFrames: droppedVideoFrames, droppedAudioPackets: droppedAudioPackets)
+        }
+    }
+
+    public func enqueueVideo(_ frame: EncodedVideoFrame) {
+        var didDrop = false
+        var shouldStartDrain = false
+        var activeGen: UInt64 = 0
+
+        lock.withLock {
+            guard !isClosed else { return }
+            if videoQueue.count >= maxVideoFrames {
+                // Preserve codec config (SPS/PPS/VPS) if possible when evicting oldest frame
+                if let dropIdx = videoQueue.firstIndex(where: { !$0.isCodecConfig }) {
+                    videoQueue.remove(at: dropIdx)
+                } else {
+                    videoQueue.removeFirst()
+                }
+                droppedVideoFrames += 1
+                didDrop = true
+            }
+            videoQueue.append(frame)
+            if !isDraining {
+                isDraining = true
+                shouldStartDrain = true
+                activeGen = generation
+            }
+        }
+
+        if didDrop {
+            onVideoFrameDropped()
+        }
+        if shouldStartDrain {
+            startDrainLoop(generation: activeGen)
+        }
+    }
+
+    public func enqueueAudio(_ packet: EncodedAudioPacket) {
+        var shouldStartDrain = false
+        var activeGen: UInt64 = 0
+
+        lock.withLock {
+            guard !isClosed else { return }
+            if audioQueue.count >= maxAudioPackets {
+                audioQueue.removeFirst()
+                droppedAudioPackets += 1
+            }
+            audioQueue.append(packet)
+            if !isDraining {
+                isDraining = true
+                shouldStartDrain = true
+                activeGen = generation
+            }
+        }
+
+        if shouldStartDrain {
+            startDrainLoop(generation: activeGen)
+        }
+    }
+
+    /// Flushes all pending audio packets immediately without dropping queued video frames.
+    public func clearPendingAudio() {
+        lock.withLock {
+            audioQueue.removeAll(keepingCapacity: true)
+        }
+    }
+
+    /// Flushes all pending frames/packets and advances generation so in-flight items are discarded.
+    public func reset(resetStats: Bool = false) {
+        let taskToCancel: Task<Void, Never>? = lock.withLock {
+            generation &+= 1
+            videoQueue.removeAll(keepingCapacity: true)
+            audioQueue.removeAll(keepingCapacity: true)
+            isDraining = false
+            isClosed = false
+            if resetStats {
+                droppedVideoFrames = 0
+                droppedAudioPackets = 0
+            }
+            let prev = drainTask
+            drainTask = nil
+            return prev
+        }
+        taskToCancel?.cancel()
+    }
+
+    /// Permanently closes the queue and cancels any active drain task.
+    public func close() {
+        let taskToCancel: Task<Void, Never>? = lock.withLock {
+            generation &+= 1
+            isClosed = true
+            videoQueue.removeAll()
+            audioQueue.removeAll()
+            isDraining = false
+            let prev = drainTask
+            drainTask = nil
+            return prev
+        }
+        taskToCancel?.cancel()
+    }
+
+    private func startDrainLoop(generation expectedGen: UInt64) {
+        let task = Task(priority: .userInitiated) { [weak self] in
+            guard let self else { return }
+            while !Task.isCancelled {
+                let nextItem: QueueItem? = self.lock.withLock {
+                    guard self.generation == expectedGen, !self.isClosed else {
+                        self.isDraining = false
+                        self.drainTask = nil
+                        return nil
+                    }
+                    // Prioritize audio packets (small, latency sensitive) while keeping FIFO per stream
+                    if !self.audioQueue.isEmpty {
+                        return .audio(self.audioQueue.removeFirst())
+                    }
+                    if !self.videoQueue.isEmpty {
+                        return .video(self.videoQueue.removeFirst())
+                    }
+                    self.isDraining = false
+                    self.drainTask = nil
+                    return nil
+                }
+
+                guard let item = nextItem else { return }
+                switch item {
+                case .video(let frame):
+                    await self.transport.sendVideoFrame(frame)
+                case .audio(let packet):
+                    await self.transport.sendAudioPacket(packet)
+                }
+            }
+        }
+
+        lock.withLock {
+            if generation == expectedGen && isDraining {
+                drainTask = task
+            } else {
+                task.cancel()
+            }
+        }
+    }
+
+    deinit {
+        close()
+    }
+}

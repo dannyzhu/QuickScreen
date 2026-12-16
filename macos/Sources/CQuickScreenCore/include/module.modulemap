@@ -1,0 +1,4 @@
+module CQuickScreenCore {
+    umbrella header "CQuickScreenCore.h"
+    export *
+}

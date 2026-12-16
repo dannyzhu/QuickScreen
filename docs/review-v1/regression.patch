@@ -1,0 +1,111 @@
+--- a/macos/Tests/CoreBridgeTests/RustCoreFFIIntegrationTests.swift
++++ b/macos/Tests/CoreBridgeTests/RustCoreFFIIntegrationTests.swift
+@@ -239,3 +239,60 @@
+         lock.withLock { stored }
+     }
+ }
++
++extension RustCoreFFIIntegrationTests {
++    func testReviewLastWins() async throws {
++        let receiver = try RustCoreLoopbackReceiver(
++            bindIP: "127.0.0.1", pin: nil, preemptionPolicy: .lastWins)
++        defer { receiver.stop() }
++        let a = RustCoreCastTransport()
++        let b = RustCoreCastTransport()
++        let tv = DiscoveredDevice(
++            id: "test", roomName: "test", host: "127.0.0.1", port: receiver.tcpPort)
++        let preempted = expectation(description: "First desktop notified that B took over")
++        let req = CastHandshakeRequest(
++            clientID: "first", clientName: "A", desiredMode: .mirror, width: 1920, height: 1080,
++            fps: 60, audioEnabled: false)
++        let req2 = CastHandshakeRequest(
++            clientID: "second", clientName: "B", desiredMode: .mirror, width: 1920, height: 1080,
++            fps: 60, audioEnabled: false)
++        guard
++            case .welcome = try await a.connect(
++                device: tv, request: req,
++                eventHandler: { event in
++                    print("A event", event)
++                    if case .preempted = event { preempted.fulfill() }
++                })
++        else { return XCTFail("A failed") }
++        guard
++            case .welcome = try await b.connect(
++                device: tv, request: req2, eventHandler: { event in print("B event", event) })
++        else { return XCTFail("B failed") }
++        await fulfillment(of: [preempted], timeout: 2)
++        await a.disconnect(reason: .userDisconnect)
++        await b.disconnect(reason: .userDisconnect)
++    }
++    func testReviewFirstLocked() async throws {
++        let receiver = try RustCoreLoopbackReceiver(
++            bindIP: "127.0.0.1", pin: nil, preemptionPolicy: .firstLocked)
++        defer { receiver.stop() }
++        let a = RustCoreCastTransport()
++        let b = RustCoreCastTransport()
++        let tv = DiscoveredDevice(
++            id: "test", roomName: "test", host: "127.0.0.1", port: receiver.tcpPort)
++        let req = CastHandshakeRequest(
++            clientID: "first", clientName: "A", desiredMode: .mirror, width: 1920, height: 1080,
++            fps: 60, audioEnabled: false)
++        guard case .welcome = try await a.connect(device: tv, request: req, eventHandler: { _ in })
++        else { return XCTFail("A failed") }
++        let requestB = CastHandshakeRequest(
++            clientID: "second", clientName: "B", desiredMode: .mirror, width: 1920, height: 1080,
++            fps: 60, audioEnabled: false)
++        let outcome = try await b.connect(device: tv, request: requestB, eventHandler: { _ in })
++        print("LOCKED outcome", outcome)
++        await a.disconnect(reason: .userDisconnect)
++        guard case .rejected(let code, _) = outcome, code == "BUSY_LOCKED" else {
++            return XCTFail("Expected busy")
++        }
++    }
++}
+--- a/macos/Tests/QuickScreenKitTests/CastControllerTests.swift
++++ b/macos/Tests/QuickScreenKitTests/CastControllerTests.swift
+@@ -47,6 +47,7 @@
+     var startedTargets: [(target: RecordedTarget, width: Int, height: Int, fps: Int, codec: VideoCodec, hasFallbackAudio: Bool)] = []
+     var windowClosedHandlers: [UInt32: @Sendable () -> Void] = [:]
+     var fallbackAudioHandlers: [(@Sendable (EncodedAudioPacket) -> Void)?] = []
++    var failNextStart = false
+     var keyFrameRequestCount = 0
+     var stopCount = 0
+ 
+@@ -59,6 +60,7 @@
+         onFrame: @escaping @Sendable (EncodedVideoFrame) -> Void,
+         onFallbackAudioPacket: (@Sendable (EncodedAudioPacket) -> Void)?
+     ) async throws {
++        if failNextStart { throw TransportError.connectionLost }
+         fallbackAudioHandlers.append(onFallbackAudioPacket)
+         switch target {
+         case .display(let id):
+@@ -625,3 +627,29 @@
+         XCTAssertEqual(transport.sentAudioPackets.count, 1)
+     }
+ }
++
++extension CastControllerTests {
++    func testReviewFailureOnInitialCapture() async {
++        let (controller, display, capture, _, transport) = makeController()
++        capture.failNextStart = true
++        await controller.connect(to: sampleTV)
++        print(
++            "INITIAL", controller.isCasting, display.activeDisplay != nil,
++            transport.disconnectReasons.count)
++        XCTAssertNil(display.activeDisplay)
++        XCTAssertEqual(transport.disconnectReasons.count, 1)
++    }
++    func testReviewFailureOnSwitchCapture() async {
++        let (controller, _, capture, audio, transport) = makeController()
++        controller.selectedMode = .mirror
++        await controller.connect(to: sampleTV)
++        await controller.selectShareableWindow(sampleWindows[0])
++        capture.failNextStart = true
++        await controller.switchMode(to: .appWindow)
++        print(
++            "SWITCH", controller.selectedMode, controller.isCasting, audio.startScopes,
++            audio.isRunning, capture.stopCount, transport.disconnectReasons.count)
++        XCTAssertFalse(controller.isCasting)
++        XCTAssertFalse(audio.isRunning)
++    }
++}

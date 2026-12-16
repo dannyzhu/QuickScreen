@@ -1,0 +1,1189 @@
+import XCTest
+@testable import QuickScreenKit
+
+private final class SpyVirtualDisplayManager: VirtualDisplayManaging, @unchecked Sendable {
+    var createdCalls: [(deviceID: String, name: String, preset: VirtualDisplayPreset)] = []
+    var updatedPresets: [VirtualDisplayPreset] = []
+    var destroyCount = 0
+    var activeDisplay: VirtualDisplayHandle?
+
+    func createDisplay(forDeviceID deviceID: String, name: String, preset: VirtualDisplayPreset) throws -> VirtualDisplayHandle {
+        createdCalls.append((deviceID, name, preset))
+        let handle = VirtualDisplayHandle(
+            displayID: 9001,
+            serialNumber: 0x12345678,
+            deviceID: deviceID,
+            preset: preset
+        )
+        activeDisplay = handle
+        return handle
+    }
+
+    func updatePreset(_ preset: VirtualDisplayPreset) throws {
+        updatedPresets.append(preset)
+        if let current = activeDisplay {
+            activeDisplay = VirtualDisplayHandle(
+                displayID: current.displayID,
+                serialNumber: current.serialNumber,
+                deviceID: current.deviceID,
+                preset: preset
+            )
+        }
+    }
+
+    func destroyDisplay() {
+        destroyCount += 1
+        activeDisplay = nil
+    }
+}
+
+private final class SpyScreenCapturer: ScreenCapturing, @unchecked Sendable {
+    enum RecordedTarget: Equatable {
+        case display(UInt32)
+        case window(UInt32)
+    }
+
+    var startedDisplays: [(displayID: UInt32, width: Int, height: Int, fps: Int, codec: VideoCodec, preservesAspectRatio: Bool)] = []
+    var startedTargets: [(target: RecordedTarget, width: Int, height: Int, fps: Int, codec: VideoCodec, hasFallbackAudio: Bool)] = []
+    var windowClosedHandlers: [UInt32: @Sendable () -> Void] = [:]
+    var fallbackAudioHandlers: [(@Sendable (EncodedAudioPacket) -> Void)?] = []
+    var videoFrameHandlers: [@Sendable (EncodedVideoFrame) -> Void] = []
+    var failNextStart = false
+    var keyFrameRequestCount = 0
+    var stopCount = 0
+
+    func startCapture(
+        target: CaptureTarget,
+        width: Int,
+        height: Int,
+        fps: Int,
+        codec: VideoCodec,
+        onFrame: @escaping @Sendable (EncodedVideoFrame) -> Void,
+        onFallbackAudioPacket: (@Sendable (EncodedAudioPacket) -> Void)?
+    ) async throws {
+        if failNextStart { throw TransportError.connectionLost }
+        videoFrameHandlers.append(onFrame)
+        fallbackAudioHandlers.append(onFallbackAudioPacket)
+        switch target {
+        case .display(let id, let preservesAspectRatio):
+            startedDisplays.append((id, width, height, fps, codec, preservesAspectRatio))
+            startedTargets.append((.display(id), width, height, fps, codec, onFallbackAudioPacket != nil))
+        case .window(let id, let onClosed):
+            startedTargets.append((.window(id), width, height, fps, codec, onFallbackAudioPacket != nil))
+            windowClosedHandlers[id] = onClosed
+        }
+    }
+
+    func requestKeyFrame() {
+        keyFrameRequestCount += 1
+    }
+
+    func stopCapture() async {
+        stopCount += 1
+    }
+}
+
+private final class SpyAudioCapturer: AudioCapturing, @unchecked Sendable {
+    var startCalls: [(scope: AudioCaptureScope, muteLocalOutput: Bool)] = []
+    var startMuteStates: [Bool] { startCalls.map(\.muteLocalOutput) }
+    var startScopes: [AudioCaptureScope] { startCalls.map(\.scope) }
+    var updatedMuteStates: [Bool] = []
+    var stopCount = 0
+    var isRunning = false
+    var primaryTapActive = true
+    var failAudioStart = false
+    var emitPacket: (@Sendable (EncodedAudioPacket) -> Void)?
+
+    var isPrimaryTapActive: Bool { primaryTapActive }
+
+    func startCapture(
+        scope: AudioCaptureScope,
+        muteLocalOutput: Bool,
+        onAudioPacket: @escaping @Sendable (EncodedAudioPacket) -> Void
+    ) async throws {
+        startCalls.append((scope, muteLocalOutput))
+        if failAudioStart { throw TransportError.connectionLost }
+        emitPacket = onAudioPacket
+        isRunning = true
+    }
+
+    func updateMuteLocalOutput(_ muted: Bool) throws {
+        updatedMuteStates.append(muted)
+    }
+
+    func stopCapture() {
+        if isRunning {
+            stopCount += 1
+            isRunning = false
+        }
+    }
+}
+
+private final class FakeCastTransport: CastTransporting, @unchecked Sendable {
+    var holdHandshake = false
+    let pending = AsyncStream<CheckedContinuation<Void, Never>>.makeStream()
+    var failAudioCommand = false
+    var nextOutcome: HandshakeOutcome = .welcome(SessionWelcome(
+        sessionID: "sess-1",
+        sessionToken: "tok-abc",
+        selectedCodec: .h265,
+        udpMediaPort: 9871,
+        initialBitrateKbps: 16000,
+        gracePeriodSeconds: 15
+    ))
+    var pinWelcome = SessionWelcome(
+        sessionID: "sess-pin",
+        sessionToken: "tok-pin",
+        selectedCodec: .h264,
+        udpMediaPort: 9871,
+        initialBitrateKbps: 12000,
+        gracePeriodSeconds: 15
+    )
+    var submittedPins: [String] = []
+    var resumeAttempts = 0
+    var succeedResumeOnAttempt: Int? = nil
+    var resumeDelay: Duration? = nil
+    var switchModeCalls: [(mode: CastMode, width: Int, height: Int, fps: Int)] = []
+    var setAudioCalls: [Bool] = []
+    var sentVideoFrames: [EncodedVideoFrame] = []
+    var videoSendDelay: Duration? = nil
+    var sentAudioPackets: [EncodedAudioPacket] = []
+    var disconnectReasons: [DisconnectReason] = []
+    var lastConnectRequest: CastHandshakeRequest?
+    var eventHandler: (@Sendable (TransportEvent) -> Void)?
+
+    func connect(
+        device: DiscoveredDevice,
+        request: CastHandshakeRequest,
+        eventHandler: @escaping @Sendable (TransportEvent) -> Void
+    ) async throws -> HandshakeOutcome {
+        self.lastConnectRequest = request
+        self.eventHandler = eventHandler
+        if holdHandshake {
+            await withCheckedContinuation { continuation in
+                pending.continuation.yield(continuation)
+            }
+        }
+        return nextOutcome
+    }
+
+    func submitPin(_ pin: String) async throws -> SessionWelcome {
+        submittedPins.append(pin)
+        return pinWelcome
+    }
+
+    func resumeSession(device: DiscoveredDevice, sessionID: String, sessionToken: String) async throws -> SessionResumeOK {
+        resumeAttempts += 1
+        if let delay = resumeDelay {
+            try await Task.sleep(for: delay)
+        }
+        if let target = succeedResumeOnAttempt, resumeAttempts >= target {
+            return SessionResumeOK(udpMediaPort: 9871)
+        }
+        throw TransportError.connectionLost
+    }
+
+    func sendSwitchMode(mode: CastMode, width: Int, height: Int, fps: Int) async throws {
+        switchModeCalls.append((mode, width, height, fps))
+    }
+
+    func sendSetAudio(enabled: Bool) async throws {
+        setAudioCalls.append(enabled)
+        if failAudioCommand { throw TransportError.connectionLost }
+    }
+
+    func sendVideoFrame(_ frame: EncodedVideoFrame) async {
+        if let delay = videoSendDelay {
+            try? await Task.sleep(for: delay)
+        }
+        sentVideoFrames.append(frame)
+    }
+    func sendAudioPacket(_ packet: EncodedAudioPacket) async {
+        sentAudioPackets.append(packet)
+    }
+
+    func disconnect(reason: DisconnectReason) async {
+        disconnectReasons.append(reason)
+    }
+
+    func emit(_ event: TransportEvent) {
+        eventHandler?(event)
+    }
+}
+
+@MainActor
+final class CastControllerTests: XCTestCase {
+    private let sampleTV = DiscoveredDevice(
+        id: "qs-8f4a21c9",
+        roomName: "302 观澜会议室",
+        organizationName: "Wujie Studio",
+        host: "192.168.1.88",
+        port: 9870
+    )
+
+    private let sampleWindows: [ShareableWindowInfo] = [
+        ShareableWindowInfo(
+            id: 501,
+            title: "Q4 Product Roadmap — Keynote",
+            appName: "Keynote",
+            bundleIdentifier: "com.apple.iWork.Keynote",
+            owningPID: 4201,
+            width: 2880,
+            height: 1800,
+            isOnScreen: true
+        ),
+        ShareableWindowInfo(
+            id: 502,
+            title: "QuickScreen Demo - Safari",
+            appName: "Safari",
+            bundleIdentifier: "com.apple.Safari",
+            owningPID: 4202,
+            width: 1201,
+            height: 801,
+            isOnScreen: true
+        ),
+        ShareableWindowInfo(
+            id: 503,
+            title: "Mini Calculator",
+            appName: "Calculator",
+            bundleIdentifier: "com.apple.calculator",
+            owningPID: 4203,
+            width: 220,
+            height: 180,
+            isOnScreen: true
+        )
+    ]
+
+    private func makeController(
+        vdisplay: SpyVirtualDisplayManager = SpyVirtualDisplayManager(),
+        capture: SpyScreenCapturer = SpyScreenCapturer(),
+        audio: SpyAudioCapturer = SpyAudioCapturer(),
+        transport: FakeCastTransport = FakeCastTransport(),
+        windows: [ShareableWindowInfo]? = nil,
+        tickInterval: Duration = .milliseconds(10)
+    ) -> (CastController, SpyVirtualDisplayManager, SpyScreenCapturer, SpyAudioCapturer, FakeCastTransport) {
+        let providedWindows = windows ?? sampleWindows
+        let controller = CastController(
+            virtualDisplay: vdisplay,
+            screenCapturer: capture,
+            audioCapturer: audio,
+            transport: transport,
+            physicalDisplaysProvider: {
+                [
+                    PhysicalDisplayInfo(id: 100, name: "Built-in Retina", width: 3024, height: 1964, isMain: true),
+                    PhysicalDisplayInfo(id: 200, name: "Studio Display", width: 5120, height: 2880, isMain: false)
+                ]
+            },
+            shareableWindowsProvider: { providedWindows },
+            graceTickInterval: tickInterval
+        )
+        return (controller, vdisplay, capture, audio, transport)
+    }
+
+    func testExtendMode4KHiDPICreatesVirtualDisplayCapturesAndMutesLocalAudio() async throws {
+        let (controller, vdisplay, capture, audio, _) = makeController()
+        controller.selectedMode = .extend
+        controller.selectedPreset = .uhd4KHiDPI
+        controller.audioToTVEnabled = true
+        controller.dualAudioEnabled = false
+
+        await controller.connect(to: sampleTV)
+
+        guard case .streaming(let session) = controller.state else {
+            return XCTFail("Expected streaming state, got \(controller.state)")
+        }
+        XCTAssertEqual(session.device.id, "qs-8f4a21c9")
+        XCTAssertEqual(session.codec, .h265)
+        XCTAssertEqual(vdisplay.createdCalls.count, 1)
+        XCTAssertEqual(vdisplay.createdCalls[0].deviceID, "qs-8f4a21c9")
+        XCTAssertEqual(vdisplay.createdCalls[0].preset, .uhd4KHiDPI)
+        XCTAssertEqual(capture.startedDisplays.first?.displayID, 9001)
+        XCTAssertEqual(capture.startedDisplays.first?.width, 3840)
+        XCTAssertEqual(capture.startedDisplays.first?.height, 2160)
+        XCTAssertEqual(audio.startMuteStates, [true])
+    }
+
+    func testPinRequiredFlowAuthenticatesAndStartsStreaming() async throws {
+        let transport = FakeCastTransport()
+        transport.nextOutcome = .pinChallenge(nonce: "nonce-42")
+        let (controller, _, capture, _, _) = makeController(transport: transport)
+        controller.selectedMode = .mirror
+
+        await controller.connect(to: sampleTV)
+        XCTAssertEqual(controller.state, .pinRequired(device: sampleTV, nonce: "nonce-42"))
+        XCTAssertTrue(capture.startedDisplays.isEmpty)
+
+        await controller.submitPin("4829")
+        XCTAssertEqual(transport.submittedPins, ["4829"])
+        guard case .streaming(let session) = controller.state else {
+            return XCTFail("Expected streaming after PIN submit, got \(controller.state)")
+        }
+        XCTAssertEqual(session.sessionID, "sess-pin")
+        XCTAssertEqual(capture.startedDisplays.count, 1)
+    }
+
+    func testHotSwitchBetweenExtendAndMirrorAndAudioToggle() async throws {
+        let (controller, vdisplay, capture, audio, transport) = makeController()
+        controller.selectedMode = .extend
+        controller.selectedPreset = .hd1080p60
+        controller.audioToTVEnabled = true
+        controller.dualAudioEnabled = false
+
+        await controller.connect(to: sampleTV)
+        XCTAssertNotNil(vdisplay.activeDisplay)
+
+        // Hot-switch to Mirror mode on second monitor
+        controller.selectedMirrorDisplayID = 200
+        await controller.switchMode(to: .mirror)
+
+        XCTAssertNil(vdisplay.activeDisplay)
+        XCTAssertEqual(vdisplay.destroyCount, 1)
+        XCTAssertEqual(transport.switchModeCalls.last?.mode, .mirror)
+        XCTAssertEqual(capture.startedDisplays.last?.displayID, 200)
+
+        // Enable dual audio while streaming -> updates mute to false
+        await controller.setDualAudio(true)
+        XCTAssertEqual(audio.updatedMuteStates, [false])
+
+        // Turn off audio forwarding -> stops audio tap & notifies TV
+        await controller.setAudioToTV(false)
+        XCTAssertEqual(transport.setAudioCalls.last, false)
+        XCTAssertFalse(audio.isRunning)
+        XCTAssertEqual(audio.stopCount, 2)
+    }
+
+    func testTransientWifiDropKeepsVirtualDisplayAliveAndResumesWithin15Seconds() async throws {
+        let transport = FakeCastTransport()
+        transport.succeedResumeOnAttempt = 2
+        let (controller, vdisplay, capture, _, _) = makeController(
+            transport: transport,
+            tickInterval: .milliseconds(15)
+        )
+        controller.selectedMode = .extend
+        controller.selectedPreset = .uhd4KHiDPI
+
+        await controller.connect(to: sampleTV)
+        XCTAssertNotNil(vdisplay.activeDisplay)
+
+        // Simulate Wi-Fi drop
+        transport.emit(.connectionDropped)
+        try await Task.sleep(for: .milliseconds(5))
+
+        // Virtual display MUST remain alive during grace window!
+        XCTAssertEqual(vdisplay.destroyCount, 0)
+        XCTAssertNotNil(vdisplay.activeDisplay)
+
+        // Wait for reconnect to succeed on attempt 2
+        try await Task.sleep(for: .milliseconds(120))
+
+        guard case .streaming = controller.state else {
+            return XCTFail("Expected resumed streaming state, got \(controller.state)")
+        }
+        XCTAssertEqual(vdisplay.destroyCount, 0)
+        XCTAssertNotNil(vdisplay.activeDisplay)
+        XCTAssertGreaterThanOrEqual(transport.resumeAttempts, 2)
+        XCTAssertGreaterThanOrEqual(capture.startedDisplays.count, 2)
+    }
+
+    func testWifiDropGraceExpiryAfter15SecondsTearsDownVirtualDisplay() async throws {
+        let transport = FakeCastTransport()
+        transport.succeedResumeOnAttempt = nil // never recovers
+        let (controller, vdisplay, _, audio, _) = makeController(
+            transport: transport,
+            tickInterval: .milliseconds(5)
+        )
+        controller.selectedMode = .extend
+        controller.selectedPreset = .hd1080p60
+
+        await controller.connect(to: sampleTV)
+        XCTAssertNotNil(vdisplay.activeDisplay)
+
+        transport.emit(.connectionDropped)
+
+        // Wait for all 15 ticks (15 * 5ms = 75ms + buffer)
+        try await Task.sleep(for: .milliseconds(250))
+
+        XCTAssertEqual(controller.state, .idle)
+        XCTAssertEqual(vdisplay.destroyCount, 1)
+        XCTAssertNil(vdisplay.activeDisplay)
+        XCTAssertEqual(audio.stopCount, 1)
+    }
+
+    func testImmediateTeardownOnExplicitDisconnectSleepAndPreemption() async throws {
+        // 1. Explicit disconnect
+        do {
+            let (controller, vdisplay, _, audio, transport) = makeController()
+            controller.selectedMode = .extend
+            await controller.connect(to: sampleTV)
+            await controller.disconnect()
+            XCTAssertEqual(controller.state, .idle)
+            XCTAssertEqual(vdisplay.destroyCount, 1)
+            XCTAssertEqual(audio.stopCount, 1)
+            XCTAssertEqual(transport.disconnectReasons, [.userDisconnect])
+        }
+
+        // 2. Host sleep / screen lock
+        do {
+            let (controller, vdisplay, _, audio, transport) = makeController()
+            controller.selectedMode = .extend
+            await controller.connect(to: sampleTV)
+            await controller.handleSystemSleepOrScreenLock()
+            XCTAssertEqual(controller.state, .idle)
+            XCTAssertEqual(vdisplay.destroyCount, 1)
+            XCTAssertEqual(audio.stopCount, 1)
+            XCTAssertEqual(transport.disconnectReasons, [.hostSleep])
+        }
+
+        // 3. Preempted by another client
+        do {
+            let (controller, vdisplay, _, audio, transport) = makeController()
+            controller.selectedMode = .extend
+            await controller.connect(to: sampleTV)
+            transport.emit(.preempted(byClientName: "Alice's MacBook Air"))
+            try await Task.sleep(for: .milliseconds(20))
+            XCTAssertEqual(controller.state, .preempted(by: "Alice's MacBook Air"))
+            XCTAssertEqual(vdisplay.destroyCount, 1)
+            XCTAssertEqual(audio.stopCount, 1)
+        }
+    }
+
+    func testForceIdrEventTriggersKeyFrameRequest() async throws {
+        let (controller, _, capture, _, transport) = makeController()
+        controller.selectedMode = .mirror
+        await controller.connect(to: sampleTV)
+
+        transport.emit(.forceKeyFrameRequested)
+        try await Task.sleep(for: .milliseconds(20))
+
+        XCTAssertEqual(capture.keyFrameRequestCount, 1)
+    }
+
+    func testAppWindowConnectUsesEvenFittedResolutionWindowTargetAndPerAppAudioScope() async throws {
+        let (controller, vdisplay, capture, audio, transport) = makeController()
+        controller.selectedMode = .appWindow
+        controller.audioToTVEnabled = true
+        controller.dualAudioEnabled = false
+
+        await controller.refreshShareableWindows()
+        XCTAssertEqual(controller.shareableWindows.count, 3)
+
+        // Select Keynote (2880x1800 -> fits 1920x1080 as 1728x1080, even)
+        await controller.selectShareableWindow(sampleWindows[0])
+        XCTAssertEqual(controller.selectedWindowID, 501)
+        XCTAssertEqual(controller.selectedWindow?.appName, "Keynote")
+
+        await controller.connect(to: sampleTV)
+
+        guard case .streaming(let session) = controller.state else {
+            return XCTFail("Expected streaming state, got \(controller.state)")
+        }
+        XCTAssertEqual(session.mode, .appWindow)
+        XCTAssertEqual(session.width, 1728)
+        XCTAssertEqual(session.height, 1080)
+        XCTAssertEqual(session.width % 2, 0)
+        XCTAssertEqual(session.height % 2, 0)
+        XCTAssertEqual(transport.lastConnectRequest?.desiredMode, .appWindow)
+        XCTAssertEqual(vdisplay.createdCalls.count, 0)
+        XCTAssertNil(vdisplay.activeDisplay)
+
+        // Video target is window 501; audio scope MUST be .application(pid: 4201), NEVER .systemGlobal!
+        XCTAssertEqual(capture.startedTargets.last?.target, .window(501))
+        XCTAssertEqual(capture.startedTargets.last?.width, 1728)
+        XCTAssertEqual(capture.startedTargets.last?.height, 1080)
+        XCTAssertEqual(audio.startScopes, [.application(pid: 4201)])
+        XCTAssertEqual(audio.startMuteStates, [true])
+        XCTAssertFalse(audio.startScopes.contains(.systemGlobal))
+    }
+
+    func testAppWindowResolutionNormalizationClampsMinAndEnforcesEvenDimensions() {
+        let big = CastController.normalizedWindowResolution(sourceWidth: 2880, sourceHeight: 1800)
+        XCTAssertEqual(big.width, 1728)
+        XCTAssertEqual(big.height, 1080)
+
+        let odd = CastController.normalizedWindowResolution(sourceWidth: 1201, sourceHeight: 801)
+        XCTAssertEqual(odd.width, 1200)
+        XCTAssertEqual(odd.height, 800)
+        XCTAssertEqual(odd.width % 2, 0)
+        XCTAssertEqual(odd.height % 2, 0)
+
+        let tiny = CastController.normalizedWindowResolution(sourceWidth: 220, sourceHeight: 180)
+        XCTAssertEqual(tiny.width, 320)
+        XCTAssertEqual(tiny.height, 240)
+    }
+
+    func testHotSwitchWindowAToWindowBUpdatesVideoTargetResolutionAndAudioPID() async throws {
+        let (controller, _, capture, audio, transport) = makeController()
+        controller.selectedMode = .appWindow
+        controller.audioToTVEnabled = true
+
+        await controller.refreshShareableWindows()
+        await controller.selectShareableWindow(sampleWindows[0])
+        await controller.connect(to: sampleTV)
+
+        XCTAssertEqual(capture.startedTargets.last?.target, .window(501))
+        XCTAssertEqual(audio.startScopes.last, .application(pid: 4201))
+
+        // Hot-switch mid-stream to Safari window 502 (1201x801 -> 1200x800, PID 4202)
+        await controller.selectShareableWindow(sampleWindows[1])
+
+        XCTAssertEqual(capture.startedTargets.last?.target, .window(502))
+        XCTAssertEqual(capture.startedTargets.last?.width, 1200)
+        XCTAssertEqual(capture.startedTargets.last?.height, 800)
+        XCTAssertEqual(transport.switchModeCalls.last?.mode, .appWindow)
+        XCTAssertEqual(transport.switchModeCalls.last?.width, 1200)
+        XCTAssertEqual(transport.switchModeCalls.last?.height, 800)
+        XCTAssertEqual(audio.startScopes, [.application(pid: 4201), .application(pid: 4202)])
+
+        // Stale onClosed callback from Window A (501) MUST NOT terminate active Window B (502) stream
+        capture.windowClosedHandlers[501]?()
+        try await Task.sleep(for: .milliseconds(25))
+        guard case .streaming(let session) = controller.state else {
+            return XCTFail("Stale closure from old window must not stop current stream")
+        }
+        XCTAssertEqual(session.windowID, 502)
+    }
+
+    func testHotSwitchFromExtendToAppWindowDestroysVirtualDisplayAndScopesAudioToPID() async throws {
+        let (controller, vdisplay, capture, audio, transport) = makeController()
+        controller.selectedMode = .extend
+        controller.selectedPreset = .hd1080p60
+        controller.audioToTVEnabled = true
+
+        await controller.refreshShareableWindows()
+        await controller.connect(to: sampleTV)
+        XCTAssertNotNil(vdisplay.activeDisplay)
+        XCTAssertEqual(audio.startScopes, [.systemGlobal])
+
+        // Select Keynote window and hot-switch to .appWindow
+        await controller.selectShareableWindow(sampleWindows[0])
+        await controller.switchMode(to: .appWindow)
+
+        XCTAssertNil(vdisplay.activeDisplay)
+        XCTAssertEqual(vdisplay.destroyCount, 1)
+        XCTAssertEqual(capture.startedTargets.last?.target, .window(501))
+        XCTAssertEqual(transport.switchModeCalls.last?.mode, .appWindow)
+        XCTAssertEqual(audio.startScopes, [.systemGlobal, .application(pid: 4201)])
+
+        // Hot-switch from .appWindow to .mirror restores .systemGlobal audio scope
+        await controller.switchMode(to: .mirror)
+        XCTAssertEqual(audio.startScopes.last, .systemGlobal)
+        XCTAssertEqual(transport.switchModeCalls.last?.mode, .mirror)
+    }
+
+    func testAppWindowPreservesSelectedWindowIDAcross15sGraceReconnect() async throws {
+        let transport = FakeCastTransport()
+        transport.succeedResumeOnAttempt = 2
+        let (controller, _, capture, audio, _) = makeController(
+            transport: transport,
+            tickInterval: .milliseconds(15)
+        )
+        controller.selectedMode = .appWindow
+        controller.audioToTVEnabled = true
+
+        await controller.refreshShareableWindows()
+        await controller.selectShareableWindow(sampleWindows[1])
+        await controller.connect(to: sampleTV)
+        XCTAssertEqual(capture.startedTargets.last?.target, .window(502))
+
+        // Simulate transient Wi-Fi drop
+        transport.emit(.connectionDropped)
+        try await Task.sleep(for: .milliseconds(120))
+
+        guard case .streaming(let resumedSession) = controller.state else {
+            return XCTFail("Expected resumed streaming state, got \(controller.state)")
+        }
+        XCTAssertEqual(controller.selectedWindowID, 502)
+        XCTAssertEqual(resumedSession.mode, .appWindow)
+        XCTAssertEqual(resumedSession.windowID, 502)
+        XCTAssertEqual(capture.startedTargets.count, 2)
+        XCTAssertEqual(capture.startedTargets.last?.target, .window(502))
+        XCTAssertFalse(audio.startScopes.contains(.systemGlobal))
+    }
+
+    func testMidStreamWindowClosureStopsSessionRestoresAudioAndReportsError() async throws {
+        let (controller, _, capture, audio, transport) = makeController()
+        controller.selectedMode = .appWindow
+        controller.audioToTVEnabled = true
+
+        await controller.refreshShareableWindows()
+        await controller.selectShareableWindow(sampleWindows[0])
+        await controller.connect(to: sampleTV)
+
+        guard let onClosed = capture.windowClosedHandlers[501] else {
+            return XCTFail("Expected onClosed callback registered for window 501")
+        }
+
+        // Simulate user closing the shared app window mid-stream
+        onClosed()
+        try await Task.sleep(for: .milliseconds(30))
+
+        XCTAssertEqual(controller.state, .idle)
+        XCTAssertEqual(controller.lastError, "所共享的应用窗口已关闭，投屏已自动结束")
+        XCTAssertEqual(audio.stopCount, 1)
+        XCTAssertFalse(transport.disconnectReasons.isEmpty)
+    }
+
+    func testAppWindowFallbackAudioGatingPreventsDuplicatePacketsWhenCoreAudioActive() async throws {
+        let (controller, _, capture, audio, transport) = makeController()
+        controller.selectedMode = .appWindow
+        controller.audioToTVEnabled = true
+        audio.primaryTapActive = true
+
+        await controller.refreshShareableWindows()
+        await controller.selectShareableWindow(sampleWindows[0])
+        await controller.connect(to: sampleTV)
+        XCTAssertEqual(controller.audioShareStatus, .appAudioActive(appName: "Keynote", localMuted: true))
+
+        let fallback = try XCTUnwrap(capture.fallbackAudioHandlers.last ?? nil)
+        let pkt = EncodedAudioPacket(ptsMs: 10, sampleRate: 48_000, channels: 2, payload: Data([1, 2, 3, 4]))
+
+        // When primary CoreAudio tap is active, SCStream fallback packet MUST be suppressed
+        fallback(pkt)
+        try await Task.sleep(for: .milliseconds(15))
+        XCTAssertEqual(transport.sentAudioPackets.count, 0)
+
+        // R3: Even when primary CoreAudio tap is not yet active, desktop-wide SCStream fallback MUST NOT leak!
+        audio.primaryTapActive = false
+        fallback(pkt)
+        try await Task.sleep(for: .milliseconds(15))
+        XCTAssertEqual(transport.sentAudioPackets.count, 0)
+
+        // When audioToTV is turned off, fallback remains suppressed and status becomes .off
+        await controller.setAudioToTV(false)
+        XCTAssertEqual(controller.audioShareStatus, .off)
+        fallback(pkt)
+        try await Task.sleep(for: .milliseconds(15))
+        XCTAssertEqual(transport.sentAudioPackets.count, 0)
+    }
+
+    func testDefaultPresetIs1080p60PerPRD() {
+        let (controller, _, _, _, _) = makeController()
+        XCTAssertEqual(controller.selectedPreset, .hd1080p60)
+    }
+
+    func testExtendReconnectNeverFallsBackToMirrorDisplayWhenVirtualDisplayGone() async throws {
+        let transport = FakeCastTransport()
+        transport.succeedResumeOnAttempt = 1
+        let (controller, vdisplay, capture, audio, _) = makeController(
+            transport: transport,
+            tickInterval: .milliseconds(15)
+        )
+        controller.selectedMode = .extend
+        await controller.connect(to: sampleTV)
+        XCTAssertEqual(capture.startedDisplays.map(\.displayID), [9001])
+
+        // Simulate virtual display vanishing before reconnect completes
+        vdisplay.activeDisplay = nil
+        transport.emit(.connectionDropped)
+        try await Task.sleep(for: .milliseconds(120))
+
+        // Must NEVER fall back to physical mirror display (100 or 200); must tear down to idle
+        XCTAssertEqual(capture.startedDisplays.map(\.displayID), [9001])
+        XCTAssertEqual(controller.state, .idle)
+        XCTAssertFalse(audio.isRunning)
+        XCTAssertNotNil(controller.lastError)
+    }
+
+    func testReconnectGraceEnforcesMonotonicDeadlineEvenWhenAttemptsAreSlow() async throws {
+        let transport = FakeCastTransport()
+        transport.succeedResumeOnAttempt = nil
+        // Each attempt hangs 80ms; with 15 ticks of 15ms = 225ms total monotonic deadline,
+        // old sleep-counting would take 15*(80+15)=1425ms, whereas monotonic deadline expires ~225ms!
+        transport.resumeDelay = .milliseconds(80)
+        let (controller, vdisplay, _, audio, _) = makeController(
+            transport: transport,
+            tickInterval: .milliseconds(15)
+        )
+        controller.selectedMode = .extend
+        await controller.connect(to: sampleTV)
+
+        let clock = ContinuousClock()
+        let start = clock.now
+        transport.emit(.connectionDropped)
+
+        // Wait up to 450ms for monotonic deadline (~225ms) to expire
+        for _ in 0..<45 {
+            if controller.state == .idle { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let elapsed = start.duration(to: clock.now)
+
+        XCTAssertEqual(controller.state, .idle, "Monotonic deadline must expire even when resume attempts are slow")
+        XCTAssertLessThan(elapsed, .milliseconds(450))
+        XCTAssertNil(vdisplay.activeDisplay)
+        XCTAssertFalse(audio.isRunning)
+    }
+
+    func testBoundedSendQueueDropsExcessFramesAndRequestsForceIDR() async throws {
+        let transport = FakeCastTransport()
+        transport.videoSendDelay = .milliseconds(15)
+        let (controller, _, capture, _, _) = makeController(transport: transport)
+        controller.selectedMode = .mirror
+        await controller.connect(to: sampleTV)
+
+        let onFrame = try XCTUnwrap(capture.videoFrameHandlers.last)
+        // Flood 20 frames while each send takes 15ms (queue cap = 8)
+        for idx: UInt32 in 0..<20 {
+            onFrame(EncodedVideoFrame(
+                frameID: idx,
+                ptsMs: idx * 16,
+                isKeyFrame: idx == 0,
+                isCodecConfig: false,
+                codec: .h265,
+                annexBData: Data([0x00, 0x00, 0x00, 0x01, UInt8(idx)])
+            ))
+        }
+
+        try await Task.sleep(for: .milliseconds(220))
+
+        XCTAssertGreaterThan(capture.keyFrameRequestCount, 0, "Overflow drops must trigger FORCE_IDR")
+        XCTAssertLessThan(transport.sentVideoFrames.count, 20, "Bounded queue must drop excess frames under backpressure")
+        // Delivered frame IDs must remain strictly ascending (ordered)
+        let deliveredIDs = transport.sentVideoFrames.map(\.frameID)
+        XCTAssertEqual(deliveredIDs, deliveredIDs.sorted())
+    }
+
+    func testPreemptedTearsDownImmediatelyAndNeverAutoReconnects() async throws {
+        let transport = FakeCastTransport()
+        transport.succeedResumeOnAttempt = 1
+        let (controller, vdisplay, _, audio, _) = makeController(
+            transport: transport,
+            tickInterval: .milliseconds(10)
+        )
+        controller.selectedMode = .extend
+        await controller.connect(to: sampleTV)
+        XCTAssertNotNil(vdisplay.activeDisplay)
+
+        // Preempted followed immediately by socket drop must NEVER start reconnect grace!
+        transport.emit(.preempted(byClientName: "Bob's Mac"))
+        transport.emit(.connectionDropped)
+        try await Task.sleep(for: .milliseconds(60))
+
+        XCTAssertEqual(controller.state, .preempted(by: "Bob's Mac"))
+        XCTAssertNil(vdisplay.activeDisplay)
+        XCTAssertFalse(audio.isRunning)
+        XCTAssertEqual(transport.resumeAttempts, 0)
+    }
+}
+
+extension CastControllerTests {
+    func testReviewFailureOnInitialCapture() async {
+        let (controller, display, capture, _, transport) = makeController()
+        capture.failNextStart = true
+        await controller.connect(to: sampleTV)
+        XCTAssertNil(display.activeDisplay)
+        XCTAssertEqual(transport.disconnectReasons.count, 1)
+    }
+
+    func testReviewFailureOnSwitchCapture() async {
+        let (controller, _, capture, audio, transport) = makeController()
+        controller.selectedMode = .mirror
+        await controller.connect(to: sampleTV)
+        await controller.selectShareableWindow(sampleWindows[0])
+        capture.failNextStart = true
+        await controller.switchMode(to: .appWindow)
+        XCTAssertFalse(controller.isCasting)
+        XCTAssertFalse(audio.isRunning)
+        XCTAssertEqual(transport.disconnectReasons.count, 1)
+    }
+
+    func testRecheckMissingMirrorDoesNotStartMainDisplay() async {
+        let (controller, _, capture, _, _) = makeController()
+        controller.selectedMode = .mirror
+        controller.selectedMirrorDisplayID = 999 // previously chosen display is absent
+        await controller.connect(to: sampleTV)
+        XCTAssertNil(capture.startedDisplays.first?.displayID)
+        await controller.disconnect()
+    }
+
+    func testRecheckCancelPendingConnectRejectsLateWelcome() async throws {
+        let (controller, _, capture, _, transport) = makeController()
+        transport.holdHandshake = true
+        let task = Task { await controller.connect(to: sampleTV) }
+        var iterator = transport.pending.stream.makeAsyncIterator()
+        let next = await iterator.next()
+        let continuation = try XCTUnwrap(next)
+        await controller.disconnect()
+        continuation.resume()
+        await task.value
+        XCTAssertEqual(capture.startedTargets.count, 0)
+        await controller.disconnect()
+    }
+
+    func testRecheckAudioOffWorksWhenSignalFails() async throws {
+        let (controller, _, _, audio, transport) = makeController()
+        controller.audioToTVEnabled = true
+        await controller.connect(to: sampleTV)
+        let emit = try XCTUnwrap(audio.emitPacket)
+        transport.failAudioCommand = true
+        await controller.setAudioToTV(false)
+        if audio.isRunning {
+            emit(EncodedAudioPacket(ptsMs: 10, sampleRate: 48_000, channels: 2, payload: Data([1,2,3,4])))
+        }
+        try await Task.sleep(for: .milliseconds(60))
+        XCTAssertFalse(audio.isRunning)
+        XCTAssertEqual(transport.sentAudioPackets.count, 0)
+        await controller.disconnect()
+    }
+
+    func testRecheckSilentWindowAfterTapFailure() async throws {
+        let (controller, _, capture, audio, transport) = makeController()
+        controller.selectedMode = .appWindow
+        controller.audioToTVEnabled = true
+        audio.primaryTapActive = false
+        audio.failAudioStart = true
+        await controller.refreshShareableWindows()
+        await controller.selectShareableWindow(sampleWindows[0])
+        await controller.connect(to: sampleTV)
+        if controller.lastError?.contains("音频捕获未启用") == true {
+            let fallback = try XCTUnwrap(capture.fallbackAudioHandlers.last ?? nil)
+            fallback(EncodedAudioPacket(ptsMs: 10, sampleRate: 48_000, channels: 2, payload: Data([1,2,3,4])))
+            try await Task.sleep(for: .milliseconds(60))
+            XCTAssertEqual(transport.sentAudioPackets.count, 0)
+        }
+        await controller.disconnect()
+    }
+
+    func testMissingMirrorDuringHandshakeAndBeforeResumeNeverFallsBackToMainDisplay() async throws {
+        // 1. Display unplugged DURING handshake
+        final class LockedDisplaysBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value: [PhysicalDisplayInfo]
+            init(_ initial: [PhysicalDisplayInfo]) { self.value = initial }
+            func get() -> [PhysicalDisplayInfo] { lock.withLock { value } }
+            func set(_ new: [PhysicalDisplayInfo]) { lock.withLock { value = new } }
+        }
+        let displaysBox = LockedDisplaysBox([
+            PhysicalDisplayInfo(id: 100, name: "Built-in Retina", width: 3024, height: 1964, isMain: true),
+            PhysicalDisplayInfo(id: 200, name: "Studio Display", width: 5120, height: 2880, isMain: false)
+        ])
+        let transport = FakeCastTransport()
+        transport.holdHandshake = true
+        let capture = SpyScreenCapturer()
+        let audio = SpyAudioCapturer()
+        let controller = CastController(
+            virtualDisplay: SpyVirtualDisplayManager(),
+            screenCapturer: capture,
+            audioCapturer: audio,
+            transport: transport,
+            physicalDisplaysProvider: { displaysBox.get() },
+            shareableWindowsProvider: { [] },
+            graceTickInterval: .milliseconds(10)
+        )
+        controller.selectedMode = .mirror
+        controller.selectedMirrorDisplayID = 200
+
+        let connectTask = Task { await controller.connect(to: sampleTV) }
+        var iterator = transport.pending.stream.makeAsyncIterator()
+        let nextCont = await iterator.next()
+        let continuation = try XCTUnwrap(nextCont)
+
+        // Unplug Studio Display (200) while handshake is still in flight
+        displaysBox.set([
+            PhysicalDisplayInfo(id: 100, name: "Built-in Retina", width: 3024, height: 1964, isMain: true)
+        ])
+        continuation.resume()
+        await connectTask.value
+
+        XCTAssertEqual(controller.state, .idle)
+        XCTAssertTrue(controller.lastError?.contains("原显示器已断开，请重新选择") == true)
+        XCTAssertTrue(capture.startedDisplays.isEmpty)
+        XCTAssertFalse(audio.isRunning)
+    }
+
+    func testSleepCancelsPendingConnectAndNewConnectIsNotOverwrittenByStaleWelcome() async throws {
+        // 1. Sleep during pending connect cancels handshake and starts 0 captures
+        do {
+            let (controller, vdisplay, capture, audio, transport) = makeController()
+            transport.holdHandshake = true
+            let connectTask = Task { await controller.connect(to: sampleTV) }
+            var iterator = transport.pending.stream.makeAsyncIterator()
+            let nextCont = await iterator.next()
+            let continuation = try XCTUnwrap(nextCont)
+
+            await controller.handleSystemSleepOrScreenLock()
+            continuation.resume()
+            await connectTask.value
+
+            XCTAssertEqual(controller.state, .idle)
+            XCTAssertTrue(capture.startedTargets.isEmpty)
+            XCTAssertFalse(audio.isRunning)
+            XCTAssertNil(vdisplay.activeDisplay)
+            XCTAssertTrue(transport.disconnectReasons.contains(.hostSleep))
+        }
+
+        // 2. Starting a second connect invalidates the first pending connect
+        do {
+            let (controller, _, capture, _, transport) = makeController()
+            let tvB = DiscoveredDevice(id: "qs-tv-b", roomName: "Boardroom B", host: "192.168.1.99", port: 9870)
+            transport.holdHandshake = true
+            let taskA = Task { await controller.connect(to: sampleTV) }
+            var iterator = transport.pending.stream.makeAsyncIterator()
+            let nextContA = await iterator.next()
+            let contA = try XCTUnwrap(nextContA)
+
+            // Now user switches to connect to tvB (without holding)
+            transport.holdHandshake = false
+            await controller.connect(to: tvB)
+            guard case .streaming(let activeB) = controller.state else {
+                return XCTFail("Expected tvB streaming, got \(controller.state)")
+            }
+            XCTAssertEqual(activeB.device.id, "qs-tv-b")
+            let countBeforeLateA = capture.startedTargets.count
+
+            // Late welcome from tvA arrives -> must be ignored without disturbing tvB!
+            contA.resume()
+            await taskA.value
+
+            guard case .streaming(let stillB) = controller.state else {
+                return XCTFail("Late tvA welcome must not overwrite active tvB session")
+            }
+            XCTAssertEqual(stillB.device.id, "qs-tv-b")
+            XCTAssertEqual(capture.startedTargets.count, countBeforeLateA)
+            await controller.disconnect()
+        }
+    }
+
+    func testTerminatedByHostReleasesResourcesImmediatelyWithZeroReconnects() async throws {
+        let transport = FakeCastTransport()
+        transport.succeedResumeOnAttempt = 1
+        let (controller, vdisplay, capture, audio, _) = makeController(
+            transport: transport,
+            tickInterval: .milliseconds(10)
+        )
+        controller.selectedMode = .extend
+        controller.audioToTVEnabled = true
+        await controller.connect(to: sampleTV)
+        XCTAssertNotNil(vdisplay.activeDisplay)
+        XCTAssertTrue(audio.isRunning)
+        XCTAssertEqual(controller.audioShareStatus, .systemAudioActive(localMuted: true))
+
+        // TV host force-disconnects, immediately followed by socket EOF (.connectionDropped)
+        transport.emit(.terminatedByHost(reason: "force_disconnect"))
+        transport.emit(.connectionDropped)
+        try await Task.sleep(for: .milliseconds(60))
+
+        XCTAssertEqual(controller.state, .idle)
+        XCTAssertEqual(controller.lastError, CastController.hostTerminatedErrorMessage)
+        XCTAssertNil(vdisplay.activeDisplay)
+        XCTAssertEqual(vdisplay.destroyCount, 1)
+        XCTAssertFalse(audio.isRunning)
+        XCTAssertEqual(audio.stopCount, 1)
+        XCTAssertEqual(controller.audioShareStatus, .off)
+        XCTAssertGreaterThanOrEqual(capture.stopCount, 1)
+        XCTAssertEqual(transport.resumeAttempts, 0)
+    }
+
+    func testWindowAudioStatusDistinguishesWaitingForAppAudioAndSilentFailure() async throws {
+        let (controller, _, _, audio, _) = makeController()
+        controller.selectedMode = .appWindow
+        controller.audioToTVEnabled = true
+        audio.primaryTapActive = false
+        audio.failAudioStart = false
+
+        await controller.refreshShareableWindows()
+        await controller.selectShareableWindow(sampleWindows[0])
+        await controller.connect(to: sampleTV)
+
+        XCTAssertEqual(controller.audioShareStatus, .waitingForAppAudio(appName: "Keynote"))
+        await controller.disconnect()
+        XCTAssertEqual(controller.audioShareStatus, .off)
+    }
+
+    func testMediaSendQueueClearPendingAudioPreservesQueuedVideoFrames() async throws {
+        let transport = FakeCastTransport()
+        transport.videoSendDelay = .milliseconds(30)
+        let queue = MediaSendQueue(transport: transport, maxVideoFrames: 8, maxAudioPackets: 32)
+
+        // Enqueue a slow video frame first so the drain loop is busy, then enqueue audio + more video
+        queue.enqueueVideo(EncodedVideoFrame(frameID: 1, ptsMs: 10, isKeyFrame: true, codec: .h265, annexBData: Data([1, 2])))
+        try await Task.sleep(for: .milliseconds(5))
+        queue.enqueueAudio(EncodedAudioPacket(ptsMs: 11, payload: Data([9, 9])))
+        queue.enqueueAudio(EncodedAudioPacket(ptsMs: 12, payload: Data([8, 8])))
+        queue.enqueueVideo(EncodedVideoFrame(frameID: 2, ptsMs: 20, isKeyFrame: false, codec: .h265, annexBData: Data([3, 4])))
+        queue.clearPendingAudio()
+
+        try await Task.sleep(for: .milliseconds(120))
+        XCTAssertEqual(transport.sentVideoFrames.map(\.frameID), [1, 2])
+        XCTAssertEqual(transport.sentAudioPackets.count, 0)
+        queue.close()
+    }
+
+    func testCertMismatchSetsPendingVerificationAndConfirmRetrustUpdatesStoreAndReconnects() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("quickscreen-retrust-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let certStore = TrustedDeviceCertStore(storageURL: tempDir.appendingPathComponent("certs.json"))
+        certStore.trust(fingerprint: "aaaa1111bbbb2222", forDeviceID: sampleTV.id, host: sampleTV.host)
+
+        final class CertCheckingTransport: CastTransporting, @unchecked Sendable {
+            let store: TrustedDeviceCertStore
+            let serverFP = "cccc3333dddd4444"
+            var connectCount = 0
+            init(store: TrustedDeviceCertStore) { self.store = store }
+            func connect(device: DiscoveredDevice, request: CastHandshakeRequest, eventHandler: @escaping @Sendable (TransportEvent) -> Void) async throws -> HandshakeOutcome {
+                connectCount += 1
+                if case .mismatch(let expected, let actual) = store.verifyOrTrust(device: device, fingerprint: serverFP) {
+                    throw TransportError.untrustedDeviceIdentity(deviceID: device.id, expectedFingerprint: expected, actualFingerprint: actual)
+                }
+                return .welcome(SessionWelcome(sessionID: "s-retrust", sessionToken: "t", selectedCodec: .h265, udpMediaPort: 9871, initialBitrateKbps: 16000))
+            }
+            func submitPin(_ pin: String) async throws -> SessionWelcome { throw TransportError.invalidPin }
+            func resumeSession(device: DiscoveredDevice, sessionID: String, sessionToken: String) async throws -> SessionResumeOK { throw TransportError.connectionLost }
+            func sendSwitchMode(mode: CastMode, width: Int, height: Int, fps: Int) async throws {}
+            func sendSetAudio(enabled: Bool) async throws {}
+            func sendVideoFrame(_ frame: EncodedVideoFrame) async {}
+            func sendAudioPacket(_ packet: EncodedAudioPacket) async {}
+            func disconnect(reason: DisconnectReason) async {}
+        }
+
+        let transport = CertCheckingTransport(store: certStore)
+        let controller = CastController(
+            virtualDisplay: SpyVirtualDisplayManager(),
+            screenCapturer: SpyScreenCapturer(),
+            audioCapturer: SpyAudioCapturer(),
+            transport: transport,
+            certStore: certStore,
+            physicalDisplaysProvider: {
+                [PhysicalDisplayInfo(id: 100, name: "Built-in Retina", width: 3024, height: 1964, isMain: true)]
+            }
+        )
+
+        await controller.connect(to: sampleTV)
+        XCTAssertEqual(controller.state, .idle)
+        XCTAssertEqual(controller.pendingCertVerification?.device.id, sampleTV.id)
+        XCTAssertEqual(controller.pendingCertVerification?.expectedFingerprint, "aaaa1111bbbb2222")
+        XCTAssertEqual(controller.pendingCertVerification?.actualFingerprint, "cccc3333dddd4444")
+
+        await controller.confirmRetrustAndReconnect()
+        XCTAssertNil(controller.pendingCertVerification)
+        XCTAssertEqual(certStore.expectedFingerprint(for: sampleTV), "cccc3333dddd4444")
+        guard case .streaming = controller.state else {
+            return XCTFail("Expected streaming after confirmRetrustAndReconnect, got \(controller.state)")
+        }
+        await controller.disconnect()
+    }
+
+    func testMirrorModeNormalizesOddMacBookProDisplayToEven1670x1080() async throws {
+        let capture = SpyScreenCapturer()
+        let transport = FakeCastTransport()
+        let controller = CastController(
+            virtualDisplay: SpyVirtualDisplayManager(),
+            screenCapturer: capture,
+            audioCapturer: SpyAudioCapturer(),
+            transport: transport,
+            physicalDisplaysProvider: {
+                [
+                    PhysicalDisplayInfo(id: 1, name: "Built-in Liquid Retina XDR", width: 1728, height: 1117, isMain: true)
+                ]
+            },
+            shareableWindowsProvider: { [] },
+            graceTickInterval: .milliseconds(10)
+        )
+        controller.selectedMode = .mirror
+        controller.mirrorAspectMode = .keepNative
+
+        await controller.connect(to: sampleTV)
+
+        guard case .streaming(let session) = controller.state else {
+            return XCTFail("Expected streaming state, got \(controller.state)")
+        }
+        XCTAssertEqual(transport.lastConnectRequest?.width, 1670)
+        XCTAssertEqual(transport.lastConnectRequest?.height, 1080)
+        XCTAssertEqual(capture.startedDisplays.last?.width, 1670)
+        XCTAssertEqual(capture.startedDisplays.last?.height, 1080)
+        XCTAssertEqual(session.width, 1670)
+        XCTAssertEqual(session.height, 1080)
+        XCTAssertEqual(session.width % 2, 0)
+        XCTAssertEqual(session.height % 2, 0)
+        await controller.disconnect()
+    }
+
+    func testMirrorModeNormalizesOversizedStudioDisplayTo1920x1080() async throws {
+        let (controller, _, capture, _, transport) = makeController()
+        controller.selectedMode = .mirror
+        controller.mirrorAspectMode = .keepNative
+        controller.selectedMirrorDisplayID = 200 // 5120 x 2880 Studio Display
+
+        await controller.connect(to: sampleTV)
+
+        guard case .streaming(let session) = controller.state else {
+            return XCTFail("Expected streaming state, got \(controller.state)")
+        }
+        XCTAssertEqual(transport.lastConnectRequest?.width, 1920)
+        XCTAssertEqual(transport.lastConnectRequest?.height, 1080)
+        XCTAssertEqual(capture.startedDisplays.last?.displayID, 200)
+        XCTAssertEqual(capture.startedDisplays.last?.width, 1920)
+        XCTAssertEqual(capture.startedDisplays.last?.height, 1080)
+        XCTAssertEqual(session.width, 1920)
+        XCTAssertEqual(session.height, 1080)
+        await controller.disconnect()
+    }
+
+    func testLiveMirrorAspectModeToggleSwitchesBetweenKeepNative1670AndFit16x9Full1920() async throws {
+        let capture = SpyScreenCapturer()
+        let transport = FakeCastTransport()
+        let controller = CastController(
+            virtualDisplay: SpyVirtualDisplayManager(),
+            screenCapturer: capture,
+            audioCapturer: SpyAudioCapturer(),
+            transport: transport,
+            physicalDisplaysProvider: {
+                [
+                    PhysicalDisplayInfo(id: 1, name: "Built-in Liquid Retina XDR", width: 1728, height: 1117, isMain: true)
+                ]
+            },
+            shareableWindowsProvider: { [] },
+            graceTickInterval: .milliseconds(10)
+        )
+        controller.selectedMode = .mirror
+        controller.mirrorAspectMode = .keepNative
+
+        await controller.connect(to: sampleTV)
+
+        guard case .streaming(let initialSession) = controller.state else {
+            return XCTFail("Expected streaming state, got \(controller.state)")
+        }
+        XCTAssertEqual(initialSession.width, 1670)
+        XCTAssertEqual(initialSession.height, 1080)
+        XCTAssertEqual(capture.startedDisplays.last?.preservesAspectRatio, true)
+
+        // Toggle live to fit 16:9 while streaming
+        await controller.updateMirrorAspectMode(to: .fit16x9)
+
+        XCTAssertEqual(transport.switchModeCalls.last?.mode, .mirror)
+        XCTAssertEqual(transport.switchModeCalls.last?.width, 1920)
+        XCTAssertEqual(transport.switchModeCalls.last?.height, 1080)
+        XCTAssertEqual(transport.switchModeCalls.last?.fps, 60)
+
+        guard case .streaming(let fitSession) = controller.state else {
+            return XCTFail("Expected streaming state after switching to fit16x9, got \(controller.state)")
+        }
+        XCTAssertEqual(fitSession.width, 1920)
+        XCTAssertEqual(fitSession.height, 1080)
+        XCTAssertEqual(capture.startedDisplays.last?.width, 1920)
+        XCTAssertEqual(capture.startedDisplays.last?.height, 1080)
+        XCTAssertEqual(capture.startedDisplays.last?.preservesAspectRatio, false)
+
+        // Toggle live back to keepNative while still streaming
+        await controller.updateMirrorAspectMode(to: .keepNative)
+
+        XCTAssertEqual(transport.switchModeCalls.last?.mode, .mirror)
+        XCTAssertEqual(transport.switchModeCalls.last?.width, 1670)
+        XCTAssertEqual(transport.switchModeCalls.last?.height, 1080)
+        XCTAssertEqual(transport.switchModeCalls.last?.fps, 60)
+
+        guard case .streaming(let nativeSession) = controller.state else {
+            return XCTFail("Expected streaming state after switching back to keepNative, got \(controller.state)")
+        }
+        XCTAssertEqual(nativeSession.width, 1670)
+        XCTAssertEqual(nativeSession.height, 1080)
+        XCTAssertEqual(capture.startedDisplays.last?.width, 1670)
+        XCTAssertEqual(capture.startedDisplays.last?.height, 1080)
+        XCTAssertEqual(capture.startedDisplays.last?.preservesAspectRatio, true)
+
+        await controller.disconnect()
+    }
+}

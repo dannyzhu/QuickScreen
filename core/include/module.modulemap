@@ -1,0 +1,4 @@
+module QuickScreenCoreC {
+    header "quickscreen_core.h"
+    export *
+}

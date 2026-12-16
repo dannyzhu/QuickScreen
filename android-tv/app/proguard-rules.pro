@@ -1,0 +1,4 @@
+-keep class com.quickscreen.tv.airplay.UxPlayBridge { *; }
+-keep class com.quickscreen.tv.airplay.QuickScreenCoreBridge { *; }
+-keep class com.quickscreen.tv.config.** { *; }
+-keep class com.quickscreen.tv.web.** { *; }

@@ -1,0 +1,1817 @@
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use rand::Rng;
+use serde::{Deserialize, Serialize};
+use subtle::ConstantTimeEq;
+use thiserror::Error;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+use tokio::sync::{broadcast, mpsc, oneshot, watch, Mutex, RwLock};
+use tokio::time::timeout;
+use tokio_rustls::server::TlsStream as ServerTlsStream;
+use tokio_rustls::TlsAcceptor;
+
+use crate::auth::{compute_pin_hmac, generate_nonce, verify_pin_hmac};
+use crate::discovery::PreemptionPolicy;
+use crate::media::{
+    make_authenticated_probe_packet, make_nack_packet, parse_nack_packet,
+    verify_authenticated_probe_packet, AssembledFrame, FrameAssembler, MediaHeader,
+    MediaPacketizer, PacketType, MEDIA_HEADER_LEN,
+};
+use crate::tls::{
+    build_tls_acceptor, build_tls_connector, tls_server_name, DeviceTlsIdentity, TlsError,
+};
+
+pub const TCP_FRAME_MAGIC: u8 = 0x24;
+pub const TCP_CHANNEL_CONTROL: u8 = 0x00;
+pub const TCP_CHANNEL_MEDIA: u8 = 0x01;
+pub const MAX_TCP_FRAME_LEN: usize = 4 * 1024 * 1024;
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CastMode {
+    Mirror,
+    Extend,
+    #[serde(alias = "window")]
+    AppWindow,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransportMode {
+    Udp,
+    TcpFallback,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ControlMessage {
+    Hello {
+        protocol_version: u8,
+        client_id: String,
+        client_name: String,
+        platform: String,
+        supported_codecs: Vec<String>,
+        desired_mode: CastMode,
+        width: u32,
+        height: u32,
+        fps: u32,
+        audio_enabled: bool,
+    },
+    Challenge {
+        nonce: String,
+        pin_required: bool,
+    },
+    Auth {
+        pin_hmac: String,
+    },
+    Welcome {
+        session_id: String,
+        session_token: String,
+        selected_codec: String,
+        udp_media_port: u16,
+        initial_bitrate_kbps: u32,
+        grace_period_sec: u32,
+    },
+    Reject {
+        code: String,
+        reason: String,
+        current_caster: Option<String>,
+    },
+    StartStream {
+        transport: TransportMode,
+    },
+    SwitchMode {
+        mode: CastMode,
+        width: u32,
+        height: u32,
+        fps: u32,
+    },
+    SetAudio {
+        enabled: bool,
+    },
+    Ping {
+        ts_us: u64,
+    },
+    Pong {
+        ts_us: u64,
+    },
+    Preempted {
+        by_client_name: String,
+    },
+    Nack {
+        seq_nums: Vec<u16>,
+    },
+    ForceIdr {},
+    BitrateHint {
+        target_kbps: u32,
+    },
+    ResumeSession {
+        session_id: String,
+        session_token: String,
+    },
+    ResumeOk {
+        udp_media_port: u16,
+    },
+    Bye {
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WelcomeInfo {
+    pub session_id: String,
+    pub session_token: String,
+    pub selected_codec: String,
+    pub udp_media_port: u16,
+    pub initial_bitrate_kbps: u32,
+    pub grace_period_sec: u32,
+}
+
+#[derive(Debug, Error)]
+pub enum SessionError {
+    #[error("IO error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("TLS error: {0}")]
+    Tls(#[from] TlsError),
+    #[error("server TLS certificate fingerprint mismatch (observed {server_cert_sha256})")]
+    TlsUntrusted { server_cert_sha256: String },
+    #[error("JSON serialization error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("invalid TCP frame magic byte: 0x{0:02x}")]
+    InvalidFrameMagic(u8),
+    #[error("TCP frame length {0} exceeds maximum allowed")]
+    FrameTooLarge(usize),
+    #[error("unexpected TCP channel {0} during control read")]
+    UnexpectedChannel(u8),
+    #[error("unexpected control message: {0}")]
+    UnexpectedMessage(String),
+    #[error("PIN required by receiver (nonce={challenge_nonce})")]
+    PinRequired {
+        challenge_nonce: String,
+        server_cert_sha256: String,
+    },
+    #[error("invalid PIN format")]
+    InvalidPinFormat,
+    #[error("session rejected by receiver ({code}): {reason}")]
+    Rejected {
+        code: String,
+        reason: String,
+        current_caster: Option<String>,
+        server_cert_sha256: String,
+    },
+    #[error("media error: {0}")]
+    Media(#[from] crate::media::MediaError),
+    #[error("connection closed")]
+    Closed,
+    #[error("operation timed out")]
+    Timeout,
+}
+
+pub async fn write_tcp_frame<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    channel: u8,
+    payload: &[u8],
+) -> Result<(), SessionError> {
+    if payload.len() > MAX_TCP_FRAME_LEN {
+        return Err(SessionError::FrameTooLarge(payload.len()));
+    }
+    let mut header = [0u8; 6];
+    header[0] = TCP_FRAME_MAGIC;
+    header[1] = channel;
+    header[2..6].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+    writer.write_all(&header).await?;
+    writer.write_all(payload).await?;
+    writer.flush().await?;
+    Ok(())
+}
+
+pub async fn read_tcp_frame<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> Result<(u8, Vec<u8>), SessionError> {
+    let mut header = [0u8; 6];
+    reader.read_exact(&mut header).await?;
+    if header[0] != TCP_FRAME_MAGIC {
+        return Err(SessionError::InvalidFrameMagic(header[0]));
+    }
+    let channel = header[1];
+    let len = u32::from_be_bytes([header[2], header[3], header[4], header[5]]) as usize;
+    if len > MAX_TCP_FRAME_LEN {
+        return Err(SessionError::FrameTooLarge(len));
+    }
+    let mut payload = vec![0u8; len];
+    reader.read_exact(&mut payload).await?;
+    Ok((channel, payload))
+}
+
+async fn write_control_msg<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    msg: &ControlMessage,
+) -> Result<(), SessionError> {
+    let bytes = serde_json::to_vec(msg)?;
+    write_tcp_frame(writer, TCP_CHANNEL_CONTROL, &bytes).await
+}
+
+async fn read_control_msg<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> Result<ControlMessage, SessionError> {
+    let (channel, payload) = read_tcp_frame(reader).await?;
+    if channel != TCP_CHANNEL_CONTROL {
+        return Err(SessionError::UnexpectedChannel(channel));
+    }
+    Ok(serde_json::from_slice(&payload)?)
+}
+
+fn random_hex(num_bytes: usize) -> String {
+    let mut buf = vec![0u8; num_bytes];
+    rand::thread_rng().fill(&mut buf[..]);
+    hex::encode(buf)
+}
+
+fn now_us() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros() as u64
+}
+
+#[derive(Debug, Clone)]
+pub struct ReceiverConfig {
+    pub tcp_bind: SocketAddr,
+    pub udp_bind: SocketAddr,
+    pub pin: Option<String>,
+    pub preemption_policy: PreemptionPolicy,
+    pub supported_codecs: Vec<String>,
+    pub grace_period: Duration,
+    pub max_bitrate_kbps: u32,
+    pub disable_udp_probe_reply: bool,
+    pub tls_identity: Option<DeviceTlsIdentity>,
+}
+
+impl Default for ReceiverConfig {
+    fn default() -> Self {
+        Self {
+            tcp_bind: SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                crate::DEFAULT_CONTROL_PORT,
+            ),
+            udp_bind: SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                crate::DEFAULT_MEDIA_UDP_PORT,
+            ),
+            pin: None,
+            preemption_policy: PreemptionPolicy::LastWins,
+            supported_codecs: vec!["h265".into(), "h264".into()],
+            grace_period: Duration::from_secs(15),
+            max_bitrate_kbps: 20_000,
+            disable_udp_probe_reply: false,
+            tls_identity: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReceiverEvent {
+    SessionConnected {
+        session_id: String,
+        client_name: String,
+        selected_codec: String,
+        mode: CastMode,
+        width: u32,
+        height: u32,
+        fps: u32,
+        audio_enabled: bool,
+    },
+    TransportSelected {
+        session_id: String,
+        transport: TransportMode,
+    },
+    VideoFrame(AssembledFrame),
+    AudioFrame(AssembledFrame),
+    ModeSwitched {
+        session_id: String,
+        mode: CastMode,
+        width: u32,
+        height: u32,
+        fps: u32,
+    },
+    AudioToggled {
+        session_id: String,
+        enabled: bool,
+    },
+    ClientPreempted {
+        displaced_client_name: String,
+        new_client_name: String,
+    },
+    ReconnectGraceStarted {
+        session_id: String,
+        grace_period_sec: u32,
+    },
+    SessionResumed {
+        session_id: String,
+    },
+    SessionEnded {
+        session_id: String,
+        reason: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct LivePolicy {
+    pin: Option<String>,
+    preemption_policy: PreemptionPolicy,
+}
+
+enum SessionPhase {
+    Active { conn_id: u64 },
+    ReconnectGrace { grace_gen: u64 },
+}
+
+struct ActiveSession {
+    session_id: String,
+    session_token: String,
+    client_name: String,
+    phase: SessionPhase,
+    ctrl_tx: Option<mpsc::Sender<ControlMessage>>,
+    assembler: FrameAssembler,
+    udp_peer: Option<SocketAddr>,
+}
+
+struct ServerState {
+    next_conn_id: u64,
+    next_grace_gen: u64,
+    active: Option<ActiveSession>,
+    external_busy_caster: Option<String>,
+}
+
+fn emit_control_event(
+    event_tx: &broadcast::Sender<ReceiverEvent>,
+    control_event_tx: &broadcast::Sender<ReceiverEvent>,
+    event: ReceiverEvent,
+) {
+    let _ = control_event_tx.send(event.clone());
+    let _ = event_tx.send(event);
+}
+
+pub struct ReceiverServer {
+    tcp_addr: SocketAddr,
+    udp_addr: SocketAddr,
+    cert_sha256: String,
+    state: Arc<Mutex<ServerState>>,
+    policy: Arc<RwLock<LivePolicy>>,
+    event_tx: broadcast::Sender<ReceiverEvent>,
+    control_event_tx: broadcast::Sender<ReceiverEvent>,
+    shutdown_tx: watch::Sender<bool>,
+    accept_task: tokio::task::JoinHandle<()>,
+    udp_task: tokio::task::JoinHandle<()>,
+}
+
+impl ReceiverServer {
+    pub async fn start(config: ReceiverConfig) -> Result<Self, SessionError> {
+        let identity = match config.tls_identity.clone() {
+            Some(id) => id,
+            None => DeviceTlsIdentity::generate()?,
+        };
+        let cert_sha256 = identity.cert_sha256.clone();
+        let tls_acceptor = build_tls_acceptor(&identity)?;
+
+        let tcp_listener = TcpListener::bind(config.tcp_bind).await?;
+        let tcp_addr = tcp_listener.local_addr()?;
+
+        let udp_socket = Arc::new(UdpSocket::bind(config.udp_bind).await?);
+        let udp_addr = udp_socket.local_addr()?;
+
+        let (event_tx, _) = broadcast::channel(512);
+        let (control_event_tx, _) = broadcast::channel(256);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+        let state = Arc::new(Mutex::new(ServerState {
+            next_conn_id: 1,
+            next_grace_gen: 1,
+            active: None,
+            external_busy_caster: None,
+        }));
+        let policy = Arc::new(RwLock::new(LivePolicy {
+            pin: config.pin.clone(),
+            preemption_policy: config.preemption_policy,
+        }));
+        let config = Arc::new(config);
+
+        let udp_task = {
+            let udp_socket = Arc::clone(&udp_socket);
+            let state = Arc::clone(&state);
+            let event_tx = event_tx.clone();
+            let config = Arc::clone(&config);
+            let mut shutdown_rx = shutdown_rx.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                loop {
+                    tokio::select! {
+                        _ = shutdown_rx.changed() => {
+                            if *shutdown_rx.borrow() {
+                                break;
+                            }
+                        }
+                        recv = udp_socket.recv_from(&mut buf) => {
+                            let (len, peer) = match recv {
+                                Ok(v) => v,
+                                Err(_) => break,
+                            };
+                            let pkt = &buf[..len];
+                            let Ok(hdr) = MediaHeader::from_bytes(pkt) else {
+                                continue;
+                            };
+                            match hdr.pkt_type {
+                                PacketType::Probe => {
+                                    let authenticated = {
+                                        let mut guard = state.lock().await;
+                                        if let Some(active) = guard.active.as_mut() {
+                                            if matches!(active.phase, SessionPhase::Active { .. })
+                                                && verify_authenticated_probe_packet(
+                                                    pkt,
+                                                    &active.session_id,
+                                                    &active.session_token,
+                                                )
+                                            {
+                                                active.udp_peer = Some(peer);
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        } else {
+                                            false
+                                        }
+                                    };
+                                    if authenticated && !config.disable_udp_probe_reply {
+                                        let _ = udp_socket.send_to(pkt, peer).await;
+                                    }
+                                }
+                                PacketType::Video | PacketType::Audio => {
+                                    let (out, ctrl_tx) = {
+                                        let mut guard = state.lock().await;
+                                        let Some(active) = guard.active.as_mut() else {
+                                            continue;
+                                        };
+                                        if !matches!(active.phase, SessionPhase::Active { .. }) {
+                                            continue;
+                                        }
+                                        if active.udp_peer != Some(peer) {
+                                            // Discard unauthenticated or stale displaced session packets
+                                            continue;
+                                        }
+                                        let out = active.assembler.push_packet(pkt);
+                                        (out, active.ctrl_tx.clone())
+                                    };
+                                    if let Ok(out) = out {
+                                        if !out.nack_seqs.is_empty() {
+                                            if let Ok(nack_pkt) = make_nack_packet(&out.nack_seqs) {
+                                                let _ = udp_socket.send_to(&nack_pkt, peer).await;
+                                            }
+                                        }
+                                        if out.request_force_idr {
+                                            if let Some(tx) = ctrl_tx {
+                                                let _ = tx.try_send(ControlMessage::ForceIdr {});
+                                            }
+                                        }
+                                        if let Some(frame) = out.frame {
+                                            let ev = match frame.pkt_type {
+                                                PacketType::Video => ReceiverEvent::VideoFrame(frame),
+                                                PacketType::Audio => ReceiverEvent::AudioFrame(frame),
+                                                _ => continue,
+                                            };
+                                            let _ = event_tx.send(ev);
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            })
+        };
+
+        let accept_task = {
+            let state = Arc::clone(&state);
+            let policy = Arc::clone(&policy);
+            let event_tx = event_tx.clone();
+            let control_event_tx = control_event_tx.clone();
+            let config = Arc::clone(&config);
+            let mut shutdown_rx = shutdown_rx.clone();
+            tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = shutdown_rx.changed() => {
+                            if *shutdown_rx.borrow() {
+                                break;
+                            }
+                        }
+                        accepted = tcp_listener.accept() => {
+                            let (stream, _peer) = match accepted {
+                                Ok(v) => v,
+                                Err(_) => break,
+                            };
+                            let _ = stream.set_nodelay(true);
+                            let state = Arc::clone(&state);
+                            let policy = Arc::clone(&policy);
+                            let event_tx = event_tx.clone();
+                            let control_event_tx = control_event_tx.clone();
+                            let config = Arc::clone(&config);
+                            let tls_acceptor = tls_acceptor.clone();
+                            let udp_port = udp_addr.port();
+                            let shutdown_rx = shutdown_rx.clone();
+                            tokio::spawn(async move {
+                                let Ok(Ok(tls_stream)) = timeout(
+                                    DEFAULT_CONNECT_TIMEOUT,
+                                    accept_tls_stream(tls_acceptor, stream),
+                                )
+                                .await
+                                else {
+                                    return;
+                                };
+                                let _ = handle_tcp_connection(
+                                    tls_stream,
+                                    state,
+                                    policy,
+                                    event_tx,
+                                    control_event_tx,
+                                    config,
+                                    udp_port,
+                                    shutdown_rx,
+                                )
+                                .await;
+                            });
+                        }
+                    }
+                }
+            })
+        };
+
+        Ok(Self {
+            tcp_addr,
+            udp_addr,
+            cert_sha256,
+            state,
+            policy,
+            event_tx,
+            control_event_tx,
+            shutdown_tx,
+            accept_task,
+            udp_task,
+        })
+    }
+
+    pub fn tcp_addr(&self) -> SocketAddr {
+        self.tcp_addr
+    }
+
+    pub fn udp_addr(&self) -> SocketAddr {
+        self.udp_addr
+    }
+
+    pub fn cert_sha256(&self) -> &str {
+        &self.cert_sha256
+    }
+
+    pub fn subscribe_events(&self) -> broadcast::Receiver<ReceiverEvent> {
+        self.event_tx.subscribe()
+    }
+
+    pub fn subscribe_control_events(&self) -> broadcast::Receiver<ReceiverEvent> {
+        self.control_event_tx.subscribe()
+    }
+
+    pub async fn update_policy(&self, pin: Option<String>, preemption_policy: PreemptionPolicy) {
+        let mut guard = self.policy.write().await;
+        guard.pin = pin;
+        guard.preemption_policy = preemption_policy;
+    }
+
+    pub async fn set_external_busy(&self, caster_name: Option<String>) {
+        let mut guard = self.state.lock().await;
+        guard.external_busy_caster = caster_name.filter(|s| !s.is_empty());
+    }
+
+    pub async fn preempt_active(&self, by_client_name: &str) -> bool {
+        let taken = {
+            let mut guard = self.state.lock().await;
+            guard.active.take()
+        };
+        if let Some(active) = taken {
+            if let Some(tx) = active.ctrl_tx {
+                let _ = tx
+                    .send(ControlMessage::Preempted {
+                        by_client_name: by_client_name.to_string(),
+                    })
+                    .await;
+            }
+            emit_control_event(
+                &self.event_tx,
+                &self.control_event_tx,
+                ReceiverEvent::SessionEnded {
+                    session_id: active.session_id,
+                    reason: "preempted_by_airplay".to_string(),
+                },
+            );
+            true
+        } else {
+            false
+        }
+    }
+
+    pub async fn force_disconnect(&self, reason: &str) -> bool {
+        let taken = {
+            let mut guard = self.state.lock().await;
+            guard.active.take()
+        };
+        if let Some(active) = taken {
+            if let Some(tx) = active.ctrl_tx {
+                let _ = tx
+                    .send(ControlMessage::Bye {
+                        reason: reason.to_string(),
+                    })
+                    .await;
+            }
+            emit_control_event(
+                &self.event_tx,
+                &self.control_event_tx,
+                ReceiverEvent::SessionEnded {
+                    session_id: active.session_id,
+                    reason: reason.to_string(),
+                },
+            );
+            true
+        } else {
+            false
+        }
+    }
+
+    pub async fn request_keyframe(&self) -> bool {
+        let tx = {
+            let guard = self.state.lock().await;
+            match guard.active.as_ref() {
+                Some(active) if matches!(active.phase, SessionPhase::Active { .. }) => {
+                    active.ctrl_tx.clone()
+                }
+                _ => None,
+            }
+        };
+        if let Some(tx) = tx {
+            tx.try_send(ControlMessage::ForceIdr {}).is_ok()
+        } else {
+            false
+        }
+    }
+
+    pub async fn shutdown(self) {
+        let _ = self.shutdown_tx.send(true);
+        let _ = self.accept_task.await;
+        let _ = self.udp_task.await;
+    }
+}
+
+async fn accept_tls_stream(
+    acceptor: TlsAcceptor,
+    stream: TcpStream,
+) -> std::io::Result<ServerTlsStream<TcpStream>> {
+    acceptor.accept(stream).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_tcp_connection(
+    mut stream: ServerTlsStream<TcpStream>,
+    state: Arc<Mutex<ServerState>>,
+    policy: Arc<RwLock<LivePolicy>>,
+    event_tx: broadcast::Sender<ReceiverEvent>,
+    control_event_tx: broadcast::Sender<ReceiverEvent>,
+    config: Arc<ReceiverConfig>,
+    udp_port: u16,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> Result<(), SessionError> {
+    let first_msg = timeout(DEFAULT_CONNECT_TIMEOUT, read_control_msg(&mut stream))
+        .await
+        .map_err(|_| SessionError::Timeout)??;
+
+    let (session_id, conn_id, mut ctrl_rx) = match first_msg {
+        ControlMessage::Hello {
+            client_name,
+            supported_codecs,
+            desired_mode,
+            width,
+            height,
+            fps,
+            audio_enabled,
+            ..
+        } => {
+            let live_policy = policy.read().await.clone();
+            if live_policy.preemption_policy == PreemptionPolicy::FirstLocked {
+                let external_caster = {
+                    let guard = state.lock().await;
+                    if guard.active.is_none() {
+                        guard.external_busy_caster.clone()
+                    } else {
+                        None
+                    }
+                };
+                if let Some(caster) = external_caster {
+                    let _ = write_control_msg(
+                        &mut stream,
+                        &ControlMessage::Reject {
+                            code: "BUSY_LOCKED".into(),
+                            reason: "Receiver is locked by active caster".into(),
+                            current_caster: Some(caster),
+                        },
+                    )
+                    .await;
+                    return Ok(());
+                }
+            }
+
+            if let Some(expected_pin) = live_policy.pin.as_deref() {
+                let nonce = generate_nonce();
+                write_control_msg(
+                    &mut stream,
+                    &ControlMessage::Challenge {
+                        nonce: nonce.clone(),
+                        pin_required: true,
+                    },
+                )
+                .await?;
+
+                let auth_msg = timeout(DEFAULT_CONNECT_TIMEOUT, read_control_msg(&mut stream))
+                    .await
+                    .map_err(|_| SessionError::Timeout)??;
+                match auth_msg {
+                    ControlMessage::Auth { pin_hmac } => {
+                        if !verify_pin_hmac(&nonce, expected_pin, &pin_hmac) {
+                            let _ = write_control_msg(
+                                &mut stream,
+                                &ControlMessage::Reject {
+                                    code: "INVALID_PIN".into(),
+                                    reason: "Invalid 4-digit PIN".into(),
+                                    current_caster: None,
+                                },
+                            )
+                            .await;
+                            return Ok(());
+                        }
+                    }
+                    _ => {
+                        let _ = write_control_msg(
+                            &mut stream,
+                            &ControlMessage::Reject {
+                                code: "AUTH_REQUIRED".into(),
+                                reason: "Expected AUTH response".into(),
+                                current_caster: None,
+                            },
+                        )
+                        .await;
+                        return Ok(());
+                    }
+                }
+            }
+
+            let selected_codec = supported_codecs
+                .iter()
+                .find(|c| config.supported_codecs.contains(c))
+                .cloned()
+                .unwrap_or_else(|| "h264".to_string());
+
+            let (ctrl_tx, ctrl_rx) = mpsc::channel::<ControlMessage>(64);
+            let session_id = format!("sess-{}", random_hex(6));
+            let session_token = format!("tok_{}", random_hex(16));
+
+            let current_policy = policy.read().await.preemption_policy;
+            let (conn_id, displaced_tx_and_name) = {
+                let mut guard = state.lock().await;
+                if current_policy == PreemptionPolicy::FirstLocked {
+                    let locked_by = guard
+                        .active
+                        .as_ref()
+                        .map(|existing| existing.client_name.clone())
+                        .or_else(|| guard.external_busy_caster.clone());
+                    if let Some(caster) = locked_by {
+                        drop(guard);
+                        let _ = write_control_msg(
+                            &mut stream,
+                            &ControlMessage::Reject {
+                                code: "BUSY_LOCKED".into(),
+                                reason: "Receiver is locked by active caster".into(),
+                                current_caster: Some(caster),
+                            },
+                        )
+                        .await;
+                        return Ok(());
+                    }
+                }
+
+                let displaced = guard
+                    .active
+                    .take()
+                    .map(|old| (old.ctrl_tx, old.client_name));
+                let conn_id = guard.next_conn_id;
+                guard.next_conn_id += 1;
+                guard.active = Some(ActiveSession {
+                    session_id: session_id.clone(),
+                    session_token: session_token.clone(),
+                    client_name: client_name.clone(),
+                    phase: SessionPhase::Active { conn_id },
+                    ctrl_tx: Some(ctrl_tx),
+                    assembler: FrameAssembler::new(),
+                    udp_peer: None,
+                });
+                (conn_id, displaced)
+            };
+
+            if let Some((old_tx, displaced_name)) = displaced_tx_and_name {
+                if let Some(tx) = old_tx {
+                    let _ = tx
+                        .send(ControlMessage::Preempted {
+                            by_client_name: client_name.clone(),
+                        })
+                        .await;
+                }
+                emit_control_event(
+                    &event_tx,
+                    &control_event_tx,
+                    ReceiverEvent::ClientPreempted {
+                        displaced_client_name: displaced_name,
+                        new_client_name: client_name.clone(),
+                    },
+                );
+            }
+
+            let grace_period_sec = config.grace_period.as_secs().max(1) as u32;
+            write_control_msg(
+                &mut stream,
+                &ControlMessage::Welcome {
+                    session_id: session_id.clone(),
+                    session_token,
+                    selected_codec: selected_codec.clone(),
+                    udp_media_port: udp_port,
+                    initial_bitrate_kbps: config.max_bitrate_kbps,
+                    grace_period_sec,
+                },
+            )
+            .await?;
+
+            emit_control_event(
+                &event_tx,
+                &control_event_tx,
+                ReceiverEvent::SessionConnected {
+                    session_id: session_id.clone(),
+                    client_name,
+                    selected_codec,
+                    mode: desired_mode,
+                    width,
+                    height,
+                    fps,
+                    audio_enabled,
+                },
+            );
+
+            (session_id, conn_id, ctrl_rx)
+        }
+        ControlMessage::ResumeSession {
+            session_id,
+            session_token,
+        } => {
+            let (ctrl_tx, ctrl_rx) = mpsc::channel::<ControlMessage>(64);
+            let conn_id = {
+                let mut guard = state.lock().await;
+                let valid = match guard.active.as_ref() {
+                    Some(active) => {
+                        active.session_id == session_id
+                            && bool::from(
+                                active
+                                    .session_token
+                                    .as_bytes()
+                                    .ct_eq(session_token.as_bytes()),
+                            )
+                    }
+                    None => false,
+                };
+
+                if !valid {
+                    drop(guard);
+                    let _ = write_control_msg(
+                        &mut stream,
+                        &ControlMessage::Reject {
+                            code: "INVALID_SESSION".into(),
+                            reason: "Session token invalid or expired".into(),
+                            current_caster: None,
+                        },
+                    )
+                    .await;
+                    return Ok(());
+                }
+
+                let conn_id = guard.next_conn_id;
+                guard.next_conn_id += 1;
+                if let Some(active) = guard.active.as_mut() {
+                    active.phase = SessionPhase::Active { conn_id };
+                    active.ctrl_tx = Some(ctrl_tx);
+                    active.assembler = FrameAssembler::new();
+                    active.udp_peer = None;
+                }
+                conn_id
+            };
+
+            write_control_msg(
+                &mut stream,
+                &ControlMessage::ResumeOk {
+                    udp_media_port: udp_port,
+                },
+            )
+            .await?;
+            emit_control_event(
+                &event_tx,
+                &control_event_tx,
+                ReceiverEvent::SessionResumed {
+                    session_id: session_id.clone(),
+                },
+            );
+
+            (session_id, conn_id, ctrl_rx)
+        }
+        other => {
+            let _ = write_control_msg(
+                &mut stream,
+                &ControlMessage::Reject {
+                    code: "PROTOCOL_ERROR".into(),
+                    reason: format!("Expected HELLO or RESUME_SESSION, got {other:?}"),
+                    current_caster: None,
+                },
+            )
+            .await;
+            return Ok(());
+        }
+    };
+
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    let (term_done_tx, mut term_done_rx) = oneshot::channel::<String>();
+
+    let writer_task = tokio::spawn(async move {
+        let mut term_done_tx = Some(term_done_tx);
+        while let Some(msg) = ctrl_rx.recv().await {
+            let term_reason = match &msg {
+                ControlMessage::Preempted { .. } => Some("preempted".to_string()),
+                ControlMessage::Bye { reason } => Some(reason.clone()),
+                _ => None,
+            };
+            if write_control_msg(&mut writer, &msg).await.is_err() {
+                break;
+            }
+            if let Some(reason) = term_reason {
+                let _ = writer.shutdown().await;
+                if let Some(tx) = term_done_tx.take() {
+                    let _ = tx.send(reason);
+                }
+                break;
+            }
+        }
+    });
+
+    let mut clean_bye_reason: Option<String> = None;
+
+    loop {
+        tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    clean_bye_reason = Some("server_shutdown".into());
+                    break;
+                }
+            }
+            res = &mut term_done_rx => {
+                clean_bye_reason = Some(res.unwrap_or_else(|_| "preempted".into()));
+                break;
+            }
+            frame = read_tcp_frame(&mut reader) => {
+                let (channel, payload) = match frame {
+                    Ok(v) => v,
+                    Err(_) => break,
+                };
+                match channel {
+                    TCP_CHANNEL_CONTROL => {
+                        let Ok(msg) = serde_json::from_slice::<ControlMessage>(&payload) else {
+                            continue;
+                        };
+                        match msg {
+                            ControlMessage::StartStream { transport } => {
+                                emit_control_event(
+                                    &event_tx,
+                                    &control_event_tx,
+                                    ReceiverEvent::TransportSelected {
+                                        session_id: session_id.clone(),
+                                        transport,
+                                    },
+                                );
+                            }
+                            ControlMessage::SwitchMode { mode, width, height, fps } => {
+                                emit_control_event(
+                                    &event_tx,
+                                    &control_event_tx,
+                                    ReceiverEvent::ModeSwitched {
+                                        session_id: session_id.clone(),
+                                        mode,
+                                        width,
+                                        height,
+                                        fps,
+                                    },
+                                );
+                            }
+                            ControlMessage::SetAudio { enabled } => {
+                                emit_control_event(
+                                    &event_tx,
+                                    &control_event_tx,
+                                    ReceiverEvent::AudioToggled {
+                                        session_id: session_id.clone(),
+                                        enabled,
+                                    },
+                                );
+                            }
+                            ControlMessage::Ping { ts_us } => {
+                                let tx = {
+                                    let guard = state.lock().await;
+                                    guard.active.as_ref().and_then(|a| {
+                                        if matches!(a.phase, SessionPhase::Active { conn_id: cid } if cid == conn_id) {
+                                            a.ctrl_tx.clone()
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                };
+                                if let Some(tx) = tx {
+                                    let _ = tx.send(ControlMessage::Pong { ts_us }).await;
+                                }
+                            }
+                            ControlMessage::Bye { reason } => {
+                                clean_bye_reason = Some(reason);
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                    TCP_CHANNEL_MEDIA => {
+                        let (out, ctrl_tx) = {
+                            let mut guard = state.lock().await;
+                            let Some(active) = guard.active.as_mut() else {
+                                break;
+                            };
+                            if !matches!(active.phase, SessionPhase::Active { conn_id: cid } if cid == conn_id) {
+                                break;
+                            }
+                            (active.assembler.push_packet(&payload), active.ctrl_tx.clone())
+                        };
+                        if let Ok(out) = out {
+                            if !out.nack_seqs.is_empty() {
+                                if let Some(tx) = &ctrl_tx {
+                                    let _ = tx.try_send(ControlMessage::Nack { seq_nums: out.nack_seqs });
+                                }
+                            }
+                            if out.request_force_idr {
+                                if let Some(tx) = &ctrl_tx {
+                                    let _ = tx.try_send(ControlMessage::ForceIdr {});
+                                }
+                            }
+                            if let Some(frame) = out.frame {
+                                let ev = match frame.pkt_type {
+                                    PacketType::Video => ReceiverEvent::VideoFrame(frame),
+                                    PacketType::Audio => ReceiverEvent::AudioFrame(frame),
+                                    _ => continue,
+                                };
+                                let _ = event_tx.send(ev);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // Check if this connection is still the active connection
+    let mut start_grace: Option<(String, u64)> = None;
+    {
+        let mut guard = state.lock().await;
+        let is_still_owner = matches!(
+            guard.active.as_ref().map(|a| &a.phase),
+            Some(SessionPhase::Active { conn_id: cid }) if *cid == conn_id
+        );
+        if is_still_owner {
+            if let Some(reason) = clean_bye_reason {
+                let ended_sid = guard
+                    .active
+                    .take()
+                    .map(|a| a.session_id)
+                    .unwrap_or_else(|| session_id.clone());
+                emit_control_event(
+                    &event_tx,
+                    &control_event_tx,
+                    ReceiverEvent::SessionEnded {
+                        session_id: ended_sid,
+                        reason,
+                    },
+                );
+            } else {
+                // Unexpected connection drop -> enter 15s (configurable) reconnect grace period
+                let grace_gen = guard.next_grace_gen;
+                guard.next_grace_gen += 1;
+                if let Some(active) = guard.active.as_mut() {
+                    active.phase = SessionPhase::ReconnectGrace { grace_gen };
+                    active.ctrl_tx = None;
+                    active.udp_peer = None;
+                    start_grace = Some((active.session_id.clone(), grace_gen));
+                }
+            }
+        }
+    }
+
+    if let Some((grace_session_id, grace_gen)) = start_grace {
+        let grace_period = config.grace_period;
+        emit_control_event(
+            &event_tx,
+            &control_event_tx,
+            ReceiverEvent::ReconnectGraceStarted {
+                session_id: grace_session_id.clone(),
+                grace_period_sec: grace_period.as_secs().max(1) as u32,
+            },
+        );
+
+        let state = Arc::clone(&state);
+        let event_tx = event_tx.clone();
+        let control_event_tx = control_event_tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(grace_period).await;
+            let mut guard = state.lock().await;
+            let expired = matches!(
+                guard.active.as_ref().map(|a| &a.phase),
+                Some(SessionPhase::ReconnectGrace { grace_gen: g }) if *g == grace_gen
+            );
+            if expired {
+                let ended_sid = guard
+                    .active
+                    .take()
+                    .map(|a| a.session_id)
+                    .unwrap_or(grace_session_id);
+                emit_control_event(
+                    &event_tx,
+                    &control_event_tx,
+                    ReceiverEvent::SessionEnded {
+                        session_id: ended_sid,
+                        reason: "reconnect_timeout".into(),
+                    },
+                );
+            }
+        });
+    }
+
+    writer_task.abort();
+    let _ = writer_task.await;
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+pub struct SenderConfig {
+    pub client_id: String,
+    pub client_name: String,
+    pub platform: String,
+    pub supported_codecs: Vec<String>,
+    pub desired_mode: CastMode,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub audio_enabled: bool,
+    pub pin: Option<String>,
+    pub udp_probe_timeout: Duration,
+    pub force_tcp_fallback: bool,
+    pub expected_server_cert_sha256: Option<String>,
+    pub connect_timeout: Duration,
+}
+
+impl Default for SenderConfig {
+    fn default() -> Self {
+        Self {
+            client_id: format!("client-{}", random_hex(4)),
+            client_name: "QuickScreen Desktop".into(),
+            platform: "macos".into(),
+            supported_codecs: vec!["h265".into(), "h264".into()],
+            desired_mode: CastMode::Extend,
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            audio_enabled: true,
+            pin: None,
+            udp_probe_timeout: Duration::from_millis(500),
+            force_tcp_fallback: false,
+            expected_server_cert_sha256: None,
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SenderEvent {
+    Preempted { by_client_name: String },
+    TerminatedByHost { reason: String },
+    ForceIdrRequested,
+    BitrateHint { target_kbps: u32 },
+    Disconnected,
+}
+
+enum OutboundTcpFrame {
+    Control(ControlMessage),
+    Media(Vec<u8>),
+}
+
+type PendingPongSlot = Arc<Mutex<Option<(u64, oneshot::Sender<u64>)>>>;
+
+pub struct SenderClient {
+    welcome: WelcomeInfo,
+    transport_mode: TransportMode,
+    server_cert_sha256: String,
+    packetizer: Arc<Mutex<MediaPacketizer>>,
+    tcp_tx: mpsc::Sender<OutboundTcpFrame>,
+    udp_socket: Option<Arc<UdpSocket>>,
+    udp_target: SocketAddr,
+    pending_pong: PendingPongSlot,
+    event_tx: broadcast::Sender<SenderEvent>,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+async fn connect_tls_client(
+    tcp_addr: SocketAddr,
+    expected_server_cert_sha256: Option<String>,
+    connect_timeout: Duration,
+) -> Result<(tokio_rustls::client::TlsStream<TcpStream>, String), SessionError> {
+    let tcp_stream = timeout(connect_timeout, TcpStream::connect(tcp_addr))
+        .await
+        .map_err(|_| SessionError::Timeout)??;
+    let _ = tcp_stream.set_nodelay(true);
+
+    let has_expected = expected_server_cert_sha256
+        .as_deref()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+    let (connector, observed_slot) = build_tls_connector(expected_server_cert_sha256)?;
+
+    let tls_result = timeout(
+        connect_timeout,
+        connector.connect(tls_server_name(), tcp_stream),
+    )
+    .await
+    .map_err(|_| SessionError::Timeout)?;
+
+    match tls_result {
+        Ok(tls_stream) => {
+            let observed = observed_slot
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+                .unwrap_or_default();
+            Ok((tls_stream, observed))
+        }
+        Err(io_err) => {
+            if has_expected {
+                if let Some(observed) = observed_slot.lock().ok().and_then(|g| g.clone()) {
+                    return Err(SessionError::TlsUntrusted {
+                        server_cert_sha256: observed,
+                    });
+                }
+            }
+            Err(SessionError::Io(io_err))
+        }
+    }
+}
+
+impl SenderClient {
+    pub async fn connect(tcp_addr: SocketAddr, config: SenderConfig) -> Result<Self, SessionError> {
+        let connect_timeout = if config.connect_timeout.is_zero() {
+            DEFAULT_CONNECT_TIMEOUT
+        } else {
+            config.connect_timeout
+        };
+        let (mut stream, server_cert_sha256) = connect_tls_client(
+            tcp_addr,
+            config.expected_server_cert_sha256.clone(),
+            connect_timeout,
+        )
+        .await?;
+
+        timeout(
+            connect_timeout,
+            write_control_msg(
+                &mut stream,
+                &ControlMessage::Hello {
+                    protocol_version: 1,
+                    client_id: config.client_id,
+                    client_name: config.client_name,
+                    platform: config.platform,
+                    supported_codecs: config.supported_codecs,
+                    desired_mode: config.desired_mode,
+                    width: config.width,
+                    height: config.height,
+                    fps: config.fps,
+                    audio_enabled: config.audio_enabled,
+                },
+            ),
+        )
+        .await
+        .map_err(|_| SessionError::Timeout)??;
+
+        let mut resp = timeout(connect_timeout, read_control_msg(&mut stream))
+            .await
+            .map_err(|_| SessionError::Timeout)??;
+        if let ControlMessage::Challenge {
+            ref nonce,
+            pin_required,
+        } = resp
+        {
+            if pin_required {
+                let pin = config
+                    .pin
+                    .as_deref()
+                    .ok_or_else(|| SessionError::PinRequired {
+                        challenge_nonce: nonce.clone(),
+                        server_cert_sha256: server_cert_sha256.clone(),
+                    })?;
+                let pin_hmac =
+                    compute_pin_hmac(nonce, pin).map_err(|_| SessionError::InvalidPinFormat)?;
+                timeout(
+                    connect_timeout,
+                    write_control_msg(&mut stream, &ControlMessage::Auth { pin_hmac }),
+                )
+                .await
+                .map_err(|_| SessionError::Timeout)??;
+                resp = timeout(connect_timeout, read_control_msg(&mut stream))
+                    .await
+                    .map_err(|_| SessionError::Timeout)??;
+            }
+        }
+
+        let welcome = match resp {
+            ControlMessage::Welcome {
+                session_id,
+                session_token,
+                selected_codec,
+                udp_media_port,
+                initial_bitrate_kbps,
+                grace_period_sec,
+            } => WelcomeInfo {
+                session_id,
+                session_token,
+                selected_codec,
+                udp_media_port,
+                initial_bitrate_kbps,
+                grace_period_sec,
+            },
+            ControlMessage::Reject {
+                code,
+                reason,
+                current_caster,
+            } => {
+                return Err(SessionError::Rejected {
+                    code,
+                    reason,
+                    current_caster,
+                    server_cert_sha256,
+                });
+            }
+            other => {
+                return Err(SessionError::UnexpectedMessage(format!("{other:?}")));
+            }
+        };
+
+        Self::finish_setup(
+            stream,
+            tcp_addr.ip(),
+            welcome,
+            server_cert_sha256,
+            config.force_tcp_fallback,
+            config.udp_probe_timeout,
+        )
+        .await
+    }
+
+    pub async fn resume(
+        tcp_addr: SocketAddr,
+        session_id: String,
+        session_token: String,
+        force_tcp_fallback: bool,
+        udp_probe_timeout: Duration,
+    ) -> Result<Self, SessionError> {
+        Self::resume_with_options(
+            tcp_addr,
+            session_id,
+            session_token,
+            force_tcp_fallback,
+            udp_probe_timeout,
+            None,
+            DEFAULT_CONNECT_TIMEOUT,
+        )
+        .await
+    }
+
+    pub async fn resume_with_options(
+        tcp_addr: SocketAddr,
+        session_id: String,
+        session_token: String,
+        force_tcp_fallback: bool,
+        udp_probe_timeout: Duration,
+        expected_server_cert_sha256: Option<String>,
+        connect_timeout: Duration,
+    ) -> Result<Self, SessionError> {
+        let connect_timeout = if connect_timeout.is_zero() {
+            DEFAULT_CONNECT_TIMEOUT
+        } else {
+            connect_timeout
+        };
+        let (mut stream, server_cert_sha256) =
+            connect_tls_client(tcp_addr, expected_server_cert_sha256, connect_timeout).await?;
+
+        timeout(
+            connect_timeout,
+            write_control_msg(
+                &mut stream,
+                &ControlMessage::ResumeSession {
+                    session_id: session_id.clone(),
+                    session_token: session_token.clone(),
+                },
+            ),
+        )
+        .await
+        .map_err(|_| SessionError::Timeout)??;
+
+        let udp_media_port = match timeout(connect_timeout, read_control_msg(&mut stream))
+            .await
+            .map_err(|_| SessionError::Timeout)??
+        {
+            ControlMessage::ResumeOk { udp_media_port } => udp_media_port,
+            ControlMessage::Reject {
+                code,
+                reason,
+                current_caster,
+            } => {
+                return Err(SessionError::Rejected {
+                    code,
+                    reason,
+                    current_caster,
+                    server_cert_sha256,
+                });
+            }
+            other => {
+                return Err(SessionError::UnexpectedMessage(format!("{other:?}")));
+            }
+        };
+
+        let welcome = WelcomeInfo {
+            session_id,
+            session_token,
+            selected_codec: "h264".into(),
+            udp_media_port,
+            initial_bitrate_kbps: 20_000,
+            grace_period_sec: 15,
+        };
+
+        Self::finish_setup(
+            stream,
+            tcp_addr.ip(),
+            welcome,
+            server_cert_sha256,
+            force_tcp_fallback,
+            udp_probe_timeout,
+        )
+        .await
+    }
+
+    async fn finish_setup(
+        mut stream: tokio_rustls::client::TlsStream<TcpStream>,
+        server_ip: IpAddr,
+        welcome: WelcomeInfo,
+        server_cert_sha256: String,
+        force_tcp_fallback: bool,
+        udp_probe_timeout: Duration,
+    ) -> Result<Self, SessionError> {
+        let udp_target = SocketAddr::new(server_ip, welcome.udp_media_port);
+        let (transport_mode, udp_socket) = if force_tcp_fallback {
+            (TransportMode::TcpFallback, None)
+        } else {
+            let bind_ip = match server_ip {
+                IpAddr::V4(v4) if v4.is_loopback() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+                IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                IpAddr::V6(_) => IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+            };
+            let sock = UdpSocket::bind(SocketAddr::new(bind_ip, 0)).await?;
+            if probe_udp(
+                &sock,
+                udp_target,
+                &welcome.session_id,
+                &welcome.session_token,
+                udp_probe_timeout,
+            )
+            .await
+            {
+                (TransportMode::Udp, Some(Arc::new(sock)))
+            } else {
+                (TransportMode::TcpFallback, None)
+            }
+        };
+
+        write_control_msg(
+            &mut stream,
+            &ControlMessage::StartStream {
+                transport: transport_mode,
+            },
+        )
+        .await?;
+
+        let (mut reader, mut writer) = tokio::io::split(stream);
+        let (tcp_tx, mut tcp_rx) = mpsc::channel::<OutboundTcpFrame>(256);
+        let (event_tx, _) = broadcast::channel::<SenderEvent>(128);
+        let packetizer = Arc::new(Mutex::new(MediaPacketizer::new()));
+        let pending_pong: PendingPongSlot = Arc::new(Mutex::new(None));
+
+        let mut tasks = Vec::new();
+
+        // TCP writer task
+        tasks.push(tokio::spawn(async move {
+            while let Some(frame) = tcp_rx.recv().await {
+                let res = match frame {
+                    OutboundTcpFrame::Control(msg) => write_control_msg(&mut writer, &msg).await,
+                    OutboundTcpFrame::Media(bytes) => {
+                        write_tcp_frame(&mut writer, TCP_CHANNEL_MEDIA, &bytes).await
+                    }
+                };
+                if res.is_err() {
+                    break;
+                }
+            }
+        }));
+
+        // TCP reader task
+        {
+            let event_tx = event_tx.clone();
+            let pending_pong = Arc::clone(&pending_pong);
+            let packetizer = Arc::clone(&packetizer);
+            let tcp_tx_retransmit = tcp_tx.clone();
+            tasks.push(tokio::spawn(async move {
+                let mut was_preempted = false;
+                let mut was_terminated = false;
+                loop {
+                    let Ok((channel, payload)) = read_tcp_frame(&mut reader).await else {
+                        break;
+                    };
+                    if channel != TCP_CHANNEL_CONTROL {
+                        continue;
+                    }
+                    let Ok(msg) = serde_json::from_slice::<ControlMessage>(&payload) else {
+                        continue;
+                    };
+                    match msg {
+                        ControlMessage::Pong { ts_us } => {
+                            let mut guard = pending_pong.lock().await;
+                            if let Some((expected, tx)) = guard.take() {
+                                if expected == ts_us {
+                                    let _ = tx.send(now_us().saturating_sub(ts_us));
+                                }
+                            }
+                        }
+                        ControlMessage::Preempted { by_client_name } => {
+                            was_preempted = true;
+                            let _ = event_tx.send(SenderEvent::Preempted { by_client_name });
+                        }
+                        ControlMessage::Bye { reason } => {
+                            was_terminated = true;
+                            if !was_preempted {
+                                let _ = event_tx.send(SenderEvent::TerminatedByHost { reason });
+                            }
+                            break;
+                        }
+                        ControlMessage::ForceIdr {} => {
+                            let _ = event_tx.send(SenderEvent::ForceIdrRequested);
+                        }
+                        ControlMessage::BitrateHint { target_kbps } => {
+                            let _ = event_tx.send(SenderEvent::BitrateHint { target_kbps });
+                        }
+                        ControlMessage::Nack { seq_nums } => {
+                            let resp = {
+                                let guard = packetizer.lock().await;
+                                guard.handle_nack(&seq_nums)
+                            };
+                            for pkt in resp.packets {
+                                let _ = tcp_tx_retransmit.try_send(OutboundTcpFrame::Media(pkt));
+                            }
+                            if resp.force_idr {
+                                let _ = event_tx.send(SenderEvent::ForceIdrRequested);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if !was_preempted && !was_terminated {
+                    let _ = event_tx.send(SenderEvent::Disconnected);
+                }
+            }));
+        }
+
+        // UDP NACK reader task when using UDP
+        if let Some(sock) = &udp_socket {
+            let sock = Arc::clone(sock);
+            let packetizer = Arc::clone(&packetizer);
+            let event_tx = event_tx.clone();
+            tasks.push(tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                while let Ok((len, _peer)) = sock.recv_from(&mut buf).await {
+                    if let Ok(seqs) = parse_nack_packet(&buf[..len]) {
+                        let resp = {
+                            let guard = packetizer.lock().await;
+                            guard.handle_nack(&seqs)
+                        };
+                        for pkt in resp.packets {
+                            let _ = sock.send_to(&pkt, udp_target).await;
+                        }
+                        if resp.force_idr {
+                            let _ = event_tx.send(SenderEvent::ForceIdrRequested);
+                        }
+                    }
+                }
+            }));
+        }
+
+        Ok(Self {
+            welcome,
+            transport_mode,
+            server_cert_sha256,
+            packetizer,
+            tcp_tx,
+            udp_socket,
+            udp_target,
+            pending_pong,
+            event_tx,
+            tasks,
+        })
+    }
+
+    pub fn welcome(&self) -> &WelcomeInfo {
+        &self.welcome
+    }
+
+    pub fn transport_mode(&self) -> TransportMode {
+        self.transport_mode
+    }
+
+    pub fn server_cert_sha256(&self) -> &str {
+        &self.server_cert_sha256
+    }
+
+    pub fn subscribe_events(&self) -> broadcast::Receiver<SenderEvent> {
+        self.event_tx.subscribe()
+    }
+
+    pub async fn send_video_frame(
+        &self,
+        frame_id: u32,
+        pts_ms: u32,
+        is_keyframe: bool,
+        is_codec_config: bool,
+        payload: &[u8],
+    ) -> Result<(), SessionError> {
+        let packets = {
+            let mut guard = self.packetizer.lock().await;
+            guard.packetize_video(frame_id, pts_ms, is_keyframe, is_codec_config, payload)?
+        };
+        self.send_media_packets(packets).await
+    }
+
+    pub async fn send_audio_frame(
+        &self,
+        frame_id: u32,
+        pts_ms: u32,
+        payload: &[u8],
+    ) -> Result<(), SessionError> {
+        let packets = {
+            let mut guard = self.packetizer.lock().await;
+            guard.packetize_audio(frame_id, pts_ms, payload)?
+        };
+        self.send_media_packets(packets).await
+    }
+
+    async fn send_media_packets(&self, packets: Vec<Vec<u8>>) -> Result<(), SessionError> {
+        match (&self.udp_socket, self.transport_mode) {
+            (Some(sock), TransportMode::Udp) => {
+                for pkt in packets {
+                    sock.send_to(&pkt, self.udp_target).await?;
+                }
+            }
+            _ => {
+                for pkt in packets {
+                    self.tcp_tx
+                        .send(OutboundTcpFrame::Media(pkt))
+                        .await
+                        .map_err(|_| SessionError::Closed)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn switch_mode(
+        &self,
+        mode: CastMode,
+        width: u32,
+        height: u32,
+        fps: u32,
+    ) -> Result<(), SessionError> {
+        self.tcp_tx
+            .send(OutboundTcpFrame::Control(ControlMessage::SwitchMode {
+                mode,
+                width,
+                height,
+                fps,
+            }))
+            .await
+            .map_err(|_| SessionError::Closed)
+    }
+
+    pub async fn set_audio(&self, enabled: bool) -> Result<(), SessionError> {
+        self.tcp_tx
+            .send(OutboundTcpFrame::Control(ControlMessage::SetAudio {
+                enabled,
+            }))
+            .await
+            .map_err(|_| SessionError::Closed)
+    }
+
+    pub async fn ping(&self) -> Result<u64, SessionError> {
+        let ts_us = now_us();
+        let (tx, rx) = oneshot::channel();
+        {
+            let mut guard = self.pending_pong.lock().await;
+            *guard = Some((ts_us, tx));
+        }
+        self.tcp_tx
+            .send(OutboundTcpFrame::Control(ControlMessage::Ping { ts_us }))
+            .await
+            .map_err(|_| SessionError::Closed)?;
+        timeout(Duration::from_secs(2), rx)
+            .await
+            .map_err(|_| SessionError::Timeout)?
+            .map_err(|_| SessionError::Closed)
+    }
+
+    pub async fn bye(self, reason: &str) -> Result<(), SessionError> {
+        let _ = self
+            .tcp_tx
+            .send(OutboundTcpFrame::Control(ControlMessage::Bye {
+                reason: reason.to_string(),
+            }))
+            .await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        self.abort_tasks();
+        Ok(())
+    }
+
+    pub fn drop_abruptly(self) {
+        self.abort_tasks();
+    }
+
+    fn abort_tasks(self) {
+        for task in self.tasks {
+            task.abort();
+        }
+    }
+}
+
+async fn probe_udp(
+    sock: &UdpSocket,
+    target: SocketAddr,
+    session_id: &str,
+    session_token: &str,
+    total_timeout: Duration,
+) -> bool {
+    let probe = make_authenticated_probe_packet(1, 0, session_id, session_token);
+    let mut buf = [0u8; 64];
+    let deadline = tokio::time::Instant::now() + total_timeout;
+
+    while tokio::time::Instant::now() < deadline {
+        if sock.send_to(&probe, target).await.is_err() {
+            return false;
+        }
+        let step = Duration::from_millis(80)
+            .min(deadline.saturating_duration_since(tokio::time::Instant::now()));
+        if step.is_zero() {
+            break;
+        }
+        if let Ok(Ok((len, _))) = timeout(step, sock.recv_from(&mut buf)).await {
+            if len >= MEDIA_HEADER_LEN
+                && verify_authenticated_probe_packet(&buf[..len], session_id, session_token)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}

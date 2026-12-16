@@ -1,0 +1,748 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>QuickScreen 交互式多端设计原型工作台</title>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <header class="studio-header">
+    <div class="studio-brand">
+      <svg class="studio-mark" width="28" height="28" viewBox="0 0 28 28" fill="none" aria-hidden="true">
+        <rect x="2" y="4" width="24" height="16" rx="3.5" stroke="currentColor" stroke-width="2.2"/>
+        <path d="M9 24h10M14 20v4" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/>
+        <path d="M10.5 14.5L14 10.5L17.5 14.5" stroke="#38bdf8" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+      </svg>
+      <div class="studio-brand-text">
+        <h1>QuickScreen 设计原型工作台</h1>
+      </div>
+    </div>
+
+    <div class="studio-tablist" role="tablist" aria-label="原型视图切换">
+      <button type="button" role="tab" id="tab-tv-mobile" aria-selected="true" tabindex="0" data-panel="panel-tv-mobile">
+        电视大屏 × 手机扫码配置
+      </button>
+      <button type="button" role="tab" id="tab-macos" aria-selected="false" tabindex="-1" data-panel="panel-macos">
+        macOS 客户端与菜单栏
+      </button>
+      <button type="button" role="tab" id="tab-ios" aria-selected="false" tabindex="-1" data-panel="panel-ios">
+        iOS AirPlay 与双引擎流转
+      </button>
+    </div>
+
+    <div class="studio-meta" id="global-sync-status">
+      <span class="status-dot" aria-hidden="true"></span>
+      <span class="tabular" id="header-room-sync">302 观澜会议室 · 待机中</span>
+    </div>
+  </header>
+
+  <main class="studio-main">
+    <!-- ==================== TAB 1: TV + MOBILE QR ADMIN ==================== -->
+    <section id="panel-tv-mobile" role="tabpanel" aria-labelledby="tab-tv-mobile" tabindex="0">
+      <div class="panel-inner split-workbench">
+        <!-- Left: 16:9 Android TV Screen -->
+        <div class="tv-stage-column">
+          <div class="stage-heading-row">
+            <h2>Android TV 端实时大屏预览</h2>
+            <div class="segmented-control" role="group" aria-label="快捷切换 TV 布局">
+              <button type="button" class="seg-btn is-active" data-layout-quick="split">经典左右分栏</button>
+              <button type="button" class="seg-btn" data-layout-quick="immersive">全屏沉浸壁纸</button>
+              <button type="button" class="seg-btn" data-layout-quick="guide">会议室投屏指引</button>
+            </div>
+          </div>
+
+          <div class="tv-bezel">
+            <div class="tv-screen layout-split theme-dark" id="tv-screen">
+              <!-- Fullscreen Background (Used in Immersive or ambient backdrop) -->
+              <div class="tv-bg-layer" id="tv-bg-layer"></div>
+              <div class="tv-bg-scrim" id="tv-bg-scrim"></div>
+
+              <!-- Standby Container -->
+              <div class="tv-standby-layer" id="tv-standby-layer">
+                <!-- Left Panel: Poster Slideshow or Meeting Guide -->
+                <div class="tv-left-pane" id="tv-left-pane">
+                  <div class="tv-poster-frame" id="tv-poster-frame">
+                    <div class="tv-poster-media fit-cover" id="tv-poster-media"></div>
+                    <div class="tv-slideshow-dots" id="tv-slideshow-dots" aria-hidden="true"></div>
+                  </div>
+
+                  <div class="tv-guide-card" id="tv-guide-card" hidden>
+                    <div class="guide-header">
+                      <h3>如何无线投屏到当前大屏</h3>
+                      <p>支持苹果原生 AirPlay 与 QuickScreen 跨平台无线副屏</p>
+                    </div>
+                    <div class="guide-steps">
+                      <div class="guide-step">
+                        <div class="guide-step-icon">iOS</div>
+                        <div>
+                          <strong>iPhone / iPad 原生镜像与直投</strong>
+                          <p>下拉控制中心点击「屏幕镜像」或视频 AirPlay，选择「<span class="js-room-name">302 观澜会议室</span>」</p>
+                        </div>
+                      </div>
+                      <div class="guide-step">
+                        <div class="guide-step-icon">Mac</div>
+                        <div>
+                          <strong>macOS 无线镜像 / 4K HiDPI 副屏</strong>
+                          <p>打开顶部菜单栏 QuickScreen，选定房间或输入快连码 <span class="tabular js-quick-code">000-5CC</span></p>
+                        </div>
+                      </div>
+                      <div class="guide-step">
+                        <div class="guide-step-icon">Win</div>
+                        <div>
+                          <strong>Windows 桌面镜像与扩展副屏</strong>
+                          <p>启动 QuickScreen 客户端，一键选择镜像或作为第二块扩展屏幕</p>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- Right Panel: Brand Logo + Company Name + Clock + Room + Meta + Version -->
+                <div class="tv-right-pane" id="tv-right-pane">
+                  <div class="tv-info-top">
+                    <div class="tv-logo-wrap" id="tv-logo-wrap">
+                      <img id="tv-logo-img" alt="公司 Logo" hidden>
+                      <div id="tv-logo-svg-host" class="tv-logo-svg-host"></div>
+                    </div>
+                    <div class="tv-company-name" id="tv-company-name">Wujie Studio</div>
+                  </div>
+
+                  <div class="tv-clock-block">
+                    <div class="tv-time tabular" id="tv-time">14:28</div>
+                    <div class="tv-date" id="tv-date">2026年12月16日 · 星期三</div>
+                  </div>
+
+                  <div class="tv-room-block">
+                    <div class="tv-room-row">
+                      <svg width="20" height="20" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                        <rect x="2.5" y="3.5" width="15" height="10.5" rx="2" stroke="currentColor" stroke-width="1.6"/>
+                        <path d="M7 16.5h6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+                      </svg>
+                      <span class="tv-room-name js-room-name" id="tv-room-name">302 观澜会议室</span>
+                    </div>
+
+                    <div class="tv-optional-lines">
+                      <div class="tv-info-line" id="tv-wifi-line">
+                        <span class="info-label">Wi-Fi</span>
+                        <span class="info-val" id="tv-wifi-text">Office-5G</span>
+                      </div>
+                      <div class="tv-info-line" id="tv-code-line">
+                        <span class="info-label">快连码</span>
+                        <span class="info-val tabular" id="tv-code-text">000-5CC · 192.168.1.88:9870</span>
+                      </div>
+                      <div class="tv-info-line" id="tv-pin-line" hidden>
+                        <span class="info-label">投屏 PIN</span>
+                        <span class="info-val tabular tv-pin-highlight" id="tv-pin-text">4829</span>
+                      </div>
+                    </div>
+
+                    <p class="tv-welcome-notice" id="tv-welcome-notice">支持 iPhone 屏幕镜像或使用 QuickScreen 桌面端无线扩展副屏</p>
+                  </div>
+
+                  <div class="tv-version-footer tabular" id="tv-version-footer">QuickScreen v1.0.0</div>
+                </div>
+
+                <!-- Bottom-left QR Code Overlay -->
+                <div class="tv-qr-card" id="tv-qr-card">
+                  <div class="tv-qr-matrix" id="tv-qr-matrix" aria-hidden="true"></div>
+                  <div class="tv-qr-copy">
+                    <strong>手机扫码配置（原型示意二维码）</strong>
+                    <span class="tabular">192.168.1.88:9980</span>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Active Casting Viewport (Zero Watermark Canvas) -->
+              <div class="tv-cast-layer" id="tv-cast-layer" hidden>
+                <div class="tv-cast-surface" id="tv-cast-surface"></div>
+                <div class="tv-reconnect-overlay" id="tv-reconnect-overlay" hidden>
+                  <div class="reconnect-card">
+                    <strong>网络波动，正在恢复信号…</strong>
+                    <p>电脑端虚拟副屏保持锁定不打乱窗口布局，剩余保活 <span class="tabular" id="tv-grace-countdown">15</span>s</p>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Transient 2.5s Top-Right OSD Toast -->
+              <div class="tv-toast" id="tv-toast" role="status" aria-live="polite" hidden></div>
+
+              <!-- Hidden Remote Control Ops Drawer (OK / Menu key) -->
+              <aside class="tv-remote-drawer" id="tv-remote-drawer" aria-label="电视遥控器运维抽屉" hidden>
+                <div class="drawer-header">
+                  <h3>本机快捷运维菜单</h3>
+                  <button type="button" class="icon-close-btn" id="btn-close-drawer" aria-label="关闭遥控器菜单">✕</button>
+                </div>
+                <div class="drawer-body">
+                  <div class="drawer-kv"><span>局域网地址</span><strong class="tabular">192.168.1.88:9980</strong></div>
+                  <div class="drawer-kv"><span>6 位快连码</span><strong class="tabular js-quick-code">000-5CC</strong></div>
+                  <div class="drawer-kv"><span>运行引擎</span><strong>UxPlay + QuickScreen Direct</strong></div>
+                  <div class="drawer-actions">
+                    <button type="button" class="drawer-btn" id="drawer-toggle-qr">临时显示/隐藏配置二维码</button>
+                    <button type="button" class="drawer-btn" id="drawer-disconnect">强制断开当前投屏</button>
+                    <button type="button" class="drawer-btn" id="drawer-reset-pwd">重置网页管理员密码</button>
+                    <button type="button" class="drawer-btn" id="drawer-toggle-oled">切换 OLED 像素微移防烧屏</button>
+                  </div>
+                </div>
+              </aside>
+            </div>
+          </div>
+
+          <!-- Remote Control & Simulation Action Bar -->
+          <div class="tv-sim-bar">
+            <div class="sim-bar-group">
+              <button type="button" class="action-btn" id="sim-remote-menu">遥控器 OK / 菜单键</button>
+              <button type="button" class="action-btn" id="sim-wifi-drop">模拟 Wi-Fi 闪断 (15s 保活)</button>
+              <button type="button" class="action-btn" id="sim-toggle-cast">预览投屏纯净画面 / 返回待机</button>
+            </div>
+            <div class="sim-bar-hint tabular" id="tv-live-metrics">
+              Logo 高度 56dp · 名称字号 32sp · 待机内存 ~78MB
+            </div>
+          </div>
+        </div>
+
+        <!-- Right: 390px Mobile Browser QR Config Simulator -->
+        <div class="mobile-stage-column">
+          <div class="stage-heading-row">
+            <h2>手机扫码 Web 配置页 (实时热更新)</h2>
+          </div>
+
+          <div class="phone-frame">
+            <div class="phone-browser-bar">
+              <span class="browser-url tabular">http://192.168.1.88:9980</span>
+              <span class="ws-state">WS 已连接</span>
+            </div>
+
+            <!-- Optional Password Lock Screen -->
+            <div class="phone-lock-screen" id="phone-lock-screen" hidden>
+              <div class="lock-card">
+                <h3>管理员配置已锁定</h3>
+                <p>输入管理员密码以修改大屏设置（默认测试密码：1234）</p>
+                <input type="password" id="input-unlock-pwd" class="text-input" placeholder="输入密码">
+                <button type="button" class="primary-btn full-width" id="btn-unlock-admin">解锁配置页</button>
+              </div>
+            </div>
+
+            <div class="phone-content" id="phone-content">
+              <div class="phone-status-strip">
+                <div>
+                  <strong class="js-room-name">302 观澜会议室</strong>
+                  <span id="phone-cast-summary">当前空闲 · 等待投屏</span>
+                </div>
+                <button type="button" class="ghost-danger-btn" id="phone-force-disconnect" hidden>断开投屏</button>
+              </div>
+
+              <!-- Mobile Sub-navigation -->
+              <div class="phone-subtabs" role="tablist" aria-label="手机配置分组">
+                <button type="button" role="tab" aria-selected="true" data-subtab="sub-brand">品牌文字</button>
+                <button type="button" role="tab" aria-selected="false" data-subtab="sub-layout">布局图库</button>
+                <button type="button" role="tab" aria-selected="false" data-subtab="sub-security">安全投屏</button>
+                <button type="button" role="tab" aria-selected="false" data-subtab="sub-ops">运维克隆</button>
+              </div>
+
+              <!-- Subtab 1: Brand, Logo Size & Company Name Size -->
+              <div class="phone-subpanel" id="sub-brand" role="tabpanel">
+                <div class="control-group">
+                  <div class="control-row-between">
+                    <label class="field-label" for="toggle-logo-visible">显示公司 Logo（位于名称上方）</label>
+                    <input type="checkbox" id="toggle-logo-visible" checked>
+                  </div>
+
+                  <div class="logo-preset-row">
+                    <button type="button" class="preset-thumb is-active" data-logo-preset="geometric">默认标志</button>
+                    <button type="button" class="preset-thumb" data-logo-preset="hexagon">科技六边</button>
+                    <button type="button" class="preset-thumb" data-logo-preset="minimal">极简方标</button>
+                    <label class="preset-thumb upload-thumb">
+                      上传 Logo
+                      <input type="file" id="input-logo-upload" accept="image/*" hidden>
+                    </label>
+                  </div>
+
+                  <div class="slider-field">
+                    <div class="slider-header">
+                      <label for="slider-logo-size">Logo 显示大小</label>
+                      <output class="tabular" id="out-logo-size" for="slider-logo-size">56 dp</output>
+                    </div>
+                    <input type="range" id="slider-logo-size" min="24" max="160" step="2" value="56">
+                  </div>
+                </div>
+
+                <div class="control-group">
+                  <label class="field-label" for="input-company-name">公司 / 组织名称（右侧首行）</label>
+                  <input type="text" id="input-company-name" class="text-input" value="Wujie Studio" placeholder="留空则自动折叠">
+
+                  <div class="slider-field">
+                    <div class="slider-header">
+                      <label for="slider-title-size">公司名称字体大小</label>
+                      <output class="tabular" id="out-title-size" for="slider-title-size">32 sp</output>
+                    </div>
+                    <input type="range" id="slider-title-size" min="18" max="64" step="1" value="32">
+                  </div>
+
+                  <span class="field-label">右侧信息对齐方式（Logo / 名称 / 时间等）</span>
+                  <div class="layout-radio-grid two-col">
+                    <label class="radio-card">
+                      <input type="radio" name="info-align" value="left" checked>
+                      <span>居左对齐</span>
+                    </label>
+                    <label class="radio-card">
+                      <input type="radio" name="info-align" value="center">
+                      <span>居中对齐</span>
+                    </label>
+                  </div>
+                </div>
+
+                <div class="control-group">
+                  <label class="field-label" for="input-room-name">当前房间名称（同步为 AirPlay 与桌面端发现名）</label>
+                  <input type="text" id="input-room-name" class="text-input" value="302 观澜会议室">
+
+                  <div class="slider-field">
+                    <div class="slider-header">
+                      <label for="slider-room-size">房间 / 会议室名称字体大小</label>
+                      <output class="tabular" id="out-room-size" for="slider-room-size">22 sp</output>
+                    </div>
+                    <input type="range" id="slider-room-size" min="16" max="48" step="1" value="22">
+                  </div>
+
+                  <label class="field-label" for="input-welcome-notice">底部欢迎语 / 引导短句</label>
+                  <input type="text" id="input-welcome-notice" class="text-input" value="支持 iPhone 屏幕镜像或使用 QuickScreen 桌面端无线扩展副屏">
+                </div>
+
+                <div class="control-group">
+                  <div class="control-row-between">
+                    <label for="toggle-clock-24h">24 小时制时钟</label>
+                    <input type="checkbox" id="toggle-clock-24h" checked>
+                  </div>
+                  <div class="slider-field">
+                    <div class="slider-header">
+                      <label for="slider-time-size">当前时间字体大小</label>
+                      <output class="tabular" id="out-time-size" for="slider-time-size">54 sp</output>
+                    </div>
+                    <input type="range" id="slider-time-size" min="32" max="96" step="2" value="54">
+                  </div>
+
+                  <div class="control-row-between">
+                    <label for="toggle-show-date">显示日期与星期</label>
+                    <input type="checkbox" id="toggle-show-date" checked>
+                  </div>
+                  <div class="slider-field">
+                    <div class="slider-header">
+                      <label for="slider-date-size">日期与星期字体大小</label>
+                      <output class="tabular" id="out-date-size" for="slider-date-size">16 sp</output>
+                    </div>
+                    <input type="range" id="slider-date-size" min="12" max="32" step="1" value="16">
+                  </div>
+
+                  <div class="control-row-between">
+                    <label for="toggle-show-wifi">显示访客 Wi-Fi 提示</label>
+                    <input type="checkbox" id="toggle-show-wifi" checked>
+                  </div>
+                  <div class="inline-two-col">
+                    <input type="text" id="input-wifi-ssid" class="text-input" value="Office-5G" aria-label="Wi-Fi 名称" placeholder="Wi-Fi 名称">
+                    <input type="text" id="input-wifi-pass" class="text-input" value="" aria-label="Wi-Fi 密码" placeholder="访客密码(可选)">
+                  </div>
+                  <div class="control-row-between">
+                    <label for="toggle-show-code">显示 IP 与 6 位快连码</label>
+                    <input type="checkbox" id="toggle-show-code" checked>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Subtab 2: Layout & Wallpapers -->
+              <div class="phone-subpanel" id="sub-layout" role="tabpanel" hidden>
+                <div class="control-group">
+                  <span class="field-label">大屏待机布局模板</span>
+                  <div class="layout-radio-grid">
+                    <label class="radio-card">
+                      <input type="radio" name="tv-layout" value="split" checked>
+                      <span>经典左右分栏</span>
+                    </label>
+                    <label class="radio-card">
+                      <input type="radio" name="tv-layout" value="immersive">
+                      <span>全屏沉浸壁纸</span>
+                    </label>
+                    <label class="radio-card">
+                      <input type="radio" name="tv-layout" value="guide">
+                      <span>会议室指引</span>
+                    </label>
+                  </div>
+                </div>
+
+                <div class="control-group">
+                  <span class="field-label">信息卡片视觉主题</span>
+                  <div class="layout-radio-grid two-col">
+                    <label class="radio-card">
+                      <input type="radio" name="tv-theme" value="dark" checked>
+                      <span>深色毛玻璃</span>
+                    </label>
+                    <label class="radio-card">
+                      <input type="radio" name="tv-theme" value="light">
+                      <span>浅色毛玻璃</span>
+                    </label>
+                  </div>
+                </div>
+
+                <div class="control-group">
+                  <div class="control-row-between">
+                    <span class="field-label">海报 / 背景图库（前端自动压缩）</span>
+                    <label class="inline-upload-btn">
+                      上传图片
+                      <input type="file" id="input-poster-upload" accept="image/*" multiple hidden>
+                    </label>
+                  </div>
+                  <div class="wallpaper-grid" id="wallpaper-grid"></div>
+
+                  <div class="layout-radio-grid two-col">
+                    <label class="radio-card">
+                      <input type="radio" name="poster-fit" value="cover" checked>
+                      <span>铺满裁切 (Cover)</span>
+                    </label>
+                    <label class="radio-card">
+                      <input type="radio" name="poster-fit" value="contain">
+                      <span>完整适应 (Contain)</span>
+                    </label>
+                  </div>
+
+                  <div class="slider-field">
+                    <div class="slider-header">
+                      <label for="slider-interval">轮播切换间隔</label>
+                      <output class="tabular" id="out-interval" for="slider-interval">15 秒</output>
+                    </div>
+                    <input type="range" id="slider-interval" min="5" max="120" step="5" value="15">
+                  </div>
+                </div>
+              </div>
+
+              <!-- Subtab 3: Security & Preemption -->
+              <div class="phone-subpanel" id="sub-security" role="tabpanel" hidden>
+                <div class="control-group">
+                  <div class="control-row-between">
+                    <label for="toggle-cast-pin">开启 4 位防误投 PIN 码</label>
+                    <input type="checkbox" id="toggle-cast-pin">
+                  </div>
+                  <div class="inline-two-col">
+                    <input type="text" id="input-pin-code" class="text-input tabular" maxlength="4" value="4829" aria-label="4 位投屏 PIN 码">
+                    <button type="button" class="action-btn" id="btn-regen-pin">随机刷新</button>
+                  </div>
+                </div>
+
+                <div class="control-group">
+                  <span class="field-label">多人同时投屏并发策略</span>
+                  <div class="layout-radio-grid two-col">
+                    <label class="radio-card">
+                      <input type="radio" name="preempt-policy" value="last_wins" checked>
+                      <span>后投直接抢占</span>
+                    </label>
+                    <label class="radio-card">
+                      <input type="radio" name="preempt-policy" value="first_locked">
+                      <span>先到先得锁定</span>
+                    </label>
+                  </div>
+                </div>
+
+                <div class="control-group">
+                  <div class="control-row-between">
+                    <label for="toggle-hide-qr">隐藏待机左下角二维码</label>
+                    <input type="checkbox" id="toggle-hide-qr">
+                  </div>
+                  <div class="control-row-between">
+                    <label for="toggle-admin-lock">启用网页管理员密码保护</label>
+                    <input type="checkbox" id="toggle-admin-lock">
+                  </div>
+                  <button type="button" class="action-btn full-width" id="btn-test-lock" hidden>立即锁定预览密码门禁</button>
+                </div>
+              </div>
+
+              <!-- Subtab 4: Ops, Clone & LAN APK Update -->
+              <div class="phone-subpanel" id="sub-ops" role="tabpanel" hidden>
+                <div class="control-group">
+                  <div class="control-row-between">
+                    <label for="toggle-boot-start">电视盒子开机自动启动</label>
+                    <input type="checkbox" id="toggle-boot-start" checked>
+                  </div>
+                  <div class="control-row-between">
+                    <label for="toggle-oled-shift">OLED 像素微移防烧屏</label>
+                    <input type="checkbox" id="toggle-oled-shift">
+                  </div>
+                </div>
+
+                <div class="control-group">
+                  <span class="field-label">多房间配置批量克隆 (.qsbackup.zip)</span>
+                  <div class="inline-two-col">
+                    <button type="button" class="action-btn" id="btn-export-backup">导出配置包</button>
+                    <button type="button" class="action-btn" id="btn-import-backup">模拟导入克隆</button>
+                  </div>
+                </div>
+
+                <div class="control-group">
+                  <span class="field-label">软件更新 (当前 v1.0.0 · 32/64位兼容)</span>
+                  <div class="inline-two-col">
+                    <button type="button" class="action-btn" id="btn-check-release">检查 GitHub 新版</button>
+                    <button type="button" class="action-btn" id="btn-upload-apk">局域网传 APK 更新</button>
+                  </div>
+                  <div class="ops-feedback" id="ops-feedback" aria-live="polite"></div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 2: MACOS CLIENT & MENU BAR ==================== -->
+    <section id="panel-macos" role="tabpanel" aria-labelledby="tab-macos" hidden>
+      <div class="panel-inner macos-workbench">
+        <div class="macos-desktop-canvas">
+          <!-- Simulated macOS Menu Bar -->
+          <div class="macos-menubar">
+            <div class="menubar-left">
+              <span class="menubar-apple"></span>
+              <strong>QuickScreen</strong>
+              <span>文件</span>
+              <span>显示</span>
+              <span>窗口</span>
+            </div>
+            <div class="menubar-right">
+              <span class="menubar-audio-status" id="mac-speaker-status">本机扬声器：正常</span>
+              <button type="button" class="menubar-qs-trigger is-active" id="btn-mac-popover" aria-expanded="true" aria-label="打开 QuickScreen 菜单栏面板">
+                <svg width="16" height="16" viewBox="0 0 28 28" fill="none" aria-hidden="true">
+                  <rect x="2" y="4" width="24" height="16" rx="3.5" stroke="currentColor" stroke-width="2.4"/>
+                  <path d="M9 24h10M14 20v4" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/>
+                </svg>
+                <span class="menubar-dot" id="menubar-cast-dot" hidden></span>
+              </button>
+              <span class="tabular" id="mac-menubar-clock">14:28</span>
+            </div>
+          </div>
+
+          <!-- Simulated Desktop Surface -->
+          <div class="macos-desktop-body">
+            <!-- QuickScreen Main Window -->
+            <div class="mac-window" id="mac-main-window">
+              <div class="mac-titlebar">
+                <div class="traffic-lights" aria-hidden="true">
+                  <span class="tl-red"></span>
+                  <span class="tl-yellow"></span>
+                  <span class="tl-green"></span>
+                </div>
+                <span class="mac-window-title">QuickScreen for macOS</span>
+                <button type="button" class="mac-mini-btn" id="btn-open-quickcode">输入快连码 / IP</button>
+              </div>
+
+              <div class="mac-window-grid">
+                <div class="mac-device-list-col">
+                  <div class="mac-col-head">
+                    <h3>局域网已发现设备</h3>
+                    <span class="tabular">mDNS 自动刷新</span>
+                  </div>
+                  <div class="mac-devices" id="mac-device-list"></div>
+                </div>
+
+                <div class="mac-control-col">
+                  <div class="mac-target-summary">
+                    <strong id="mac-selected-room">302 观澜会议室</strong>
+                    <span id="mac-selected-meta">Wujie Studio · 192.168.1.88 · 支持 4K60 HEVC</span>
+                  </div>
+
+                  <div class="mac-control-block">
+                    <span class="field-label">屏幕模式</span>
+                    <div class="segmented-control full-width" role="group" aria-label="投屏模式">
+                      <button type="button" class="seg-btn" data-mac-mode="mirror">镜像屏幕</button>
+                      <button type="button" class="seg-btn is-active" data-mac-mode="extend">作为扩展副屏</button>
+                      <button type="button" class="seg-btn" data-mac-mode="app_window">共享应用窗口</button>
+                    </div>
+                  </div>
+
+                  <div class="mac-control-block" id="mac-mirror-opts" hidden>
+                    <label class="field-label" for="select-mirror-source">镜像源显示器</label>
+                    <select id="select-mirror-source" class="select-input">
+                      <option value="builtin">内置视网膜显示器 (MacBook Pro)</option>
+                      <option value="studio">Studio Display 27" (外接)</option>
+                    </select>
+                  </div>
+
+                  <div class="mac-control-block" id="mac-extend-opts">
+                    <label class="field-label" for="select-extend-res">虚拟副屏规格 (CGVirtualDisplay)</label>
+                    <select id="select-extend-res" class="select-input">
+                      <option value="1080p60">1920 × 1080 @ 60fps（低延迟推荐）</option>
+                      <option value="4k_hidpi" selected>4K HiDPI (1080p Retina 锐利文字 · 60fps)</option>
+                      <option value="4k60">3840 × 2160 @ 60fps（原生 4K）</option>
+                    </select>
+                  </div>
+
+                  <div class="mac-control-block" id="mac-window-opts" hidden>
+                    <label class="field-label" for="select-app-window">共享目标应用窗口 (SCContentFilter)</label>
+                    <select id="select-app-window" class="select-input">
+                      <option value="keynote" selected>Keynote · Q4 产品发布会.key (1600×1000)</option>
+                      <option value="chrome">Google Chrome · QuickScreen 产品演示 (1440×900)</option>
+                      <option value="vscode">Visual Studio Code · quickscreen (1512×982)</option>
+                    </select>
+                    <p class="field-subcopy">仅共享所选独立窗口画面，桌面其他窗口与系统弹窗通知对外完全不可见</p>
+                  </div>
+
+                  <div class="mac-control-block">
+                    <div class="control-row-between">
+                      <div>
+                        <label class="field-label-inline" for="mac-audio-toggle">声音通过 QuickScreen 播放</label>
+                        <p class="field-subcopy" id="mac-audio-subcopy">开启后通过 CATapDescription 自动静音 Mac 扬声器，断开即恢复</p>
+                      </div>
+                      <input type="checkbox" id="mac-audio-toggle" checked>
+                    </div>
+                    <div class="control-row-between">
+                      <label class="field-subcopy" for="mac-dual-audio">高级：本机与电视同时发声</label>
+                      <input type="checkbox" id="mac-dual-audio">
+                    </div>
+                  </div>
+
+                  <div class="mac-action-footer">
+                    <button type="button" class="primary-btn full-width" id="btn-mac-cast-toggle">开始扩展副屏投屏</button>
+                    <div class="mac-session-telemetry tabular" id="mac-telemetry" hidden>
+                      <span>HEVC · 60 fps · 模拟延迟 22 ms RTT</span>
+                      <button type="button" class="inline-link-btn" id="btn-sim-preempt">模拟同事发起新投屏</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Menu Bar Popover -->
+            <div class="mac-popover" id="mac-popover">
+              <div class="popover-head">
+                <strong>QuickScreen 快捷面板</strong>
+                <span class="tabular" id="popover-state-label">待机</span>
+              </div>
+              <div class="popover-devices" id="popover-device-list"></div>
+              <div class="popover-controls">
+                <div class="segmented-control full-width" role="group" aria-label="菜单栏投屏模式">
+                  <button type="button" class="seg-btn" data-mac-mode="mirror">镜像</button>
+                  <button type="button" class="seg-btn is-active" data-mac-mode="extend">扩展副屏</button>
+                  <button type="button" class="seg-btn" data-mac-mode="app_window">应用窗口</button>
+                </div>
+                <div class="control-row-between">
+                  <label for="popover-audio-toggle">电视播放声音</label>
+                  <input type="checkbox" id="popover-audio-toggle" checked>
+                </div>
+                <button type="button" class="primary-btn full-width" id="btn-popover-cast">连接当前房间</button>
+              </div>
+            </div>
+
+            <!-- Quick-Connect Code / IP Modal -->
+            <div class="mac-modal-backdrop" id="quickcode-modal" hidden>
+              <div class="mac-modal" role="dialog" aria-modal="true" aria-labelledby="qc-modal-title">
+                <h3 id="qc-modal-title">跨网段快连码 / IP 直连</h3>
+                <p>企业跨 VLAN 屏蔽 mDNS 组播时，输入电视屏幕上的 6 位快连码或 IP 即可直连：</p>
+                <input type="text" id="input-quickcode" class="text-input tabular" value="000-5CC" placeholder="例如 000-5CC 或 192.168.1.88:9870">
+                <div class="modal-actions">
+                  <button type="button" class="action-btn" id="btn-cancel-qc">取消</button>
+                  <button type="button" class="primary-btn" id="btn-confirm-qc">立即连接</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- PIN Challenge Modal -->
+            <div class="mac-modal-backdrop" id="pin-modal" hidden>
+              <div class="mac-modal" role="dialog" aria-modal="true" aria-labelledby="pin-modal-title">
+                <h3 id="pin-modal-title">输入电视投屏 PIN 码</h3>
+                <p>当前电视已开启防误投保护，请输入屏幕上显示的 4 位验证码（当前为 <strong class="tabular" id="pin-hint-val">4829</strong>）：</p>
+                <input type="text" id="input-pin-challenge" class="text-input tabular" maxlength="4" placeholder="4 位数字">
+                <div class="modal-error" id="pin-error-msg" hidden>PIN 码错误，请核对电视屏幕后重试</div>
+                <div class="modal-actions">
+                  <button type="button" class="action-btn" id="btn-cancel-pin">取消</button>
+                  <button type="button" class="primary-btn" id="btn-confirm-pin">验证并投屏</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Live Mirror/Extend Output Summary Bar -->
+          <div class="mac-bottom-preview">
+            <div class="mac-preview-copy">
+              <strong>实时联动反馈</strong>
+              <p id="mac-feedback-line">修改 Tab 1 的房间名称、PIN 码或抢占策略，本页列表与连接行为将同步生效。</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== TAB 3: IOS AIRPLAY & DUAL ENGINE ==================== -->
+    <section id="panel-ios" role="tabpanel" aria-labelledby="tab-ios" hidden>
+      <div class="panel-inner ios-workbench">
+        <div class="ios-device-col">
+          <h2>iOS 原生 AirPlay 发现与投屏</h2>
+          <div class="iphone-frame">
+            <div class="iphone-notch" aria-hidden="true"></div>
+            <div class="iphone-screen">
+              <div class="ios-cc-header">
+                <strong>控制中心 · 隔空播放 (AirPlay)</strong>
+                <span>无需安装任何 App</span>
+              </div>
+
+              <div class="ios-airplay-sheet">
+                <div class="ios-sheet-title">屏幕镜像与媒体目标</div>
+                <button type="button" class="ios-target-row" id="ios-btn-mirror">
+                  <div>
+                    <strong class="js-room-name">302 观澜会议室</strong>
+                    <span>屏幕镜像 · H.264/HEVC 低延迟 + 伴音</span>
+                  </div>
+                  <span class="ios-check" id="ios-check-mirror">投屏</span>
+                </button>
+                <button type="button" class="ios-target-row" id="ios-btn-hls">
+                  <div>
+                    <strong class="js-room-name">302 观澜会议室</strong>
+                    <span>视频 App / Safari HLS 直投（手机可息屏）</span>
+                  </div>
+                  <span class="ios-check" id="ios-check-hls">直投</span>
+                </button>
+                <button type="button" class="ios-target-row" id="ios-btn-raop">
+                  <div>
+                    <strong class="js-room-name">302 观澜会议室</strong>
+                    <span>Apple Music 纯音频 RAOP 无损输出</span>
+                  </div>
+                  <span class="ios-check" id="ios-check-raop">播放</span>
+                </button>
+              </div>
+
+              <button type="button" class="action-btn full-width" id="ios-btn-stop">停止 iOS 隔空播放</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="engine-flow-col">
+          <h2>Android TV 双引擎接收与渲染状态流转</h2>
+
+          <div class="engine-cards">
+            <div class="engine-card" id="eng-idle">
+              <strong>IDLE 待机海报状态</strong>
+              <p>展示自定义 Logo、名称、时间、房间名、三套布局与左下角配置二维码</p>
+            </div>
+            <div class="engine-card" id="eng-ap-mirror">
+              <strong>Engine A · UxPlay 镜像 + MediaCodec</strong>
+              <p>iOS/Mac 原生 AirPlay 屏幕镜像，JNI 零拷贝直出 SurfaceView 硬解</p>
+            </div>
+            <div class="engine-card" id="eng-ap-video">
+              <strong>Engine A · Media3 ExoPlayer 视频直投</strong>
+              <p>接管 AirPlay /play HLS/MP4 URL，手机可息屏，支持 TV 遥控器快进暂停</p>
+            </div>
+            <div class="engine-card" id="eng-ap-audio">
+              <strong>Engine A · RAOP 纯音频 + AudioTrack</strong>
+              <p>待机画面叠加当前播放曲目与封面信息，低延迟音频直出电视音响</p>
+            </div>
+            <div class="engine-card" id="eng-qsd">
+              <strong>Engine B · QuickScreen Direct (Rust)</strong>
+              <p>Mac/Win 专用低延迟通道，支持镜像、扩展副屏、单应用窗口隐私共享与 15s 闪断保活</p>
+            </div>
+          </div>
+
+          <div class="ios-tv-preview" id="ios-tv-preview">
+            <div class="ios-tv-preview-label" id="ios-preview-title">当前电视状态：IDLE 待机展示中</div>
+            <div class="ios-tv-preview-screen" id="ios-preview-stage"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="./app.js"></script>
+</body>
+</html>

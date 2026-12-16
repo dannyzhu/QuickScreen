@@ -1,0 +1,172 @@
+name: QuickScreen
+options:
+  bundleIdPrefix: com.quickscreen
+  deploymentTarget:
+    macOS: "14.2"
+  xcodeVersion: "16.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    MACOSX_DEPLOYMENT_TARGET: "14.2"
+    ENABLE_HARDENED_RUNTIME: YES
+    CODE_SIGN_STYLE: Automatic
+    CODE_SIGN_IDENTITY: "-"
+    DEVELOPMENT_TEAM: ""
+    SWIFT_INCLUDE_PATHS: "$(SRCROOT)/Sources/CQuickScreenCore/include"
+    HEADER_SEARCH_PATHS:
+      - "$(SRCROOT)/Sources/CQuickScreenCore/include"
+      - "$(SRCROOT)/../core/include"
+
+targets:
+  QuickScreenKit:
+    type: framework
+    platform: macOS
+    sources:
+      - path: Sources/QuickScreenKit
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.quickscreen.QuickScreenKit
+        DEFINES_MODULE: YES
+        GENERATE_INFOPLIST_FILE: YES
+
+  QuickScreenSystem:
+    type: framework
+    platform: macOS
+    sources:
+      - path: Sources/QuickScreenSystem
+    dependencies:
+      - target: QuickScreenKit
+      - sdk: ScreenCaptureKit.framework
+      - sdk: VideoToolbox.framework
+      - sdk: CoreAudio.framework
+      - sdk: AudioToolbox.framework
+      - sdk: CoreMedia.framework
+      - sdk: CoreVideo.framework
+      - sdk: CoreGraphics.framework
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.quickscreen.QuickScreenSystem
+        DEFINES_MODULE: YES
+        GENERATE_INFOPLIST_FILE: YES
+
+  CoreBridge:
+    type: framework
+    platform: macOS
+    sources:
+      - path: Sources/CoreBridge
+    dependencies:
+      - target: QuickScreenKit
+      - sdk: Network.framework
+      - sdk: CryptoKit.framework
+      - sdk: Security.framework
+      - sdk: SystemConfiguration.framework
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.quickscreen.CoreBridge
+        DEFINES_MODULE: YES
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_INCLUDE_PATHS: "$(SRCROOT)/Sources/CQuickScreenCore/include"
+        HEADER_SEARCH_PATHS:
+          - "$(SRCROOT)/Sources/CQuickScreenCore/include"
+          - "$(SRCROOT)/../core/include"
+        LIBRARY_SEARCH_PATHS:
+          - "$(SRCROOT)/../core/target/release"
+        OTHER_LDFLAGS:
+          - "$(SRCROOT)/../core/target/release/libquickscreen_core.a"
+          - "-liconv"
+
+  QuickScreen:
+    type: application
+    platform: macOS
+    sources:
+      - path: Sources/QuickScreenApp
+      - path: Resources/AppIcon.icns
+        buildPhase: resources
+    dependencies:
+      - target: QuickScreenKit
+      - target: QuickScreenSystem
+      - target: CoreBridge
+    info:
+      path: Resources/Info.plist
+      properties:
+        CFBundleDisplayName: QuickScreen
+        CFBundleIconFile: AppIcon
+        CFBundleShortVersionString: "1.0.0"
+        CFBundleVersion: "1"
+        LSMinimumSystemVersion: "14.2"
+        NSHighResolutionCapable: true
+        NSScreenCaptureUsageDescription: "QuickScreen 需要屏幕录制权限以捕获物理显示器或虚拟扩展副屏画面并投射至局域网电视。"
+        NSAudioCaptureUsageDescription: "QuickScreen 需要系统音频捕获权限以将 Mac 系统声音低延迟转发至电视播放并自动静音本机扬声器。"
+        NSLocalNetworkUsageDescription: "QuickScreen 需要访问本地网络以发现局域网内的 QuickScreen 电视接收端并建立低延迟投屏连接。"
+        NSBonjourServices:
+          - "_quickscreen._tcp"
+    entitlements:
+      path: Resources/QuickScreen.entitlements
+      properties:
+        com.apple.security.app-sandbox: false
+        com.apple.security.network.client: true
+        com.apple.security.network.server: true
+        com.apple.security.device.audio-input: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.quickscreen.macos
+        PRODUCT_NAME: QuickScreen
+        INFOPLIST_FILE: Resources/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Resources/QuickScreen.entitlements
+        LD_RUNPATH_SEARCH_PATHS: "@executable_path/../Frameworks"
+
+  QuickScreenKitTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: Tests/QuickScreenKitTests
+    dependencies:
+      - target: QuickScreenKit
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+
+  QuickScreenSystemTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: Tests/QuickScreenSystemTests
+    dependencies:
+      - target: QuickScreenSystem
+      - target: QuickScreenKit
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+
+  CoreBridgeTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: Tests/CoreBridgeTests
+    dependencies:
+      - target: CoreBridge
+      - target: QuickScreenKit
+      - target: QuickScreenSystem
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        SWIFT_INCLUDE_PATHS: "$(SRCROOT)/Sources/CQuickScreenCore/include"
+        HEADER_SEARCH_PATHS:
+          - "$(SRCROOT)/Sources/CQuickScreenCore/include"
+          - "$(SRCROOT)/../core/include"
+
+schemes:
+  QuickScreen:
+    build:
+      targets:
+        QuickScreen: all
+        QuickScreenKitTests: [test]
+        QuickScreenSystemTests: [test]
+        CoreBridgeTests: [test]
+    test:
+      targets:
+        - QuickScreenKitTests
+        - QuickScreenSystemTests
+        - CoreBridgeTests

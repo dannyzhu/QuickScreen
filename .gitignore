@@ -1,0 +1,50 @@
+# OS / editor / coverage
+.DS_Store
+._*
+.idea/
+.vscode/
+*.swp
+*.profraw
+*.profdata
+
+# Release & debug bundles
+/dist/
+
+# Rust (core/)
+/core/target/
+/core/target-*/
+
+# macOS (macos/)
+/macos/.build/
+/macos/.swiftpm/
+/macos/build/
+/macos/DerivedData/
+xcuserdata/
+*.xcscmblueprint
+*.xccheckout
+
+# Android (android-tv/)
+/android-tv/local.properties
+/android-tv/.gradle/
+/android-tv/.kotlin/
+/android-tv/build/
+/android-tv/*/build/
+/android-tv/.cxx/
+/android-tv/*/.cxx/
+/android-tv/app/src/main/jniLibs/
+*.apk
+*.aab
+*.ap_
+*.dex
+*.iml
+
+# Web / Node
+node_modules/
+
+# Signing keys & secrets
+*.jks
+*.keystore
+*.p12
+*.mobileprovision
+.env
+.env.*

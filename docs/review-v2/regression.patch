@@ -1,0 +1,157 @@
+--- a/macos/Tests/QuickScreenKitTests/CastControllerTests.swift
++++ b/macos/Tests/QuickScreenKitTests/CastControllerTests.swift
+@@ -91,6 +91,8 @@
+     var stopCount = 0
+     var isRunning = false
+     var primaryTapActive = true
++    var failAudioStart = false
++    var emitPacket: (@Sendable (EncodedAudioPacket) -> Void)?
+ 
+     var isPrimaryTapActive: Bool { primaryTapActive }
+ 
+@@ -100,6 +102,8 @@
+         onAudioPacket: @escaping @Sendable (EncodedAudioPacket) -> Void
+     ) async throws {
+         startCalls.append((scope, muteLocalOutput))
++        if failAudioStart { throw TransportError.connectionLost }
++        emitPacket = onAudioPacket
+         isRunning = true
+     }
+ 
+@@ -116,6 +120,9 @@
+ }
+ 
+ private final class FakeCastTransport: CastTransporting, @unchecked Sendable {
++    var holdHandshake = false
++    let pending = AsyncStream<CheckedContinuation<Void, Never>>.makeStream()
++    var failAudioCommand = false
+     var nextOutcome: HandshakeOutcome = .welcome(SessionWelcome(
+         sessionID: "sess-1",
+         sessionToken: "tok-abc",
+@@ -152,6 +159,11 @@
+     ) async throws -> HandshakeOutcome {
+         self.lastConnectRequest = request
+         self.eventHandler = eventHandler
++        if holdHandshake {
++            await withCheckedContinuation { continuation in
++                pending.continuation.yield(continuation)
++            }
++        }
+         return nextOutcome
+     }
+ 
+@@ -177,6 +189,7 @@
+ 
+     func sendSetAudio(enabled: Bool) async throws {
+         setAudioCalls.append(enabled)
++        if failAudioCommand { throw TransportError.connectionLost }
+     }
+ 
+     func sendVideoFrame(_ frame: EncodedVideoFrame) async {
+@@ -771,4 +784,61 @@
+         XCTAssertFalse(audio.isRunning)
+         XCTAssertEqual(transport.disconnectReasons.count, 1)
+     }
++
++    func testRecheckMissingMirrorDoesNotStartMainDisplay() async {
++        let (controller, _, capture, _, _) = makeController()
++        controller.selectedMode = .mirror
++        controller.selectedMirrorDisplayID = 999 // previously chosen display is absent
++        await controller.connect(to: sampleTV)
++        XCTAssertNil(capture.startedDisplays.first?.displayID)
++        await controller.disconnect()
++    }
++
++    func testRecheckCancelPendingConnectRejectsLateWelcome() async throws {
++        let (controller, _, capture, _, transport) = makeController()
++        transport.holdHandshake = true
++        let task = Task { await controller.connect(to: sampleTV) }
++        var iterator = transport.pending.stream.makeAsyncIterator()
++        let next = await iterator.next()
++        let continuation = try XCTUnwrap(next)
++        await controller.disconnect()
++        continuation.resume()
++        await task.value
++        XCTAssertEqual(capture.startedTargets.count, 0)
++        await controller.disconnect()
++    }
++
++    func testRecheckAudioOffWorksWhenSignalFails() async throws {
++        let (controller, _, _, audio, transport) = makeController()
++        controller.audioToTVEnabled = true
++        await controller.connect(to: sampleTV)
++        let emit = try XCTUnwrap(audio.emitPacket)
++        transport.failAudioCommand = true
++        await controller.setAudioToTV(false)
++        if audio.isRunning {
++            emit(EncodedAudioPacket(ptsMs: 10, sampleRate: 48_000, channels: 2, payload: Data([1,2,3,4])))
++        }
++        try await Task.sleep(for: .milliseconds(60))
++        XCTAssertFalse(audio.isRunning)
++        XCTAssertEqual(transport.sentAudioPackets.count, 0)
++        await controller.disconnect()
++    }
++
++    func testRecheckSilentWindowAfterTapFailure() async throws {
++        let (controller, _, capture, audio, transport) = makeController()
++        controller.selectedMode = .appWindow
++        controller.audioToTVEnabled = true
++        audio.primaryTapActive = false
++        audio.failAudioStart = true
++        await controller.refreshShareableWindows()
++        await controller.selectShareableWindow(sampleWindows[0])
++        await controller.connect(to: sampleTV)
++        if controller.lastError?.contains("音频捕获未启用") == true {
++            let fallback = try XCTUnwrap(capture.fallbackAudioHandlers.last ?? nil)
++            fallback(EncodedAudioPacket(ptsMs: 10, sampleRate: 48_000, channels: 2, payload: Data([1,2,3,4])))
++            try await Task.sleep(for: .milliseconds(60))
++            XCTAssertEqual(transport.sentAudioPackets.count, 0)
++        }
++        await controller.disconnect()
++    }
+ }
+--- a/android-tv/tv-core/src/test/kotlin/com/quickscreen/tv/coordinator/CastSessionCoordinatorTest.kt
++++ b/android-tv/tv-core/src/test/kotlin/com/quickscreen/tv/coordinator/CastSessionCoordinatorTest.kt
+@@ -283,6 +283,42 @@
+     }
+ 
+     @Test
++    fun testRecheckExternalDirectRespectsLockedAirPlay() = runTest {
++        val coordinator = CastSessionCoordinator(
++            initialConfig = QuickScreenConfig(security = SecurityConfig(preemptionPolicy = "first_locked")),
++            scope = this,
++        )
++        assertTrue(coordinator.requestAirPlayMirror("Alice") is SessionAdmission.Admitted)
++        coordinator.onExternalQsdStarted("session-2", "Bob", "h264", "mirror", 1280, 720, 30, true)
++        assertEquals("Alice", coordinator.state.value.activeCaster)
++    }
++
++    @Test
++    fun testRecheckExternalGraceClockProgresses() = runTest {
++        val coordinator = CastSessionCoordinator(initialConfig = QuickScreenConfig(), scope = this)
++        coordinator.onExternalQsdStarted("session-1", "Alice", "h264", "mirror", 1280, 720, 30, true)
++        assertTrue(coordinator.onExternalQsdGraceStarted("session-1", 15))
++        advanceTimeBy(5_000)
++        runCurrent()
++        assertEquals(10, coordinator.state.value.graceRemainingSec)
++    }
++
++    @Test
++    fun testRecheckForceDisconnectRotatesDynamicPinOnce() = runTest {
++        val pins = ArrayDeque(listOf("1122", "3344", "5566"))
++        val coordinator = CastSessionCoordinator(
++            initialConfig = QuickScreenConfig(security = SecurityConfig(castPinEnabled = true, castPinMode = "dynamic")),
++            scope = this,
++            dynamicPinGenerator = { pins.removeFirst() },
++        )
++        assertEquals("1122", coordinator.currentRequiredPin())
++        coordinator.onExternalQsdStarted("session-1", "Alice", "h264", "mirror", 1280, 720, 30, true)
++        assertTrue(coordinator.forceDisconnect())
++        coordinator.onExternalQsdEnded("session-1", "force_disconnect")
++        assertEquals("3344", coordinator.currentRequiredPin())
++    }
++
++    @Test
+     fun `FIRST_LOCKED rejects competing QSD and AirPlay sessions while preserving active caster`() = runTest {
+         val sink = RecordingSink()
+         val coordinator = CastSessionCoordinator(

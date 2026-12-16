@@ -1,0 +1,1010 @@
+import QuickScreenKit
+import QuickScreenSystem
+import SwiftUI
+
+struct MainWindowView: View {
+    @Bindable var container: AppContainer
+    @State private var pinDigits: String = ""
+
+    private var castController: CastController { container.castController }
+    private var discovery: DeviceDiscoveryRegistry { container.discovery }
+
+    var body: some View {
+        HStack(spacing: 0) {
+            deviceListPane
+                .frame(width: 340)
+
+            Divider()
+
+            controlPanelPane
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .frame(width: 760, height: 520)
+        .sheet(isPresented: $container.showQuickConnectSheet) {
+            QuickConnectSheet(container: container)
+        }
+        .sheet(isPresented: $container.showWindowPickerSheet) {
+            WindowPickerSheet(container: container)
+        }
+        .sheet(isPresented: pinSheetBinding) {
+            PinChallengeSheet(
+                castController: castController,
+                pinDigits: $pinDigits
+            )
+        }
+        .sheet(item: certVerificationBinding) { pending in
+            CertVerificationSheet(
+                pending: pending,
+                onCancel: { castController.dismissCertVerification() },
+                onConfirm: { Task { await castController.confirmRetrustAndReconnect() } }
+            )
+        }
+        .onAppear {
+            container.refreshPermissions()
+            castController.refreshPhysicalDisplays()
+            Task { await castController.refreshShareableWindows() }
+        }
+    }
+
+    private var certVerificationBinding: Binding<PendingCertVerification?> {
+        Binding(
+            get: { castController.pendingCertVerification },
+            set: { newValue in
+                if newValue == nil {
+                    castController.dismissCertVerification()
+                }
+            }
+        )
+    }
+
+    private var pinSheetBinding: Binding<Bool> {
+        Binding(
+            get: {
+                if case .pinRequired = castController.state { return true }
+                return false
+            },
+            set: { isPresented in
+                if !isPresented {
+                    pinDigits = ""
+                    Task { await castController.cancelPinEntry() }
+                }
+            }
+        )
+    }
+
+    // MARK: - Left Device List Pane
+
+    private var deviceListPane: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("局域网电视")
+                        .font(.headline)
+                    Text(discovery.isScanning ? "正在扫描 _quickscreen._tcp…" : "发现已暂停")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button {
+                    container.showQuickConnectSheet = true
+                } label: {
+                    Label("快连码 / IP", systemImage: "number.square")
+                        .font(.caption)
+                }
+                .buttonStyle(.bordered)
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 16)
+            .padding(.bottom, 4)
+
+            if !container.hasScreenRecordingPermission {
+                permissionBanner
+                    .padding(.horizontal, 16)
+            }
+
+            if discovery.devices.isEmpty && discovery.offlineFavorites.isEmpty {
+                VStack(spacing: 10) {
+                    Image(systemName: "tv.and.mediabox")
+                        .font(.system(size: 36))
+                        .foregroundStyle(.secondary)
+                    Text("尚未发现局域网 QuickScreen 电视")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                    Text("请确保电视与 Mac 处于同一局域网并已允许「本地网络」访问，或点击右上角输入 6 位快连码 / IP 直连。")
+                        .font(.caption)
+                        .foregroundStyle(.tertiary)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 20)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                ScrollView {
+                    LazyVStack(spacing: 10) {
+                        ForEach(discovery.devices) { device in
+                            DeviceCardRow(
+                                device: device,
+                                isSelected: container.selectedDevice?.id == device.id,
+                                isFavorite: discovery.isFavorite(device.id),
+                                isActiveTarget: activeDeviceID == device.id,
+                                onSelect: {
+                                    container.uiAlertMessage = nil
+                                    container.selectedDeviceID = device.id
+                                },
+                                onToggleFavorite: { discovery.toggleFavorite(deviceID: device.id) }
+                            )
+                        }
+
+                        if !discovery.offlineFavorites.isEmpty {
+                            HStack {
+                                Text("离线收藏")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                            }
+                            .padding(.top, 6)
+
+                            ForEach(discovery.offlineFavorites) { fav in
+                                OfflineFavoriteRow(
+                                    record: fav,
+                                    onRetry: {
+                                        container.uiAlertMessage = nil
+                                        let retryDevice = fav.toDiscoveredDevice()
+                                        if castController.selectedMode == .appWindow && castController.selectedWindow == nil {
+                                            container.selectedDeviceID = fav.id
+                                            container.openWindowPicker(autoStartCast: true, targetDeviceID: fav.id)
+                                        } else {
+                                            Task { await castController.connect(to: retryDevice) }
+                                        }
+                                    },
+                                    onUnfavorite: { discovery.toggleFavorite(deviceID: fav.id) }
+                                )
+                            }
+                        }
+                    }
+                    .padding(.top, 8)
+                    .padding(.horizontal, 14)
+                    .padding(.bottom, 14)
+                }
+            }
+        }
+        .background(Color(nsColor: .windowBackgroundColor))
+    }
+
+    private var permissionBanner: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label("需要「屏幕录制」权限", systemImage: "exclamationmark.triangle.fill")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.orange)
+            Text("• 屏幕录制：用于捕获镜像、扩展副屏或应用窗口画面\n• 系统音频：转发声音至电视；若拒绝录音权限将「仅共享画面」\n• 本地网络：用于自动发现局域网电视")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            HStack(spacing: 8) {
+                Button("打开系统设置") {
+                    SystemPermissionHelper.openScreenRecordingSettings()
+                }
+                .font(.caption2)
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+
+                Button("重新检测") {
+                    container.refreshPermissions()
+                }
+                .font(.caption2)
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+        }
+        .padding(10)
+        .background(Color.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    // MARK: - Right Cast Control Panel
+
+    private var controlPanelPane: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            statusHeaderBanner
+
+            GroupBox("投屏模式") {
+                VStack(alignment: .leading, spacing: 12) {
+                    Picker("模式", selection: modeBinding) {
+                        ForEach(CastMode.allCases, id: \.self) { mode in
+                            Text(mode.displayTitle).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+
+                    switch castController.selectedMode {
+                    case .extend:
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("虚拟副屏清晰度")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Picker("分辨率", selection: presetBinding) {
+                                ForEach(VirtualDisplayPreset.allCases) { preset in
+                                    Text(preset.displayTitle).tag(preset)
+                                }
+                            }
+                            .labelsHidden()
+                        }
+                    case .mirror:
+                        VStack(alignment: .leading, spacing: 8) {
+                            if castController.physicalDisplays.count >= 2 || castController.isSelectedMirrorDisplayMissing {
+                                Text("源显示器")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Picker("源显示器", selection: mirrorDisplayBinding) {
+                                    if castController.isSelectedMirrorDisplayMissing,
+                                       let missingID = castController.selectedMirrorDisplayID {
+                                        Text("已断开的显示器 (ID \(missingID))")
+                                            .tag(Optional(missingID))
+                                    }
+                                    ForEach(castController.physicalDisplays) { disp in
+                                        Text("\(disp.name) (\(disp.width)×\(disp.height))")
+                                            .tag(Optional(disp.id))
+                                    }
+                                }
+                                .labelsHidden()
+                            }
+                            if castController.isSelectedMirrorDisplayMissing {
+                                Label("原显示器已断开，请重新选择", systemImage: "exclamationmark.triangle.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(.orange)
+                            }
+                            Picker("画面比例", selection: mirrorAspectBinding) {
+                                ForEach(MirrorAspectMode.allCases, id: \.self) { ratio in
+                                    Text(ratio.displayTitle).tag(ratio)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+                        }
+                    case .appWindow:
+                        appWindowSummarySection
+                    }
+                }
+                .padding(.vertical, 4)
+            }
+
+            GroupBox("音频路由") {
+                VStack(alignment: .leading, spacing: 8) {
+                    Toggle("声音通过 QuickScreen 播放", isOn: audioToTvBinding)
+                    Text(audioRoutingDescription)
+                        .font(.caption)
+                        .foregroundStyle(audioRoutingForegroundStyle)
+                    if castController.audioToTVEnabled {
+                        Toggle("电脑与电视同时发声（高级）", isOn: dualAudioBinding)
+                            .font(.caption)
+                    }
+                }
+                .padding(.vertical, 4)
+            }
+
+            if let errorMsg = container.uiAlertMessage ?? castController.lastError {
+                Label(errorMsg, systemImage: "exclamationmark.circle")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .lineLimit(3)
+            }
+
+            Spacer()
+
+            HStack {
+                Toggle("纯菜单栏模式（隐藏 Dock）", isOn: $container.menuBarOnlyMode)
+                    .font(.caption)
+                    .toggleStyle(.checkbox)
+
+                Spacer()
+
+                primaryActionButton
+            }
+        }
+        .padding(20)
+    }
+
+    @ViewBuilder
+    private var statusHeaderBanner: some View {
+        switch castController.state {
+        case .idle:
+            HStack {
+                Image(systemName: container.isSelectedDeviceOffline ? "wifi.slash" : "airplayvideo")
+                    .font(.title2)
+                    .foregroundStyle(idleHeaderTint)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(idleHeaderTitle)
+                        .font(.headline)
+                    Text(idleHeaderSubtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+        case .connecting(let device):
+            HStack(spacing: 10) {
+                ProgressView().controlSize(.small)
+                Text("正在连接 \(device.roomName)…")
+                    .font(.headline)
+                Spacer()
+                Button("取消") {
+                    Task { await castController.disconnect() }
+                }
+                .controlSize(.small)
+            }
+        case .pinRequired(let device, _):
+            HStack(spacing: 10) {
+                Image(systemName: "lock.shield")
+                    .foregroundStyle(.orange)
+                Text("等待输入 \(device.roomName) 的 4 位投屏 PIN 码")
+                    .font(.headline)
+                Spacer()
+            }
+        case .streaming(let session):
+            HStack {
+                Circle()
+                    .fill(Color.green)
+                    .frame(width: 10, height: 10)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("正在投屏 · \(session.device.roomName)")
+                        .font(.headline)
+                    Text("\(session.mode.displayTitle)\(session.windowAppName.map { " · \($0)" } ?? "") · \(session.width)×\(session.height) · 编码 \(Int(castController.telemetry.fps)) fps · RTT \(castController.telemetry.formattedRttText) · \(castController.telemetry.transport.uppercased())")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+            .padding(10)
+            .background(Color.green.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
+        case .reconnectingGrace(let session, let remaining):
+            HStack {
+                ProgressView().controlSize(.small)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(session.mode == .appWindow
+                         ? "网络波动，应用窗口保活重连中… (\(remaining)s)"
+                         : "网络波动，虚拟副屏保活重连中… (\(remaining)s)")
+                        .font(.headline)
+                        .foregroundStyle(.orange)
+                    Text(session.mode == .appWindow
+                         ? "保留 \(session.windowAppName ?? "所选应用") 窗口投屏会话，恢复后自动续传"
+                         : "保持 \(session.device.roomName) 副屏窗口不弹回主屏")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+            }
+            .padding(10)
+            .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+        case .preempted(let by):
+            HStack {
+                Image(systemName: "person.2.wave.2")
+                    .foregroundStyle(.orange)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("投屏已结束：电视当前已由 \(by) 接管")
+                        .font(.subheadline.weight(.medium))
+                    Text("虚拟副屏已平稳回收，本机声音已恢复。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("知道了") { castController.clearPreemptedNotice() }
+                    .controlSize(.small)
+            }
+            .padding(10)
+            .background(Color.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
+        }
+    }
+
+    private var idleHeaderTint: Color {
+        if container.isSelectedDeviceOffline { return .orange }
+        if let target = container.selectedDevice, target.isBusy {
+            return target.preemptionPolicy == .firstLocked ? .red : .orange
+        }
+        return .blue
+    }
+
+    private var idleHeaderTitle: String {
+        if container.isSelectedDeviceOffline {
+            return "所选目标电视已离线"
+        }
+        return container.selectedDevice?.roomName ?? "未选择目标电视"
+    }
+
+    private var idleHeaderSubtitle: String {
+        if container.isSelectedDeviceOffline {
+            return "原目标电视已不可达，请在左侧重新选择目标电视或使用快连码"
+        }
+        guard let target = container.selectedDevice else {
+            return "请从左侧选择电视或输入快连码"
+        }
+        let statusText: String
+        if target.isBusy {
+            statusText = target.preemptionPolicy == .firstLocked
+                ? "电视已锁定占用，暂不可投"
+                : "占用中 · 支持后投接管"
+        } else if target.requiresPin {
+            statusText = "空闲就绪 · 需输入 PIN 码"
+        } else {
+            statusText = "空闲就绪"
+        }
+        return "\(target.host):\(target.port) · \(statusText)"
+    }
+
+    private var isTargetLockedBusy: Bool {
+        guard let target = container.selectedDevice else { return false }
+        return target.isBusy && target.preemptionPolicy == .firstLocked
+    }
+
+    private var primaryButtonTitle: String {
+        if container.isSelectedDeviceOffline {
+            return "目标已离线，请重选"
+        }
+        guard let target = container.selectedDevice else {
+            return "输入快连码连接"
+        }
+        if target.isBusy {
+            return target.preemptionPolicy == .firstLocked
+                ? "电视已锁定占用，暂不可投"
+                : "接管 \(target.roomName)…"
+        }
+        switch castController.selectedMode {
+        case .mirror:
+            return "镜像到 \(target.roomName)"
+        case .extend:
+            return "扩展副屏到 \(target.roomName)"
+        case .appWindow:
+            return "共享窗口到 \(target.roomName)"
+        }
+    }
+
+    @ViewBuilder
+    private var primaryActionButton: some View {
+        if castController.isCasting {
+            Button(role: .destructive) {
+                Task { await castController.disconnect() }
+            } label: {
+                Label("断开连接", systemImage: "stop.circle.fill")
+                    .frame(minWidth: 120)
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.red)
+            .controlSize(.large)
+        } else {
+            Button {
+                container.uiAlertMessage = nil
+                if let target = container.selectedDevice {
+                    if castController.selectedMode == .appWindow && castController.selectedWindow == nil {
+                        container.openWindowPicker(autoStartCast: true, targetDeviceID: target.id)
+                    } else {
+                        Task { await castController.connect(to: target) }
+                    }
+                } else if !container.isSelectedDeviceOffline {
+                    container.showQuickConnectSheet = true
+                }
+            } label: {
+                Label(primaryButtonTitle, systemImage: isTargetLockedBusy ? "lock.fill" : "play.display")
+                    .frame(minWidth: 150)
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.large)
+            .disabled(isConnecting || isTargetLockedBusy || container.isSelectedDeviceOffline)
+        }
+    }
+
+    @ViewBuilder
+    private var appWindowSummarySection: some View {
+        HStack(spacing: 10) {
+            if let win = castController.selectedWindow {
+                if let icon = ShareableWindowEnumerator.appIcon(forPID: win.owningPID) {
+                    Image(nsImage: icon)
+                        .resizable()
+                        .frame(width: 28, height: 28)
+                } else {
+                    Image(systemName: "macwindow")
+                        .font(.title3)
+                        .foregroundStyle(.blue)
+                        .frame(width: 28, height: 28)
+                }
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(win.appName.isEmpty ? "应用窗口" : win.appName)
+                            .font(.subheadline.weight(.semibold))
+                            .lineLimit(1)
+                        Text("\(win.width)×\(win.height)")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    Text(win.displayTitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            } else {
+                Image(systemName: "macwindow.badge.plus")
+                    .font(.title3)
+                    .foregroundStyle(.secondary)
+                    .frame(width: 28, height: 28)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("尚未选择应用窗口")
+                        .font(.subheadline.weight(.medium))
+                    Text("画面仅此窗口，声音来自所选整个应用")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+
+            Spacer()
+
+            Button(castController.selectedWindow == nil ? "选择应用窗口…" : "更换窗口…") {
+                container.openWindowPicker(
+                    autoStartCast: false,
+                    targetDeviceID: container.selectedDeviceID,
+                    switchActiveSession: castController.isCasting
+                )
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+        }
+        .padding(8)
+        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    /// Always reflects the ACTUAL active sharing scope while streaming, and the prepared scope when idle.
+    private var effectiveModeForPrivacyCopy: CastMode {
+        switch castController.state {
+        case .streaming(let session), .reconnectingGrace(let session, _):
+            return session.mode
+        default:
+            return castController.selectedMode
+        }
+    }
+
+    private var effectiveAppNameForPrivacyCopy: String? {
+        switch castController.state {
+        case .streaming(let session), .reconnectingGrace(let session, _):
+            return session.windowAppName
+        default:
+            return castController.selectedWindow?.appName
+        }
+    }
+
+    private var audioRoutingForegroundStyle: Color {
+        if castController.isCasting {
+            switch castController.audioShareStatus {
+            case .videoOnlySilent:
+                return .orange
+            case .waitingForAppAudio:
+                return .blue
+            default:
+                return .secondary
+            }
+        }
+        return .secondary
+    }
+
+    private var audioRoutingDescription: String {
+        if castController.isCasting {
+            switch castController.audioShareStatus {
+            case .off:
+                return "仅共享画面，声音留在 Mac 本机输出。"
+            case .systemAudioActive(let localMuted):
+                return localMuted
+                    ? "正在转发系统声音至电视（本机扬声器已静音，断开后自动恢复）。"
+                    : "正在转发系统声音至电视（电脑与电视同时发声）。"
+            case .appAudioActive(let appName, let localMuted):
+                return localMuted
+                    ? "画面仅此窗口，正在转发「\(appName)」整应用声音（已静音该应用本机输出），其他应用与通知保持私密。"
+                    : "画面仅此窗口，正在转发「\(appName)」整应用声音（电脑与电视同时发声），其他应用与通知不会外泄。"
+            case .waitingForAppAudio(let appName):
+                return "画面投屏正常，正在等待「\(appName)」发声后自动接入应用音频（不采集桌面其他声音）。"
+            case .videoOnlySilent(let reason):
+                return "仅共享画面（音频捕获未启用，无音频发送：\(reason)）。"
+            }
+        }
+
+        if !castController.audioToTVEnabled {
+            return "仅共享画面，声音留在 Mac 本机输出。"
+        }
+        if effectiveModeForPrivacyCopy == .appWindow {
+            if let appName = effectiveAppNameForPrivacyCopy, !appName.isEmpty {
+                return castController.dualAudioEnabled
+                    ? "画面仅此窗口，声音来自所选整个应用「\(appName)」（电脑与电视同时发声），其他应用与通知不会外泄。"
+                    : "画面仅此窗口，声音来自所选整个应用「\(appName)」（静音该应用本机输出），其他应用与通知保持私密。"
+            }
+            return "画面仅此窗口，声音来自所选整个应用，微信、Slack 与系统通知不会泄漏。"
+        }
+        return castController.dualAudioEnabled
+            ? "本机扬声器与电视将同时输出声音。"
+            : "本机扬声器将自动静音，断开后自动恢复。"
+    }
+
+    private var isConnecting: Bool {
+        if case .connecting = castController.state { return true }
+        return false
+    }
+
+    private var activeDeviceID: String? {
+        switch castController.state {
+        case .streaming(let s), .reconnectingGrace(let s, _):
+            return s.device.id
+        case .connecting(let d), .pinRequired(let d, _):
+            return d.id
+        default:
+            return nil
+        }
+    }
+
+    private var modeBinding: Binding<CastMode> {
+        Binding(
+            get: { castController.selectedMode },
+            set: { newMode in
+                if newMode == .appWindow && castController.selectedWindow == nil {
+                    if castController.isCasting {
+                        // Do NOT mutate active selectedMode before user confirms a window!
+                        container.openWindowPicker(
+                            autoStartCast: false,
+                            targetDeviceID: activeDeviceID ?? container.selectedDeviceID,
+                            switchActiveSession: true
+                        )
+                    } else {
+                        castController.selectedMode = .appWindow
+                        Task { await castController.refreshShareableWindows() }
+                    }
+                } else {
+                    Task { await castController.switchMode(to: newMode) }
+                }
+            }
+        )
+    }
+
+    private var presetBinding: Binding<VirtualDisplayPreset> {
+        Binding(
+            get: { castController.selectedPreset },
+            set: { preset in Task { await castController.updateExtendPreset(to: preset) } }
+        )
+    }
+
+    private var mirrorDisplayBinding: Binding<UInt32?> {
+        Binding(
+            get: { castController.selectedMirrorDisplayID },
+            set: { newID in
+                if let newID {
+                    Task { await castController.selectMirrorDisplay(newID) }
+                }
+            }
+        )
+    }
+
+    private var mirrorAspectBinding: Binding<MirrorAspectMode> {
+        Binding(
+            get: { castController.mirrorAspectMode },
+            set: { ratio in Task { await castController.updateMirrorAspectMode(to: ratio) } }
+        )
+    }
+
+    private var audioToTvBinding: Binding<Bool> {
+        Binding(
+            get: { castController.audioToTVEnabled },
+            set: { enabled in Task { await castController.setAudioToTV(enabled) } }
+        )
+    }
+
+    private var dualAudioBinding: Binding<Bool> {
+        Binding(
+            get: { castController.dualAudioEnabled },
+            set: { enabled in Task { await castController.setDualAudio(enabled) } }
+        )
+    }
+}
+
+private struct DeviceCardRow: View {
+    let device: DiscoveredDevice
+    let isSelected: Bool
+    let isFavorite: Bool
+    let isActiveTarget: Bool
+    let onSelect: () -> Void
+    let onToggleFavorite: () -> Void
+
+    var body: some View {
+        Button(action: onSelect) {
+            HStack(spacing: 10) {
+                Image(systemName: isActiveTarget ? "tv.inset.filled" : "tv")
+                    .font(.title3)
+                    .foregroundStyle(isActiveTarget ? .green : .blue)
+                    .frame(width: 28)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(device.roomName)
+                            .font(.subheadline.weight(.semibold))
+                            .lineLimit(1)
+                        if device.requiresPin {
+                            Image(systemName: "lock.fill")
+                                .font(.caption2)
+                                .foregroundStyle(.orange)
+                        }
+                    }
+                    HStack(spacing: 6) {
+                        if !device.organizationName.isEmpty {
+                            Text(device.organizationName)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        if let code = device.quickConnectCode {
+                            Text(code)
+                                .font(.caption2.monospaced())
+                                .padding(.horizontal, 4)
+                                .padding(.vertical, 1)
+                                .background(Color.secondary.opacity(0.15), in: RoundedRectangle(cornerRadius: 4))
+                        }
+                    }
+                }
+
+                Spacer()
+
+                VStack(alignment: .trailing, spacing: 4) {
+                    Button(action: onToggleFavorite) {
+                        Image(systemName: isFavorite ? "star.fill" : "star")
+                            .foregroundStyle(isFavorite ? .yellow : .secondary)
+                    }
+                    .buttonStyle(.plain)
+
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(device.isBusy ? (device.preemptionPolicy == .firstLocked ? Color.red : Color.orange) : Color.green)
+                            .frame(width: 6, height: 6)
+                        Text(statusLabel)
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .padding(10)
+            .background(
+                RoundedRectangle(cornerRadius: 10)
+                    .fill(isSelected ? Color.accentColor.opacity(0.14) : Color(nsColor: .controlBackgroundColor))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 10)
+                    .strokeBorder(isSelected ? Color.accentColor : Color.secondary.opacity(0.15), lineWidth: isSelected ? 1.5 : 1)
+            )
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var statusLabel: String {
+        if device.isBusy {
+            return device.preemptionPolicy == .firstLocked ? "已锁定" : "占用"
+        }
+        return device.estimatedLatencyMs.map { "\($0)ms" } ?? "在线"
+    }
+}
+
+private struct OfflineFavoriteRow: View {
+    let record: FavoriteDeviceRecord
+    let onRetry: () -> Void
+    let onUnfavorite: () -> Void
+
+    var body: some View {
+        Button(action: onRetry) {
+            HStack(spacing: 10) {
+                Image(systemName: "tv.slash")
+                    .font(.title3)
+                    .foregroundStyle(.secondary)
+                    .frame(width: 28)
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(record.roomName)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                    Text("\(record.host):\(record.port) · 上次可用，点击重试")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                }
+
+                Spacer()
+
+                Button(action: onUnfavorite) {
+                    Image(systemName: "star.fill")
+                        .foregroundStyle(.yellow.opacity(0.7))
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(10)
+            .background(
+                RoundedRectangle(cornerRadius: 10)
+                    .fill(Color(nsColor: .controlBackgroundColor).opacity(0.6))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 10)
+                    .strokeBorder(Color.secondary.opacity(0.12), lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+private struct QuickConnectSheet: View {
+    @Bindable var container: AppContainer
+    @State private var inputText: String = ""
+    @Environment(\.dismiss) private var dismiss
+
+    private var previewEndpoint: ResolvedEndpoint? {
+        try? QuickConnectResolver.resolve(inputText)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("快连码或 IP 直连")
+                .font(.headline)
+            Text("输入电视待机屏显示的 6 位快连码（如 000-5CC）或局域网 IP / IP:Port，适用于跨 VLAN 屏蔽组播环境。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            TextField("000-5CC 或 192.168.1.88:9870", text: $inputText)
+                .textFieldStyle(.roundedBorder)
+                .font(.system(.body, design: .monospaced))
+
+            if let ep = previewEndpoint {
+                Label("解析目标：\(ep.host):\(ep.port)", systemImage: "checkmark.circle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.green)
+            } else if !inputText.trimmingCharacters(in: .whitespaces).isEmpty {
+                Label("请输入有效的 6 位快连码或 IPv4 地址", systemImage: "xmark.circle")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+
+            HStack {
+                Spacer()
+                Button("取消") { dismiss() }
+                Button("立即连接") {
+                    let target = inputText
+                    dismiss()
+                    Task { await container.connectUsingQuickCodeOrAddress(target) }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(previewEndpoint == nil)
+            }
+        }
+        .padding(20)
+        .frame(width: 380)
+    }
+}
+
+private struct PinChallengeSheet: View {
+    let castController: CastController
+    @Binding var pinDigits: String
+    @FocusState private var isPinFieldFocused: Bool
+
+    var body: some View {
+        VStack(spacing: 14) {
+            Image(systemName: "lock.rectangle.on.rectangle")
+                .font(.largeTitle)
+                .foregroundStyle(.blue)
+            Text("请输入电视屏幕上的 4 位投屏 PIN 码")
+                .font(.headline)
+
+            TextField("4 位数字", text: $pinDigits)
+                .textFieldStyle(.roundedBorder)
+                .font(.system(size: 26, weight: .bold, design: .monospaced))
+                .multilineTextAlignment(.center)
+                .frame(width: 160)
+                .focused($isPinFieldFocused)
+                .disabled(castController.isSubmittingPin)
+                .onChange(of: pinDigits) { _, newValue in
+                    guard !castController.isSubmittingPin else { return }
+                    let filtered = String(newValue.filter(\.isNumber).prefix(4))
+                    if filtered != newValue {
+                        pinDigits = filtered
+                    }
+                    if filtered.count == 4 {
+                        Task {
+                            await castController.submitPin(filtered)
+                            if case .pinRequired = castController.state, castController.lastError != nil {
+                                pinDigits = ""
+                                isPinFieldFocused = true
+                            }
+                        }
+                    }
+                }
+
+            if castController.isSubmittingPin {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.small)
+                    Text("正在校验 PIN 码…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            if let err = castController.lastError {
+                Text(err)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .multilineTextAlignment(.center)
+            }
+
+            Button("取消") {
+                pinDigits = ""
+                Task { await castController.cancelPinEntry() }
+            }
+            .disabled(castController.isSubmittingPin)
+        }
+        .padding(24)
+        .frame(width: 320)
+        .onAppear {
+            pinDigits = ""
+            isPinFieldFocused = true
+        }
+    }
+}
+
+private struct CertVerificationSheet: View {
+    let pending: PendingCertVerification
+    let onCancel: () -> Void
+    let onConfirm: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                Image(systemName: "exclamationmark.shield.fill")
+                    .font(.title)
+                    .foregroundStyle(.orange)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("电视 TLS 证书指纹已变更")
+                        .font(.headline)
+                    Text("\(pending.device.roomName)（\(pending.device.host):\(pending.device.port)）")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Text("该电视呈现的 TLS 证书与上次信任的指纹不一致。如果电视重装了应用或更换了设备，请先在电视端「遥控器菜单 → 设备指纹」核对以下 SHA-256 指纹一致后再继续。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            VStack(alignment: .leading, spacing: 8) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("上次信任指纹（Expected）")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    Text(TrustedDeviceCertStore.formatFingerprint(pending.expectedFingerprint))
+                        .font(.system(.caption, design: .monospaced))
+                        .textSelection(.enabled)
+                        .padding(8)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("当前电视指纹（Actual）")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.orange)
+                    Text(TrustedDeviceCertStore.formatFingerprint(pending.actualFingerprint))
+                        .font(.system(.caption, design: .monospaced))
+                        .textSelection(.enabled)
+                        .padding(8)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 6))
+                }
+            }
+
+            HStack {
+                Spacer()
+                Button("取消", role: .cancel) {
+                    onCancel()
+                }
+                Button("已核对电视指纹，重新信任并连接") {
+                    onConfirm()
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.orange)
+            }
+        }
+        .padding(20)
+        .frame(width: 460)
+    }
+}

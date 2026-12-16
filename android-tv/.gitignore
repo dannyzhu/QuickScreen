@@ -1,0 +1,13 @@
+local.properties
+.gradle/
+.kotlin/
+build/
+*/build/
+*.apk
+*.aab
+*.ap_
+*.dex
+.idea/
+*.iml
+.cxx/
+*/.cxx/

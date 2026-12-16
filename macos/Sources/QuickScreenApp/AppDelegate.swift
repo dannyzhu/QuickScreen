@@ -1,0 +1,67 @@
+import AppKit
+import Foundation
+
+@MainActor
+public final class QuickScreenAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    public weak var container: AppContainer?
+
+    public func applicationDidFinishLaunching(_ notification: Notification) {
+        container?.applyActivationPolicy()
+        attachCloseInterceptionToMainWindow()
+    }
+
+    public func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        // Keep running in the menu bar when the main window is closed (Cmd+W / red close button)
+        false
+    }
+
+    public func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag {
+            container?.openMainWindow()
+        }
+        return true
+    }
+
+    public func windowShouldClose(_ sender: NSWindow) -> Bool {
+        // Hide instead of destroying so casting & Bonjour scanning stay resident in MenuBarExtra
+        sender.orderOut(nil)
+        return false
+    }
+
+    public func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let controller = container?.castController, controller.state != .idle else {
+            return .terminateNow
+        }
+
+        // Cleanly tear down virtual display, audio tap, and BYE packet asynchronously
+        // without deadlocking MainActor, guarded by a 1.5s watchdog fallback.
+        Task { @MainActor in
+            var replied = false
+            let replyOnce: @MainActor () -> Void = {
+                guard !replied else { return }
+                replied = true
+                sender.reply(toApplicationShouldTerminate: true)
+            }
+
+            let watchdog = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(1500))
+                replyOnce()
+            }
+
+            await controller.disconnect()
+            watchdog.cancel()
+            replyOnce()
+        }
+
+        return .terminateLater
+    }
+
+    public func attachCloseInterceptionToMainWindow() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            for window in NSApp.windows where window.title == "QuickScreen" {
+                window.delegate = self
+            }
+        }
+    }
+}

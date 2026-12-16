@@ -1,0 +1,496 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>QuickScreen 大屏配置台</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div id="auth-gate" class="auth-gate hidden" role="dialog" aria-modal="true" aria-labelledby="auth-dialog-title">
+    <div class="auth-card">
+      <div class="auth-badge">QuickScreen Admin</div>
+      <h2 id="auth-dialog-title">管理员验证</h2>
+      <p id="auth-subtitle" class="muted">此电视已启用网页管理密码，请输入密码以继续配置。</p>
+      <form id="auth-form">
+        <input id="auth-password" type="password" autocomplete="current-password" placeholder="输入管理员密码" required />
+        <button type="submit" class="btn btn-primary full">解锁配置台</button>
+      </form>
+      <p id="auth-error" class="error-text hidden" role="alert" aria-live="assertive"></p>
+    </div>
+  </div>
+
+  <div id="confirm-modal" class="auth-gate hidden" role="dialog" aria-modal="true" aria-labelledby="confirm-title">
+    <div class="auth-card">
+      <h2 id="confirm-title">请确认操作</h2>
+      <p id="confirm-message" class="muted"></p>
+      <div class="btn-row">
+        <button id="btn-confirm-cancel" type="button" class="btn btn-ghost">取消</button>
+        <button id="btn-confirm-ok" type="button" class="btn btn-danger">确认执行</button>
+      </div>
+    </div>
+  </div>
+
+  <header class="topbar">
+    <div class="topbar-main">
+      <div class="topbar-identity">
+        <div class="room-heading" id="top-room-name">QuickScreen TV</div>
+        <div class="meta-line">
+          <span id="ws-pill" class="pill pill-warn">连接中…</span>
+          <span id="quick-code-badge" class="code-badge">快连码: ---</span>
+        </div>
+      </div>
+      <div id="active-cast-bar" class="cast-pill hidden">
+        <span id="active-cast-label">投屏中</span>
+        <button id="btn-force-disconnect" class="btn btn-danger btn-xs" type="button">强制断开</button>
+      </div>
+    </div>
+
+    <div class="status-strip" role="status" aria-live="polite">
+      <span id="save-status-text" class="save-status muted">就绪</span>
+      <button id="btn-retry-save" type="button" class="btn btn-ghost btn-xs hidden">重试</button>
+    </div>
+
+    <div id="recovery-banner" class="warning-banner hidden" role="alert" aria-live="polite"></div>
+
+    <div id="pairing-banner" class="warning-banner pairing-banner hidden" role="alert" aria-live="polite">
+      <span id="pairing-banner-text">受管模式已开启：当前浏览器尚未获得电视本机配对授权，修改配置与实时预览已暂停。</span>
+      <button id="btn-banner-pair" type="button" class="btn btn-primary btn-xs">去配对授权</button>
+    </div>
+
+    <nav class="tabs" role="tablist" aria-label="大屏配置分类">
+      <button id="tab-btn-brand" class="tab active" data-tab="brand" role="tab" aria-selected="true" aria-controls="tab-brand" tabindex="0" type="button">品牌展示</button>
+      <button id="tab-btn-layout" class="tab" data-tab="layout" role="tab" aria-selected="false" aria-controls="tab-layout" tabindex="-1" type="button">布局图库</button>
+      <button id="tab-btn-security" class="tab" data-tab="security" role="tab" aria-selected="false" aria-controls="tab-security" tabindex="-1" type="button">投屏安全</button>
+      <button id="tab-btn-system" class="tab" data-tab="system" role="tab" aria-selected="false" aria-controls="tab-system" tabindex="-1" type="button">系统运维</button>
+    </nav>
+  </header>
+
+  <main class="content">
+    <!-- Tab 1: Quick Setup, Brand & Display -->
+    <section id="tab-brand" class="tab-panel active" role="tabpanel" aria-labelledby="tab-btn-brand" tabindex="0">
+      <div class="card">
+        <h3>房间名称与投屏发现名</h3>
+        <label class="field">
+          <span>当前房间名称（同步 AirPlay 与 QuickScreen 发现名）</span>
+          <input id="input-room-name" type="text" maxlength="80" placeholder="例如 302 观澜会议室" />
+        </label>
+        <p class="muted">当前生效投屏名称：<strong id="resolved-broadcast-name">QuickScreen TV</strong></p>
+
+        <details class="advanced">
+          <summary>高级广播设置</summary>
+          <label class="field">
+            <span>自定义投屏发现名（留空则自动跟随房间名）</span>
+            <input id="input-custom-broadcast" type="text" maxlength="80" placeholder="留空默认与房间名一致" />
+          </label>
+        </details>
+
+        <div class="slider-group">
+          <div class="slider-head">
+            <label for="slider-room-size">房间名称字号</label>
+            <span id="val-room-size" class="mono">22 sp</span>
+          </div>
+          <input id="slider-room-size" type="range" min="16" max="48" value="22" />
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>公司 / 组织 Logo</h3>
+        <div class="logo-row">
+          <div class="logo-preview-box">
+            <img id="logo-preview" class="hidden" alt="Logo 预览" />
+            <span id="logo-placeholder" class="muted">未上传 Logo</span>
+          </div>
+          <div class="logo-actions">
+            <label class="btn btn-primary">
+              上传 Logo
+              <input id="input-logo-file" type="file" accept="image/png,image/webp,image/svg+xml" hidden />
+            </label>
+            <button id="btn-delete-logo" class="btn btn-ghost" type="button" disabled aria-disabled="true">删除</button>
+          </div>
+        </div>
+        <label class="switch-row">
+          <span>显示公司 Logo</span>
+          <input id="toggle-logo-visible" type="checkbox" checked />
+        </label>
+        <div class="slider-group">
+          <div class="slider-head">
+            <label for="slider-logo-height">Logo 显示高度</label>
+            <span id="val-logo-height" class="mono">56 dp</span>
+          </div>
+          <input id="slider-logo-height" type="range" min="24" max="160" value="56" />
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>品牌标题与排版对齐</h3>
+        <label class="field">
+          <span>公司 / 组织名称</span>
+          <input id="input-company-name" type="text" maxlength="120" placeholder="例如 Wujie Studio" />
+        </label>
+        <div class="slider-group">
+          <div class="slider-head">
+            <label for="slider-title-size">公司名称字号</label>
+            <span id="val-title-size" class="mono">32 sp</span>
+          </div>
+          <input id="slider-title-size" type="range" min="18" max="64" value="32" />
+        </div>
+
+        <div class="field">
+          <span id="align-label">右侧信息区内容对齐</span>
+          <div class="segmented" id="align-segment" role="radiogroup" aria-labelledby="align-label">
+            <button type="button" data-align="left" class="seg-btn active" role="radio" aria-checked="true">居左对齐</button>
+            <button type="button" data-align="center" class="seg-btn" role="radio" aria-checked="false">居中对齐</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>右侧显示区域尺寸、边距与透明度</h3>
+        <div class="slider-group">
+          <div class="slider-head">
+            <label for="slider-panel-width">右侧区域宽度</label>
+            <span id="val-panel-width" class="mono">38%</span>
+          </div>
+          <input id="slider-panel-width" type="range" min="24" max="58" value="38" />
+        </div>
+
+        <div class="slider-group">
+          <div class="slider-head">
+            <label for="slider-panel-opacity">背景不透明度（0% 全透明 — 100% 纯色）</label>
+            <span id="val-panel-opacity" class="mono">78%</span>
+          </div>
+          <input id="slider-panel-opacity" type="range" min="0" max="100" value="78" />
+        </div>
+
+        <div class="two-col">
+          <div class="slider-group">
+            <div class="slider-head">
+              <label for="slider-panel-top">上距离（距屏幕上沿）</label>
+              <span id="val-panel-top" class="mono">32 dp</span>
+            </div>
+            <input id="slider-panel-top" type="range" min="0" max="96" value="32" />
+          </div>
+
+          <div class="slider-group">
+            <div class="slider-head">
+              <label for="slider-panel-bottom">下距离（距屏幕下沿）</label>
+              <span id="val-panel-bottom" class="mono">32 dp</span>
+            </div>
+            <input id="slider-panel-bottom" type="range" min="0" max="96" value="32" />
+          </div>
+
+          <div class="slider-group">
+            <div class="slider-head">
+              <label for="slider-panel-left">左距离（左侧间距）</label>
+              <span id="val-panel-left" class="mono">24 dp</span>
+            </div>
+            <input id="slider-panel-left" type="range" min="0" max="96" value="24" />
+          </div>
+
+          <div class="slider-group">
+            <div class="slider-head">
+              <label for="slider-panel-right">右距离（距屏幕右沿）</label>
+              <span id="val-panel-right" class="mono">32 dp</span>
+            </div>
+            <input id="slider-panel-right" type="range" min="0" max="96" value="32" />
+          </div>
+        </div>
+
+        <div class="btn-row">
+          <button id="btn-reset-panel-style" class="btn btn-ghost full" type="button">恢复默认区域尺寸与透明度</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>左下角配置二维码样式</h3>
+        <label class="switch-row">
+          <span>显示左下角配置二维码</span>
+          <input id="toggle-brand-show-qr" type="checkbox" checked />
+        </label>
+
+        <div class="field">
+          <span id="qr-text-label">二维码展示形式</span>
+          <div class="segmented" id="qr-text-segment" role="radiogroup" aria-labelledby="qr-text-label">
+            <button type="button" data-qr-text="true" class="seg-btn active" role="radio" aria-checked="true">二维码 + 文字说明</button>
+            <button type="button" data-qr-text="false" class="seg-btn" role="radio" aria-checked="false">仅显示二维码</button>
+          </div>
+        </div>
+
+        <div class="slider-group">
+          <div class="slider-head">
+            <label for="slider-qr-size">二维码大小</label>
+            <span id="val-qr-size" class="mono">84 dp</span>
+          </div>
+          <input id="slider-qr-size" type="range" min="24" max="180" value="84" />
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>时钟、日期与引导信息</h3>
+        <label class="switch-row">
+          <span>24 小时制时钟</span>
+          <input id="toggle-clock-24h" type="checkbox" checked />
+        </label>
+        <div class="slider-group">
+          <div class="slider-head">
+            <label for="slider-time-size">时间字体大小</label>
+            <span id="val-time-size" class="mono">54 sp</span>
+          </div>
+          <input id="slider-time-size" type="range" min="32" max="96" value="54" />
+        </div>
+
+        <label class="switch-row">
+          <span>显示日期与星期</span>
+          <input id="toggle-show-date" type="checkbox" checked />
+        </label>
+        <div class="slider-group">
+          <div class="slider-head">
+            <label for="slider-date-size">日期字体大小</label>
+            <span id="val-date-size" class="mono">16 sp</span>
+          </div>
+          <input id="slider-date-size" type="range" min="12" max="32" value="16" />
+        </div>
+
+        <label class="switch-row">
+          <span>显示访客 Wi-Fi 提示</span>
+          <input id="toggle-wifi-hint" type="checkbox" checked />
+        </label>
+        <div class="two-col">
+          <label class="field">
+            <span>Wi-Fi 名称 (SSID)</span>
+            <input id="input-wifi-ssid" type="text" maxlength="64" placeholder="Office-5G" />
+          </label>
+          <label class="field">
+            <span>访客密码（可选）</span>
+            <input id="input-wifi-pass" type="text" maxlength="64" placeholder="留空不显示" />
+          </label>
+        </div>
+
+        <label class="switch-row">
+          <span>显示 6 位快连码</span>
+          <input id="toggle-quick-code" type="checkbox" checked />
+        </label>
+
+        <label class="field">
+          <span>底部欢迎语 / 投屏短句</span>
+          <textarea id="input-welcome-notice" rows="2" maxlength="240"></textarea>
+        </label>
+      </div>
+    </section>
+
+    <!-- Tab 2: Layout & Wallpapers -->
+    <section id="tab-layout" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-layout" tabindex="0" hidden>
+      <div class="card">
+        <h3>待机布局模板</h3>
+        <div class="layout-grid" id="layout-grid" role="radiogroup" aria-label="待机布局模板">
+          <button type="button" class="layout-card active" data-layout="split" role="radio" aria-checked="true">
+            <div class="thumb thumb-split"><span></span><span></span></div>
+            <strong>经典左右分栏</strong>
+            <small>左侧 60% 海报轮播，右侧品牌与时间</small>
+          </button>
+          <button type="button" class="layout-card" data-layout="immersive" role="radio" aria-checked="false">
+            <div class="thumb thumb-immersive"><span></span></div>
+            <strong>全屏沉浸壁纸</strong>
+            <small>16:9 满屏海报叠加右侧磨砂卡片</small>
+          </button>
+          <button type="button" class="layout-card" data-layout="guide" role="radio" aria-checked="false">
+            <div class="thumb thumb-guide"><span></span><span></span></div>
+            <strong>会议室投屏指引</strong>
+            <small>内置 iOS AirPlay 与 Mac 无线投屏步骤指南</small>
+          </button>
+        </div>
+
+        <div class="field">
+          <span id="theme-label">信息卡片主题</span>
+          <div class="segmented" id="theme-segment" role="radiogroup" aria-labelledby="theme-label">
+            <button type="button" data-theme="dark" class="seg-btn active" role="radio" aria-checked="true">深色毛玻璃</button>
+            <button type="button" data-theme="light" class="seg-btn" role="radio" aria-checked="false">浅色毛玻璃</button>
+            <button type="button" data-theme="auto" class="seg-btn" role="radio" aria-checked="false">亮度自动适配</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="row-between wrap-row">
+          <h3>背景图库（按电视分辨率自动压缩）</h3>
+          <label class="btn btn-primary btn-sm">
+            添加壁纸
+            <input id="input-wallpapers" type="file" accept="image/*" multiple hidden />
+          </label>
+        </div>
+        <p id="wallpaper-upload-status" class="muted" role="status" aria-live="polite"></p>
+        <p id="wallpaper-upload-error" class="error-text hidden" role="alert" aria-live="assertive"></p>
+        <div class="two-col">
+          <label class="field">
+            <span>画面填充模式</span>
+            <select id="select-fit-mode">
+              <option value="cover">铺满裁切 (Cover)</option>
+              <option value="contain">完整适应 (Contain)</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>轮播间隔（秒，0 为固定首图）</span>
+            <input id="input-interval-sec" type="number" min="0" max="300" value="15" />
+          </label>
+        </div>
+        <ul id="wallpaper-list" class="wallpaper-list"></ul>
+      </div>
+    </section>
+
+    <!-- Tab 3: Security & Concurrency -->
+    <section id="tab-security" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-security" tabindex="0" hidden>
+      <div class="card">
+        <h3>防误投 PIN 与多人并发策略</h3>
+        <label class="switch-row">
+          <span>启用 4 位投屏 PIN 校验</span>
+          <input id="toggle-pin-enabled" type="checkbox" />
+        </label>
+        <div id="pin-mode-controls" class="two-col hidden">
+          <label class="field">
+            <span>PIN 生成方式</span>
+            <select id="select-pin-mode">
+              <option value="dynamic">每次动态刷新</option>
+              <option value="static">固定 4 位数字</option>
+            </select>
+          </label>
+          <label id="pin-static-field" class="field hidden">
+            <span>固定 PIN 码（仅限 4 位数字）</span>
+            <input id="input-pin-static" type="text" inputmode="numeric" maxlength="4" pattern="[0-9]{4}" placeholder="4829" />
+          </label>
+        </div>
+        <p id="pin-error" class="error-text hidden" role="alert" aria-live="assertive"></p>
+
+        <div class="field">
+          <span id="preempt-label">多人投屏并发策略</span>
+          <div class="segmented" id="preempt-segment" role="radiogroup" aria-labelledby="preempt-label">
+            <button type="button" data-preempt="last_wins" class="seg-btn active" role="radio" aria-checked="true">后投直接抢占</button>
+            <button type="button" data-preempt="first_locked" class="seg-btn" role="radio" aria-checked="false">先到先得锁定</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>网页管理安全</h3>
+        <p id="open-admin-notice" class="info-banner hidden">
+          当前处于免密初装模式：同一局域网内的设备均可访问管理页。会议室或共享网络环境建议设置管理员密码。
+        </p>
+        <label class="switch-row">
+          <span>会议室受管模式（修改配置前需电视本机配对授权）</span>
+          <input id="toggle-managed-pairing" type="checkbox" />
+        </label>
+        <label class="switch-row">
+          <span>隐藏待机页左下角配置二维码</span>
+          <input id="toggle-hide-qr" type="checkbox" />
+        </label>
+        <label class="field">
+          <span>设置或修改管理员密码</span>
+          <input id="input-new-admin-pass" type="password" autocomplete="new-password" placeholder="输入新密码（留空不改）" />
+        </label>
+        <div class="btn-row">
+          <button id="btn-set-admin-pass" class="btn btn-primary" type="button">保存密码</button>
+          <button id="btn-clear-admin-pass" class="btn btn-ghost" type="button" disabled aria-disabled="true">清除密码（免密）</button>
+        </div>
+      </div>
+
+      <div id="managed-pairing-card" class="card">
+        <h3>受管模式 · 电视本机配对授权</h3>
+        <p id="pairing-status-text" class="muted">当前处于普通家庭模式，无需配对授权即可直接管理。</p>
+
+        <div id="pairing-request-box" class="pairing-box hidden">
+          <label class="field">
+            <span>本机管理员名称（将在电视确认弹窗显示）</span>
+            <input id="input-pairing-client-label" type="text" maxlength="80" placeholder="例如 会议室管理员手机" />
+          </label>
+          <div class="btn-row">
+            <button id="btn-request-pairing" class="btn btn-primary" type="button">向电视申请配对授权</button>
+          </div>
+        </div>
+
+        <div id="pairing-pending-box" class="pairing-box pairing-pending hidden" role="status" aria-live="polite">
+          <p class="muted">请在电视屏幕上核对以下 6 位验证码并点击「批准管理授权」：</p>
+          <div id="pairing-verification-code" class="pairing-code mono">--- ---</div>
+          <p id="pairing-pending-expiry" class="muted">等待电视确认…</p>
+          <div class="btn-row">
+            <button id="btn-cancel-pairing" class="btn btn-ghost" type="button">取消本次申请</button>
+          </div>
+        </div>
+
+        <div id="pairing-authorized-box" class="pairing-box pairing-ok hidden">
+          <p id="pairing-session-info" class="pairing-session-summary"></p>
+          <div class="btn-row">
+            <button id="btn-revoke-current-pairing" class="btn btn-danger" type="button">撤销当前授权</button>
+            <button id="btn-refresh-pairing-sessions" class="btn btn-ghost" type="button">刷新授权列表</button>
+          </div>
+        </div>
+
+        <div id="pairing-sessions-wrap" class="hidden">
+          <p class="muted">当前已授权浏览器会话：</p>
+          <ul id="pairing-sessions-list" class="wallpaper-list"></ul>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tab 4: System, Clone & Update -->
+    <section id="tab-system" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-system" tabindex="0" hidden>
+      <div class="card">
+        <h3>电视系统守护</h3>
+        <label class="switch-row">
+          <span>开机自动启动 QuickScreen</span>
+          <input id="toggle-autostart" type="checkbox" checked />
+        </label>
+        <label class="switch-row">
+          <span>保持大屏常亮防休眠</span>
+          <input id="toggle-keep-screen" type="checkbox" checked />
+        </label>
+        <label class="switch-row">
+          <span>OLED 像素微移防烧屏 (60s)</span>
+          <input id="toggle-oled-shift" type="checkbox" />
+        </label>
+      </div>
+
+      <div class="card">
+        <h3>多房间一键配置克隆</h3>
+        <p class="muted">将当前 Logo、壁纸与排版样式打包导出为 <code>.qsbackup.zip</code>。默认安全克隆仅同步品牌、布局与素材，保留目标电视的设备 ID、管理密码与安全策略。</p>
+        <div class="btn-row">
+          <button id="btn-export-backup" class="btn btn-primary" type="button">导出配置包</button>
+          <label class="btn btn-ghost">
+            导入配置包
+            <input id="input-import-backup" type="file" accept=".zip,.qsbackup.zip" hidden />
+          </label>
+        </div>
+        <label class="switch-row">
+          <span>导入时保留本机原房间名（推荐）</span>
+          <input id="toggle-keep-room-name" type="checkbox" checked />
+        </label>
+        <label class="switch-row">
+          <span>全量恢复模式（同时覆盖安全策略与管理密码）</span>
+          <input id="toggle-full-restore" type="checkbox" />
+        </label>
+        <p id="backup-status" class="muted" role="status" aria-live="polite"></p>
+      </div>
+
+      <div class="card">
+        <h3>版本与局域网升级</h3>
+        <div class="row-between wrap-row">
+          <span class="muted">当前版本：<strong id="app-version">v1.0.0</strong></span>
+          <button id="btn-check-update" class="btn btn-ghost btn-sm" type="button">检查 GitHub 新版</button>
+        </div>
+        <p id="update-check-result" class="muted" role="status" aria-live="polite"></p>
+        <div class="apk-upload-box">
+          <label class="btn btn-primary full">
+            本地上传新版 .apk 局域网升级
+            <input id="input-apk-file" type="file" accept=".apk,application/vnd.android.package-archive" hidden />
+          </label>
+          <progress id="apk-progress" class="hidden" max="100" value="0"></progress>
+          <p id="apk-status" class="muted" role="status" aria-live="polite"></p>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <script type="module" src="/app.mjs"></script>
+</body>
+</html>
