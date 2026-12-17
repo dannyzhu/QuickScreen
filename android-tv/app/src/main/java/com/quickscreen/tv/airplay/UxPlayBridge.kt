@@ -31,9 +31,37 @@ data class AirPlayAvailability(
 }
 
 sealed interface HlsRemoteCommand {
-    data class Scrub(val positionMs: Long) : HlsRemoteCommand
-    data class SetRate(val rate: Float) : HlsRemoteCommand
-    data object Stop : HlsRemoteCommand
+    val sessionId: String
+    val sourceMode: String
+
+    data class Scrub(
+        val positionMs: Long,
+        override val sessionId: String,
+        override val sourceMode: String = "airplay_video",
+    ) : HlsRemoteCommand
+
+    data class SetRate(
+        val rate: Float,
+        override val sessionId: String,
+        override val sourceMode: String = "airplay_video",
+    ) : HlsRemoteCommand
+
+    data class SetVolume(
+        val volumePercent: Int,
+        override val sessionId: String,
+        override val sourceMode: String = "airplay_video",
+    ) : HlsRemoteCommand
+
+    data class SetMuted(
+        val muted: Boolean,
+        override val sessionId: String,
+        override val sourceMode: String = "airplay_video",
+    ) : HlsRemoteCommand
+
+    data class Stop(
+        override val sessionId: String,
+        override val sourceMode: String = "airplay_video",
+    ) : HlsRemoteCommand
 }
 
 /**
@@ -61,6 +89,9 @@ class UxPlayBridge(
 
     @Volatile
     private var currentVideoMime: String = MediaFormat.MIMETYPE_VIDEO_AVC
+
+    val activeVideoMime: String
+        get() = currentVideoMime
 
     @Volatile
     private var lastAdvertisedBroadcastName: String? = null
@@ -302,24 +333,40 @@ class UxPlayBridge(
     // --- Media & Session callbacks invoked from uxplay_jni.cpp ---
 
     @Suppress("unused")
-    fun onNativeMirrorStart(deviceName: String): Boolean {
-        val admission = coordinator.requestAirPlayMirror(deviceName)
+    fun onNativeMirrorStartWithFormat(
+        deviceName: String,
+        isHevc: Boolean,
+        width: Int,
+        height: Int,
+    ): Boolean {
+        val mime = if (isHevc) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
+        currentVideoMime = mime
+        val codecStr = if (isHevc) "h265" else "h264"
+        val admission = coordinator.requestAirPlayMirror(deviceName, codecStr, width, height)
         if (admission is SessionAdmission.Admitted) {
             synchronized(sessionLock) {
                 ownedSessionId = admission.sessionId
             }
             videoDecoder.clearCachedCsd()
-            audioSink.start(44_100)
+            if (width > 0 && height > 0) {
+                videoDecoder.notifyStreamGeometryHint(mime, width, height)
+            }
             return true
         }
         return false
     }
 
     @Suppress("unused")
+    fun onNativeMirrorStart(deviceName: String): Boolean =
+        onNativeMirrorStartWithFormat(deviceName, isHevc = false, width = 0, height = 0)
+
+    @Suppress("unused")
     fun onNativeVideoFormat(isHevc: Boolean, width: Int, height: Int) {
         val mime = if (isHevc) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
         currentVideoMime = mime
         if (!isOwningActiveSession()) return
+        val codecStr = if (isHevc) "h265" else "h264"
+        ownedSessionId?.let { coordinator.updateAirPlayMirrorFormat(it, codecStr, width, height) }
         if (width > 0 && height > 0) {
             videoDecoder.updateStreamFormat(mime, width, height)
         }
@@ -336,6 +383,10 @@ class UxPlayBridge(
         if (!isOwningActiveSession()) return
         val mime = if (isHevc) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
         currentVideoMime = mime
+        val codecStr = if (isHevc) "h265" else "h264"
+        if (coordinator.state.value.videoCodec != codecStr) {
+            ownedSessionId?.let { coordinator.updateAirPlayMirrorFormat(it, codecStr, 0, 0) }
+        }
         videoDecoder.submitAnnexBFrame(
             nalBytes = nalBytes,
             ptsUs = ptsUs,
@@ -358,22 +409,53 @@ class UxPlayBridge(
         return false
     }
 
+    private fun activeAirPlayVideoSessionId(): String? {
+        val owned = ownedSessionId ?: return null
+        val active = coordinator.state.value
+        return if (
+            active.sessionId == owned &&
+            active.state == CastState.CASTING_AP_VIDEO &&
+            active.activeMode == "airplay_video"
+        ) {
+            owned
+        } else {
+            null
+        }
+    }
+
     @Suppress("unused")
     fun onNativeHlsScrub(positionSec: Double) {
-        if (!isOwningActiveSession()) return
-        _hlsCommands.tryEmit(HlsRemoteCommand.Scrub((positionSec * 1_000.0).toLong().coerceAtLeast(0L)))
+        val sid = activeAirPlayVideoSessionId() ?: return
+        _hlsCommands.tryEmit(
+            HlsRemoteCommand.Scrub(
+                positionMs = (positionSec * 1_000.0).toLong().coerceAtLeast(0L),
+                sessionId = sid,
+                sourceMode = "airplay_video",
+            ),
+        )
     }
 
     @Suppress("unused")
     fun onNativeHlsRate(rate: Float) {
-        if (!isOwningActiveSession()) return
-        _hlsCommands.tryEmit(HlsRemoteCommand.SetRate(rate))
+        val sid = activeAirPlayVideoSessionId() ?: return
+        _hlsCommands.tryEmit(
+            HlsRemoteCommand.SetRate(
+                rate = rate,
+                sessionId = sid,
+                sourceMode = "airplay_video",
+            ),
+        )
     }
 
     @Suppress("unused")
     fun onNativeHlsStop() {
-        if (!isOwningActiveSession()) return
-        _hlsCommands.tryEmit(HlsRemoteCommand.Stop)
+        val sid = activeAirPlayVideoSessionId() ?: return
+        _hlsCommands.tryEmit(
+            HlsRemoteCommand.Stop(
+                sessionId = sid,
+                sourceMode = "airplay_video",
+            ),
+        )
         onNativeSessionEnded("airplay_hls_stop")
     }
 

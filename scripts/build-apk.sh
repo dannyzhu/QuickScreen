@@ -7,7 +7,10 @@ ANDROID_DIR="$REPO_ROOT/android-tv"
 CORE_DIR="$REPO_ROOT/core"
 DIST_DIR="$REPO_ROOT/dist"
 
-VERSION="1.0.0"
+BUMP_SCRIPT="$SCRIPT_DIR/bump-version.sh"
+
+EXPLICIT_VERSION=""
+NO_BUMP="${QUICKSCREEN_NO_BUMP:-0}"
 SKIP_RUST=0
 SKIP_TESTS=0
 DEBUG_ONLY=0
@@ -16,8 +19,12 @@ REQUIRE_RELEASE=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --version)
-      VERSION="$2"
+      EXPLICIT_VERSION="$2"
       shift 2
+      ;;
+    --no-bump)
+      NO_BUMP=1
+      shift
       ;;
     --skip-rust)
       SKIP_RUST=1
@@ -37,19 +44,21 @@ while [[ $# -gt 0 ]]; do
       ;;
     -h|--help)
       cat <<'EOF'
-Usage: scripts/build-apk.sh [--version 1.0.0] [--skip-rust] [--skip-tests] [--debug-only] [--release]
+Usage: scripts/build-apk.sh [--version X.Y.Z] [--no-bump] [--skip-rust] [--skip-tests] [--debug-only] [--release]
 
-Builds libquickscreen_core.so for arm64-v8a and armeabi-v7a (into core/target-android),
-runs Android TV unit tests, assembles & verifies the debug APK (and release APK ONLY when
-a real release keystore is configured via QUICKSCREEN_KEYSTORE), verifies packaged ABIs,
-UxPlay/OpenSSL native libraries, and web-admin assets, and outputs artifacts + SHA-256
-checksums to dist/.
+Auto-increments VERSION (PATCH+1, rollover at >99) unless --no-bump / QUICKSCREEN_NO_BUMP=1
+or --version <X.Y.Z> is provided, builds libquickscreen_core.so for arm64-v8a and armeabi-v7a
+(into core/target-android), runs Android TV unit tests, assembles & verifies the debug APK
+(and release APK ONLY when a real release keystore is configured via QUICKSCREEN_KEYSTORE),
+verifies packaged ABIs, UxPlay/OpenSSL native libraries, and web-admin assets, and outputs
+artifacts + SHA-256 checksums to dist/.
 
 Signing environment variables required for release builds:
   QUICKSCREEN_KEYSTORE           Path to release keystore (.jks/.keystore)
   QUICKSCREEN_KEYSTORE_PASSWORD  Keystore password
   QUICKSCREEN_KEY_ALIAS          Key alias (default: quickscreen)
   QUICKSCREEN_KEY_PASSWORD       Key password (defaults to keystore password)
+  QUICKSCREEN_NO_BUMP=1          Reuse current VERSION without auto-incrementing
 
 Release builds NEVER silently fall back to the Android Debug certificate.
 EOF
@@ -110,9 +119,14 @@ case "$HOST_OS" in
   *) echo "ERROR: Unsupported host OS: $HOST_OS" >&2; exit 1 ;;
 esac
 NDK_BIN="$NDK_DIR/toolchains/llvm/prebuilt/$PREBUILT_TAG/bin"
+ANDROID_MIN_API=24
 
-if [[ ! -x "$NDK_BIN/aarch64-linux-android26-clang" ]]; then
-  echo "ERROR: NDK clang wrapper missing at $NDK_BIN/aarch64-linux-android26-clang" >&2
+if [[ ! -x "$NDK_BIN/aarch64-linux-android${ANDROID_MIN_API}-clang" ]]; then
+  echo "ERROR: NDK clang wrapper missing at $NDK_BIN/aarch64-linux-android${ANDROID_MIN_API}-clang" >&2
+  exit 1
+fi
+if [[ ! -x "$NDK_BIN/armv7a-linux-androideabi${ANDROID_MIN_API}-clang" ]]; then
+  echo "ERROR: NDK clang wrapper missing at $NDK_BIN/armv7a-linux-androideabi${ANDROID_MIN_API}-clang" >&2
   exit 1
 fi
 
@@ -134,16 +148,16 @@ if [[ "$SKIP_RUST" -eq 0 ]]; then
 
   export CARGO_TARGET_DIR="$CORE_DIR/target-android"
 
-  export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK_BIN/aarch64-linux-android26-clang"
+  export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK_BIN/aarch64-linux-android${ANDROID_MIN_API}-clang"
   export CARGO_TARGET_AARCH64_LINUX_ANDROID_AR="$NDK_BIN/llvm-ar"
   export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-soname,libquickscreen_core.so -C link-arg=-Wl,-z,max-page-size=16384"
-  export CC_aarch64_linux_android="$NDK_BIN/aarch64-linux-android26-clang"
+  export CC_aarch64_linux_android="$NDK_BIN/aarch64-linux-android${ANDROID_MIN_API}-clang"
   export AR_aarch64_linux_android="$NDK_BIN/llvm-ar"
 
-  export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER="$NDK_BIN/armv7a-linux-androideabi26-clang"
+  export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER="$NDK_BIN/armv7a-linux-androideabi${ANDROID_MIN_API}-clang"
   export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_AR="$NDK_BIN/llvm-ar"
   export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_RUSTFLAGS="-C link-arg=-Wl,-soname,libquickscreen_core.so"
-  export CC_armv7_linux_androideabi="$NDK_BIN/armv7a-linux-androideabi26-clang"
+  export CC_armv7_linux_androideabi="$NDK_BIN/armv7a-linux-androideabi${ANDROID_MIN_API}-clang"
   export AR_armv7_linux_androideabi="$NDK_BIN/llvm-ar"
 
   cargo build --release --manifest-path "$CORE_DIR/Cargo.toml" --target aarch64-linux-android
@@ -186,6 +200,16 @@ parse_proxy() {
 }
 parse_proxy "${HTTP_PROXY:-${http_proxy:-}}" "http"
 parse_proxy "${HTTPS_PROXY:-${https_proxy:-}}" "https"
+
+if [[ -n "$EXPLICIT_VERSION" ]]; then
+  VERSION="$("$BUMP_SCRIPT" --set "$EXPLICIT_VERSION")"
+elif [[ "$NO_BUMP" == "1" ]]; then
+  VERSION="$("$BUMP_SCRIPT" --current)"
+else
+  VERSION="$("$BUMP_SCRIPT")"
+fi
+export QUICKSCREEN_VERSION_BUMPED=1
+echo "==> Build version: ${VERSION}"
 
 GRADLE_TASKS=()
 if [[ "$SKIP_TESTS" -eq 0 ]]; then

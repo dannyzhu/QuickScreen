@@ -1,6 +1,6 @@
 # QuickScreen 产品需求文档（PRD）
 
-> **文档定位**：本文档是 QuickScreen 项目的权威中文产品需求规格说明书，全面整合原始产品构想（[req.md](../req.md)）、多轮产品与架构决策（ADR-01 ~ ADR-21）、最新品牌排版自定义、macOS 单应用窗口声画隐私隔离、安全与运维能力以及各端验收标准，面向产品、设计、研发、测试与开源社区干系人作为统一基准。
+> **文档定位**：本文档是 QuickScreen 项目的权威中文产品需求规格说明书，全面整合产品构想、多轮产品与架构决策（ADR-01 ~ ADR-21）、最新品牌排版与面板/二维码定制、macOS 镜像双比例无拉伸与单应用窗口声画隐私隔离、安全与运维能力以及各端验收标准，面向产品、设计、研发、测试与开源社区干系人作为统一基准。
 
 ---
 
@@ -11,7 +11,7 @@
 | 字段 | 内容 |
 | :--- | :--- |
 | **产品名称** | **QuickScreen**（局域网跨平台投屏与无线扩展副屏套件） |
-| **文档版本** | **v1.1**（整合 Phase 1 完整交付能力，含右侧信息栏全字段字号/对齐定制与 macOS 单应用窗口声画隐私隔离） |
+| **文档版本** | **v1.2**（整合 Phase 1 最新交付能力，涵盖右侧信息面板尺寸/边距/透明度定制、左下角二维码尺寸（`24–180dp`）与纯码/带文字模式、Logo 同格式热替换实时刷新、受管模式电视本机配对保护、OLED 全屏壁纸零黑边、macOS 镜像模式双比例无拉伸（原生 16:9 HiDPI 硬件镜像）及菜单栏显式连接交互） |
 | **产品形态** | 开源软件套件（Android TV 接收端 + 嵌入式手机扫码 Web 配置端 + macOS / Windows 桌面客户端 + iOS/iPadOS 原生 AirPlay 兼容） |
 | **部署架构** | **纯局域网单机自治架构**（零强制云端依赖，离线内网 100% 可用） |
 | **文档状态** | 评审修订版（Phase 1 已完成本机自动化与模拟器端到端验证；待实体硬件验收，见 [真机验收记录表](./review-v1/device-checklist.md)；Phase 2 Windows 端纳入规划基线） |
@@ -21,7 +21,7 @@
 
 | 终端 / 模块 | 产品角色 | 技术栈概览 | 最低系统基线 | 分发形态 | 交付阶段 |
 | :--- | :--- | :--- | :--- | :--- | :---: |
-| **Android TV / 电视盒子** | 投屏接收端 + 商显/家庭待机大屏 + 本地配置宿主机 | Kotlin + Jetpack Compose for TV + JNI（`UxPlay` + `quickscreen-core`）+ `MediaCodec` + `Media3 ExoPlayer` + Ktor CIO | Android 8.0+（API 26） | `arm64-v8a` + `armeabi-v7a` 双架构 APK | **Phase 1（本机自动化与模拟器端到端已验证；待实体硬件验收）** |
+| **Android TV / 电视盒子** | 投屏接收端 + 商显/家庭待机大屏 + 本地配置宿主机 | Kotlin + Jetpack Compose for TV + JNI（`UxPlay` + `quickscreen-core`）+ `MediaCodec` + `Media3 ExoPlayer` + Ktor CIO | Android 7.0+（API 24，兼容 Amazon Fire TV / Fire OS 6+） | `arm64-v8a` + `armeabi-v7a` 双架构 APK | **Phase 1（本机自动化与模拟器端到端已验证；待实体硬件验收）** |
 | **手机扫码 Web 配置端** | 免安装大屏管理后台（局域网浏览器访问） | 嵌入式响应式 H5 SPA（内置于 TV 端 `:9980`）+ REST API + WebSocket | 任意主流手机 / 桌面现代浏览器 | 随 Android TV APK 内置分发 | **Phase 1（本机自动化与无头浏览器实测已验证；待真机扫码验收）** |
 | **macOS 桌面客户端** | 镜像屏幕 / 无线扩展副屏 / 单应用窗口共享发送端 | Swift 6 + SwiftUI / AppKit + `ScreenCaptureKit` + `CGVirtualDisplay` + `VideoToolbox` + `CATapDescription` + `quickscreen-core` | macOS 14.2+（Sonoma） | Universal Binary（`arm64` + `x86_64`）签名 DMG | **Phase 1（本机自动化与模拟器端到端已验证；待实体硬件验收）** |
 | **iOS / iPadOS 终端** | 免装 App 原生投屏发送端 | 苹果系统原生 AirPlay（控制中心 / 播放器直投 / 音频输出） | iOS 14+ / iPadOS 14+ | 免安装，系统原生开箱即用 | **Phase 1（TV 端 UxPlay 服务与 mDNS 已在模拟器启动；待实体 iPhone/iPad 验收）** |
@@ -161,6 +161,7 @@ sequenceDiagram
 flowchart TB
     subgraph Senders["发送端生态 (Senders)"]
         ios["iOS / iPadOS / 访客 Mac (原生 AirPlay 免装 App)"]
+        dlnaClient["国内视频 App (爱奇艺 / 腾讯视频 / B站 / 优酷 · 原生 DLNA 免装 App)"]
         mac["macOS 14.2+ 客户端 (Swift 6 · 主窗口 + MenuBarExtra)"]
         win["Windows 客户端 (Phase 2 · Tauri v2 + 系统托盘)"]
     end
@@ -172,9 +173,10 @@ flowchart TB
     end
 
     subgraph TV["Android TV / 电视盒子接收端 (Kotlin + Compose · GPL-3.0)"]
-        coord["CastSessionCoordinator (单一硬件解码仲裁与抢占状态机)"]
+        coord["CastSessionCoordinator (三引擎硬件解码仲裁与抢占状态机)"]
         engA["引擎 A: AirPlay Receiver (UxPlay JNI + Media3 ExoPlayer)"]
         engB["引擎 B: QuickScreen Direct (quickscreen-core 接收器)"]
+        engC["引擎 C: 内置 DLNA MediaRenderer:1 (HTTP :9988 · SSDP :1900 · Media3 ExoPlayer)"]
         render["共享低延迟渲染管线 (MediaCodec + SurfaceView + AudioTrack)"]
         ui["待机大屏 UI (3 套布局 · 实时排版 · 遥控器隐藏抽屉)"]
         web["嵌入式 Ktor CIO Web/WS 服务 (:9980 · 备份克隆 · 局域网升级)"]
@@ -190,11 +192,13 @@ flowchart TB
     win --> media
 
     ios -- "AirPlay 镜像 / HLS 直投 / RAOP 音频" --> engA
+    dlnaClient -- "SSDP 1900 发现 / SOAP HTTP 9988 (AVTransport / RenderingControl)" --> engC
     sig -- "TCP 9870 控制与 TCP 回退" --> engB
     media -- "UDP 9871 音视频流" --> engB
 
     engA --> coord
     engB --> coord
+    engC --> coord
     coord --> render
     coord --> ui
     admin -- "LAN HTTP / WebSocket :9980" --> web
@@ -202,24 +206,39 @@ flowchart TB
     web -- "30Hz 预览状态流" --> ui
 ```
 
-### 4.2 双协议接收引擎分工策略
+### 4.2 三协议接收引擎分工策略
 
-Android TV 接收端并行运行两大协议引擎，并由单一 **`CastSessionCoordinator`** 严格仲裁硬件解码器与 `SurfaceView` 所有权，杜绝低配盒子多实例硬解崩溃：
+Android TV 接收端并行运行三大协议引擎，并由单一 **`CastSessionCoordinator`** 严格仲裁硬件解码器、`Media3 ExoPlayer` 与 `SurfaceView` 所有权，杜绝低配盒子多实例硬解崩溃、异端越权换片或跨协议指令串流：
 
-| 对比维度 | 引擎 A：AirPlay Receiver（`UxPlay` JNI + `Media3 ExoPlayer`） | 引擎 B：`QuickScreen Direct`（Rust `quickscreen-core`） |
-| :--- | :--- | :--- |
-| **服务对象** | iPhone、iPad、免装客户端的访客 Mac | 安装了 QuickScreen 客户端的 macOS（Phase 1）与 Windows（Phase 2） |
-| **广播与发现** | `_airplay._tcp` & `_raop._tcp`（同步跟随「当前房间名称」） | `_quickscreen._tcp`（TCP `9870`）+ 6 位快连码 / 手动 IP 跨 VLAN 直连 |
-| **传输端口** | AirPlay 标准局域网动态/控制端口 | 控制与 TCP 媒体回退：**TCP `9870`**；低延迟媒体：**UDP `9871`** |
-| **核心能力** | ① 屏幕镜像（硬解渲染）；② HLS/MP4 视频 URL 独立直投（ExoPlayer + 遥控器 OSD）；③ RAOP 纯音频 + 曲目元数据卡片 | ① 镜像屏幕（`mirror`）；② 无线扩展副屏（`extend`，含 4K HiDPI）；③ 共享应用窗口（`app_window` + 单应用隐私音频）；④ 15s 断网保活与热切换 |
-| **网络适应性** | 同子网 mDNS 原生零配置体验 | 支持 NACK 1ms 补发、`FORCE_IDR`、UDP 封禁 500ms 自动回退 TCP 交错通道 |
-| **抢占与安全** | 与引擎 B 统一纳入 `last_wins` / `first_locked` 仲裁与 Web 远程断开 | 支持 4 位 PIN HMAC-SHA256 质询防重放、会话 Token 恢复与双向抢占通知 |
+| 对比维度 | 引擎 A：AirPlay Receiver（`UxPlay` JNI + `Media3 ExoPlayer`） | 引擎 B：`QuickScreen Direct`（Rust `quickscreen-core`） | 引擎 C：内置 DLNA `MediaRenderer:1`（HTTP `:9988` / SSDP `:1900` + `Media3 ExoPlayer`） |
+| :--- | :--- | :--- | :--- |
+| **服务对象** | iPhone、iPad、免装客户端的访客 Mac | 安装了 QuickScreen 客户端的 macOS（Phase 1）与 Windows（Phase 2） | 爱奇艺、腾讯视频、B 站、优酷等国内主流视频 App 及标准 UPnP/DLNA 控制端（免装客户端） |
+| **默认启用与发现** | 随接收端服务默认启动；`_airplay._tcp` & `_raop._tcp`（同步跟随「当前房间名称」） | 随接收端服务默认启动；`_quickscreen._tcp`（TCP `9870`）+ 6 位快连码 / 手动 IP 跨 VLAN 直连 | **随接收端服务默认启动**；SSDP 组播 `239.255.255.250:1900`（`M-SEARCH` / `NOTIFY ssdp:alive`），`friendlyName` 同步跟随「当前房间名称」 |
+| **传输端口** | AirPlay 标准局域网动态/控制端口（默认 TCP `7000` / `5000`） | 控制与 TCP 媒体回退：**TCP `9870`**；低延迟媒体：**UDP `9871`** | HTTP 设备描述与 SOAP 控制：**TCP `9988`**（冲突自动顺延）；SSDP 发现：**UDP `1900`** |
+| **核心能力** | ① 屏幕镜像（硬解渲染）；② HLS/MP4 视频 URL 独立直投（ExoPlayer + 遥控器 OSD）；③ RAOP 纯音频 + 曲目元数据卡片 | ① 镜像屏幕（`mirror`）；② 无线扩展副屏（`extend`，含 4K HiDPI）；③ 共享应用窗口（`app_window` + 单应用隐私音频）；④ 15s 断网保活与热切换 | 实现 `AVTransport:1` / `RenderingControl:1` / `ConnectionManager:1`，由共享 `Media3 ExoPlayer` 独立拉流播放 HLS/MP4，支持进度拖动、音量/静音与遥控器 OSD |
+| **网络适应性** | 同子网 mDNS 原生零配置体验 | 支持 NACK 1ms 补发（2048 包环形窗）、`FORCE_IDR`、UDP 封禁 500ms 自动回退 TCP 交错通道 | 同子网 UPnP/DLNA 零配置直投，手机息屏或切后台不中断电视播放 |
+| **PIN、归属与抢占** | 纳入 `last_wins` / `first_locked` 统一仲裁与 Web 远程断开，支持 4 位 PIN | 支持 4 位 PIN HMAC-SHA256 质询防重放、会话 Token 恢复与双向抢占通知 | 纳入 `last_wins` / `first_locked` 统一仲裁；**开启 4 位 PIN 时自动拒绝 `SetAVTransportURI` 并返回 SOAP Fault `701 Transition not available (PIN required)`**；活跃会话绑定发起控制端指纹（源 IP + `User-Agent` / `X-AV-Client-Info`），播控指令携带协议来源与 `sessionId` 防止跨协议串流 |
+
+#### 三引擎跨协议抢占矩阵
+
+| 当前活跃会话 | 新接入请求 | `last_wins`（默认：后投抢占） | `first_locked`（先到先得锁） |
+| :--- | :--- | :--- | :--- |
+| **`QuickScreen Direct`** | **`QuickScreen Direct`** | 向旧发送端发 `PREEMPTED` 并断链，切入新 Direct 会话 | 拒绝新连接（`BUSY_LOCKED`），当前 Direct 零中断 |
+| **`QuickScreen Direct`** | **AirPlay（镜像/视频/音频）** | 向旧 Direct 发 `PREEMPTED` 并释放硬解，切入新 AirPlay 会话 | 拒绝新 AirPlay 会话，当前 Direct 零中断 |
+| **`QuickScreen Direct`** | **DLNA 视频** | 未开 PIN 时向旧 Direct 发 `PREEMPTED` 并切入 DLNA 播放；开启 PIN 直接返回 SOAP Fault `701 (PIN required)` | 拒绝 `SetAVTransportURI` 返回 SOAP Fault `701 Transition not available`，当前 Direct 零中断 |
+| **AirPlay（镜像/视频/音频）** | **`QuickScreen Direct`** | 停止旧 AirPlay 并释放解码/ExoPlayer（保活 `Surface`），切入新 Direct 会话 | 拒绝新 Direct（`BUSY_LOCKED`），当前 AirPlay 零中断 |
+| **AirPlay（镜像/视频/音频）** | **AirPlay（新设备/模式）** | 停止旧 AirPlay 并切入新 AirPlay 会话 | 拒绝新 AirPlay 会话，当前 AirPlay 零中断 |
+| **AirPlay（镜像/视频/音频）** | **DLNA 视频** | 未开 PIN 时停止旧 AirPlay 并切入 DLNA 播放（指令按协议与 `sessionId` 隔离）；开启 PIN 返回 SOAP Fault `701 (PIN required)` | 拒绝 `SetAVTransportURI` 返回 SOAP Fault `701 Transition not available`，当前 AirPlay 零中断 |
+| **DLNA 视频** | **`QuickScreen Direct`** | 停止当前 DLNA `ExoPlayer` 并重置 DLNA 会话状态，切入新 Direct 会话 | 拒绝新 Direct（`BUSY_LOCKED`），当前 DLNA 播放零中断 |
+| **DLNA 视频** | **AirPlay（镜像/视频/音频）** | 停止当前 DLNA `ExoPlayer` 并重置 DLNA 会话状态，切入新 AirPlay 会话 | 拒绝新 AirPlay 会话，当前 DLNA 播放零中断 |
+| **DLNA 视频** | **DLNA 视频（同归属控制端）** | 校验控制端指纹（源 IP + `User-Agent` / `X-AV-Client-Info`）一致后，允许同会话换片与播控（开启 PIN 仍返回 `701`） | **允许**归属控制端同会话换片与播控（切集/切清晰度不受锁屏阻断） |
+| **DLNA 视频** | **DLNA 视频（异端或无法确认归属）** | 按新会话抢占：淘汰旧会话、签发新 `sessionId` 并绑定至新控制端指纹 | 按新会话仲裁并拒绝：返回 SOAP Fault `701 Transition not available`，保持原控制端播放地址与会话不变 |
 
 ### 4.3 功能模块全景表
 
 | 一级域 | 核心功能模块 | 覆盖需求编号 | 优先级分布 |
 | :--- | :--- | :--- | :--- |
-| **Android TV 接收端** | 待机品牌与排版展示、3 套布局与轮播、左下角二维码、双引擎音视频接收、会话仲裁与 15s 保活、遥控器运维抽屉、商显常驻防烧屏 | `FR-TV-01` ~ `FR-TV-16` | P0 × 11 / P1 × 5 |
+| **Android TV 接收端** | 待机品牌与排版展示、3 套布局与轮播、左下角二维码、三引擎（AirPlay / Direct / DLNA）音视频接收、跨协议会话仲裁与 15s 保活、遥控器运维抽屉、商显常驻防烧屏 | `FR-TV-01` ~ `FR-TV-16` | P0 × 11 / P1 × 5 |
 | **手机扫码 Web 配置端** | 扫码直连 SPA、可选密码鉴权、30Hz 实时滑块预览、Canvas 压缩传图与图库、投屏安全策略、`.qsbackup.zip` 克隆、双通道升级 | `FR-WEB-01` ~ `FR-WEB-10` | P0 × 7 / P1 × 3 |
 | **macOS 桌面客户端** | 主窗口 + 菜单栏同步、发现与跨 VLAN 快连码、镜像/扩展副屏/单应用窗口三模式及可视化选窗、零驱动音频与单应用隐私隔离、15s 保活、分级权限引导 | `FR-MAC-01` ~ `FR-MAC-12` | P0 × 10 / P1 × 2 |
 | **Windows 桌面客户端** | Tauri 主窗口 + 托盘、发现与快连码、`WGC` 镜像/单窗口、`IddCx` 扩展副屏、`WASAPI` 音频守护、双分发形态免驱降级（Phase 2） | `FR-WIN-01` ~ `FR-WIN-07` | Phase 2（P0 × 5 / P1 × 2） |
@@ -236,20 +255,20 @@ Android TV 接收端并行运行两大协议引擎，并由单一 **`CastSession
 | 编号 | 需求模块 | 优先级 | 详细功能规范 | 可测验收标准（Acceptance Criteria） |
 | :--- | :--- | :---: | :--- | :--- |
 | **FR-TV-01** | 待机右侧信息层级规范 | **P0** | 待机页面右侧信息区（或悬浮信息卡片）严格遵循自上而下 6 级视觉层级：① 公司 Logo（名称正上方）→ ② 公司/组织名称 → ③ 当前时间（及可选日期星期）→ ④ 当前房间/会议室名称 → ⑤ 可选状态与引导信息行 → ⑥ 底部弱化软件版本号（如 `QuickScreen v1.0.0`）。 | 1. 在 1080p 与 4K 分辨率下，3 套布局均严格呈现上述从上到下顺序；<br>2. 任一可选元素关闭或名称留空时，上下间距自动折叠，无空白占位或重叠遮挡。 |
-| **FR-TV-02** | 公司 Logo 展示与尺寸实时缩放 | **P0** | 支持显示上传的公司/组织 Logo，固定位于公司名称**正上方**；兼容透明底 PNG、SVG、WebP 格式，按 `object-fit: contain` 等比缩放并受信息栏内边距约束；支持实时调节显示高度 **`24dp ~ 160dp`**（默认 `56dp`），支持独立开关隐藏或删除。 | 1. 上传透明 PNG/SVG/WebP 后正确保留透明背景无白底锯齿；<br>2. 高度在 `24–160dp` 边界内实时无刷新缩放，超宽 Logo 自动受信息栏宽度约束不溢出屏幕；<br>3. 隐藏或删除后立即平滑收起。 |
+| **FR-TV-02** | 公司 Logo 展示、热替换与尺寸实时缩放 | **P0** | 支持显示上传的公司/组织 Logo，固定位于公司名称**正上方**；兼容透明底 PNG、SVG、WebP 格式，按 `object-fit: contain` 等比缩放并受信息栏内边距约束；支持实时调节显示高度 **`24dp ~ 160dp`**（默认 `56dp`），支持独立开关隐藏或删除。每次上传生成唯一媒体路径（`media/logo-<id>.<ext>`）并清理旧文件，配合客户端「文件修改时间 + 大小」缓存键与 SVG 解码器，同格式替换与备份恢复无需重启即可实时刷新。 | 1. 上传透明 PNG/SVG/WebP 后正确保留透明背景无白底锯齿；<br>2. 高度在 `24–160dp` 边界内实时无刷新缩放，超宽 Logo 自动受信息栏宽度约束不溢出屏幕；<br>3. 连续上传同格式（如 PNG 替换 PNG、SVG 替换 SVG）Logo 或导入备份恢复时，大屏无需重启即刻显示最新图片且无旧图缓存残留；<br>4. 隐藏或删除后立即平滑收起。 |
 | **FR-TV-03** | 全字段字号实时调节与排版防溢出 | **P0** | 全部核心文本支持手机端滑块实时无刷新调整字号并设置合理默认值与边界：<br>• **公司/组织名称**：`18sp ~ 64sp`（默认 `32sp`，粗体 `700`，最多 2 行超出省略号截断）；<br>• **当前时间**：`32sp ~ 96sp`（默认 `54sp`，强制 `tabular-nums` 等宽数字防抖动，支持 24h 默认 / 12h 切换）；<br>• **日期与星期**：`12sp ~ 32sp`（默认 `16sp`，可开关隐藏）；<br>• **当前房间/会议室名称**：`16sp ~ 48sp`（默认 `22sp`，前置图标按 `1em` 随字号等比缩放，最多 2 行防溢出）。 | 1. 所有字段拉至最大字号（如公司名 `64sp`、时间 `96sp`、房间名 `48sp`）且文本较长时，不挤出底部版本号，不引发界面截断崩溃；<br>2. 时钟连续走字 60 秒横向位置像素零抖动；<br>3. 图标与房间名基线居中对齐并严格按 `1em` 等比缩放。 |
-| **FR-TV-04** | 右侧信息对齐与毛玻璃主题自适应 | **P0** | 右侧信息区整体内容（Logo、公司名、时钟日期、房间名、状态行、版本号）支持一键切换 **「居左对齐（默认）」** 与 **「居中对齐」**，三套布局同步生效。信息卡片支持三种主题：**深色毛玻璃（默认）**、**浅色毛玻璃**、**根据背景图亮度自动适配**（采样右侧壁纸区域平均亮度 Luminance，自动切换高对比度配色确保 WCAG AA `>= 4.5:1` 可读性）。 | 1. 切换居左/居中后，三套布局下 6 级信息元素均即时统一对齐；<br>2. 分别上传纯白浅色海报与纯黑深色海报，在「自动适配」模式下文字与背景对比度均实测 `>= 4.5:1`。 |
+| **FR-TV-04** | 右侧信息排版、区域几何/透明度与毛玻璃主题自适应 | **P0** | 右侧信息区整体内容（Logo、公司名、时钟日期、房间名、状态行、版本号）支持一键切换 **「居左对齐（默认）」** 与 **「居中对齐」**，三套布局同步生效；同时支持实时调节右侧信息区**宽度（`24% ~ 58%`，默认 `38%`）**、**上下左右独立边距（`0dp ~ 96dp`，默认上/下/右 `32dp`、左 `24dp`）** 与 **卡片背景不透明度（`0% ~ 100%`，默认 `78%`）**，并支持一键恢复默认尺寸与透明度。信息卡片支持三种主题：**深色毛玻璃（默认）**、**浅色毛玻璃**、**根据背景图亮度自动适配**（采样右侧壁纸区域平均亮度 Luminance，自动切换高对比度配色确保 WCAG AA `>= 4.5:1` 可读性）。 | 1. 切换居左/居中后，三套布局下 6 级信息元素均即时统一对齐；<br>2. 实时调节面板宽度（`24%–58%`）、四周边距（`0–96dp`）与不透明度（`0%–100%`）后大屏无闪烁平滑重排，点击一键恢复默认可准确还原默认值；<br>3. 分别上传纯白浅色海报与纯黑深色海报，在「自动适配」模式下文字与背景对比度均实测 `>= 4.5:1`。 |
 | **FR-TV-05** | 三套内置待机布局模板 | **P0** | 内置 3 套响应式待机布局并支持秒级热切换：<br>• **`split`（经典左右分栏，默认）**：左侧约 60% 宽圆角海报/轮播卡片 + 右侧品牌与时间房间信息栏；<br>• **`immersive`（全屏沉浸壁纸）**：16:9 全屏海报/照片轮播 + 右侧暗角渐变悬浮毛玻璃信息卡；<br>• **`guide`（会议室投屏指引）**：左侧展示 iOS/macOS/Windows 分步投屏指引卡片（动态嵌入当前房间名与快连码）+ 右侧信息栏。 | 1. 手机端切换任意模板后 `< 100ms` 生效；<br>2. `guide` 模板中展示的房间名、6 位快连码、Wi-Fi 与 PIN 随配置变更自动联动更新。 |
 | **FR-TV-06** | 多图壁纸轮播与填充模式 | **P0** | 支持展示默认内置背景图或用户上传的多张自定义海报/照片（最多 20 张）；支持切换图片填充模式 **`Cover`（铺满裁切，默认）** 与 **`Contain`（完整适应留黑/模糊底）**；支持配置轮播间隔 **`5s ~ 300s`**（或 `0` 表示关闭轮播固定首图）。 | 1. 上传 5 张图片并设间隔 `5s`，按指定顺序平滑交叉淡入淡出轮播；<br>2. `Cover` 无拉伸变形，`Contain` 完整显示图片四边；<br>3. 24 小时连续轮播无内存泄漏。 |
-| **FR-TV-07** | 可选状态引导行与广播发现名联动 | **P0** | 信息区第 5 层支持 4 项独立开关：① 访客 Wi-Fi 提示（SSID + 可选密码）；② 6 位快连码与局域网 IP；③ 4 位投屏 PIN（仅开启防误投时展示）；④ 自定义底部欢迎短句。修改「当前房间名称」时，**自动同步刷新 AirPlay (`_airplay._tcp` / `_raop._tcp`) 与 QuickScreen (`_quickscreen._tcp`) 广播名**（高级设置允许单独覆写广播名）。 | 1. 任一状态项开关关闭后立即在 TV 隐藏；<br>2. 房间名从 `302 会议室` 改为 `董事会客厅` 后，3 秒内 iPhone 控制中心与 macOS 设备列表同步刷新为新名称。 |
-| **FR-TV-08** | 左下角配置二维码、安全区与断网降级 | **P0** | 屏幕左下角安全边距内（距左 `36dp`、距底 `32dp`，避开老式电视 Overscan 裁切）展示高对比度纯白衬底二维码卡片，编码内容为 `http://<TV_LAN_IP>:<PORT>/`，附副文案「手机扫码配置大屏」与地址小字。支持管理员开启「隐藏待机二维码」后平滑隐藏；当电视断开局域网时自动降级为离线提示卡（「未连接局域网，请检查电视网络设置」）。 | 1. 手机原生相机/微信在 3 米距离内 `< 1s` 识别扫码打开配置页；<br>2. 开启「隐藏待机二维码」后左下角完全隐藏，按遥控器 `OK/Menu` 可临时呼出；<br>3. 拔掉网线/断 Wi-Fi 后 3 秒内自动切换离线提示卡，连网后自动恢复二维码。 |
+| **FR-TV-07** | 可选状态引导行与广播发现名联动 | **P0** | 信息区第 5 层支持 4 项独立开关：① 访客 Wi-Fi 提示（SSID + 可选密码）；② 6 位快连码与局域网 IP（待机右侧「电脑快连码」与「IP 地址」采用**上下双行排布**防截断）；③ 4 位投屏 PIN（仅开启防误投时展示）；④ 自定义底部欢迎短句。底部软件版本与双引擎状态行支持**自适应换行**避免窄信息栏裁切。修改「当前房间名称」时，**自动同步刷新 AirPlay (`_airplay._tcp` / `_raop._tcp`) 与 QuickScreen (`_quickscreen._tcp`) 广播名**（高级设置允许单独覆写广播名）。 | 1. 任一状态项开关关闭后立即在 TV 隐藏；<br>2. 右侧信息栏调窄至 `24%` 时，「电脑快连码」与「IP 地址」上下双行清晰展示无截断，底部版本与双引擎状态行自适应换行不溢出；<br>3. 房间名从 `302 会议室` 改为 `董事会客厅` 后，3 秒内 iPhone 控制中心与 macOS 设备列表同步刷新为新名称。 |
+| **FR-TV-08** | 左下角配置二维码、尺寸/模式定制与断网降级 | **P0** | 屏幕左下角安全边距内（距左 `36dp`、距底 `32dp`，避开老式电视 Overscan 裁切）展示高对比度纯白衬底二维码卡片，编码内容为 `http://<TV_LAN_IP>:9980/`（默认 Web 端口 **`:9980`**，冲突时自动顺延），支持在 **`24dp ~ 180dp`** 范围实时调节二维码尺寸（默认 `84dp`，在 `24dp` 紧凑模式下自动收紧白底边距与圆角防止裁切定位角），并支持切换 **「二维码 + 文字说明（附副文案与地址小字）」** 与 **「仅显示二维码」** 两种展示形态。支持管理员开启「隐藏待机二维码」后平滑隐藏；当电视断开局域网时自动降级为离线提示卡（「未连接局域网，请检查电视网络设置」）。 | 1. 默认 `84dp` 下手机原生相机/微信在 3 米距离内 `< 1s` 识别扫码打开 `:9980` 配置页；<br>2. 调节二维码尺寸至 `24dp` 紧凑模式与 `180dp` 大尺寸均不裁切三个定位角，切换「二维码 + 文字说明」/「仅显示二维码」即时生效；<br>3. 开启「隐藏待机二维码」后左下角完全隐藏，按遥控器 `OK/Menu` 可临时呼出；<br>4. 拔掉网线/断 Wi-Fi 后 3 秒内自动切换离线提示卡，连网后自动恢复二维码。 |
 | **FR-TV-09** | AirPlay 屏幕镜像与 RAOP 纯音频接收 | **P0** | 集成 `UxPlay` C 核心（JNI 32/64 位双架构）接收 iOS/iPadOS/Mac 原生 AirPlay：① 屏幕镜像实时回调至共享 `MediaCodec` 硬解全屏无拉伸渲染；② RAOP 纯音频经共享低延迟 `AudioTrack` 输出，并在待机界面优雅展示 DAAP 曲目元数据卡片（歌名、歌手、专辑封面）。 | 1. iPhone/iPad 控制中心一键镜像横竖屏自动适配、音画同步误差 `< 40ms`；<br>2. Apple Music 投送纯音频播放稳定，待机页正确显示歌名与封面。 |
-| **FR-TV-10** | AirPlay 视频 URL 独立直投与遥控器 OSD | **P1** | 解析 AirPlay `/play` plist 请求中的 HLS/MP4 URL 与起播进度，交由 **AndroidX Media3 `ExoPlayer`** 独立拉流解码播放并反向同步进度/状态至 iOS 锁屏控制中心。支持 TV 遥控器 `OK`（播放/暂停）、`左/右键`（快退/快进 10 秒）、`返回键`（结束投屏回待机）。明确产品边界：受苹果 FairPlay 硬件级 DRM 加密的流媒体（如 Apple TV+、Netflix）在非 MFi 接收端无法解密，属行业通用限制。 | 1. Safari / B 站视频点击 AirPlay 直投后，手机锁屏电视仍继续流畅播放；<br>2. 遥控器快进/暂停操作 1 秒内反映在电视画面与 iPhone 锁屏进度条；<br>3. 遇到无法播放的加密流时平稳返回待机并展示明确提示，不崩溃。 |
+| **FR-TV-10** | AirPlay / 内置 DLNA 视频 URL 独立直投与遥控器 OSD | **P1** | 统一由 **AndroidX Media3 `ExoPlayer`** 承载两类视频 URL 独立拉流直投并支持 TV 遥控器 `OK`（播放/暂停）、`左/右键`（快退/快进 10 秒）、`返回键`（结束投屏回待机）：<br>• **AirPlay `/play` 视频直投**：解析 plist 中的 HLS/MP4 URL 与起播进度并反向同步进度/状态至 iOS 锁屏控制中心（受 FairPlay 硬件级 DRM 加密的流媒体如 Apple TV+、Netflix 在非 MFi 接收端无法解密，属行业通用限制）；<br>• **内置 DLNA `MediaRenderer:1`（引擎 C）**：`AVTransport:1` / `RenderingControl:1` / `ConnectionManager:1` 随接收端服务**默认启动**（HTTP `TCP 9988` 冲突自动顺延 + SSDP `UDP 1900`，服务爱奇艺/腾讯视频/B 站/优酷等国内视频 App，设备名同步跟随房间名）；<br>• **DLNA PIN 策略**：开启 4 位投屏 PIN（`cast_pin_enabled = true`）时，因标准 UPnP/DLNA 协议无 PIN 交互，服务端自动拒绝 `SetAVTransportURI` 并返回 SOAP Fault `701 Transition not available (PIN required)`；<br>• **控制端归属与指令隔离**：活跃 DLNA 会话绑定至发起控制端指纹（源 IP + `User-Agent` / `X-AV-Client-Info`），仅归属控制端允许同会话换片与播控，异端或无法确认归属的请求按新会话参与仲裁；播放器指令均携带协议来源与 `sessionId`，在入口与消费端校验防止跨协议串流。 | 1. Safari / B 站 AirPlay 直投及爱奇艺/腾讯视频/B 站/优酷 DLNA 直投后，手机锁屏电视仍继续流畅播放，遥控器快进/暂停 1 秒内反映在电视与控制端进度；<br>2. 开启 4 位 PIN 后，DLNA `SetAVTransportURI` 被明确拒绝并返回 SOAP Fault `701 Transition not available (PIN required)`；<br>3. 同一 DLNA 控制端 A 可在活跃会话内连续换片与播控，异端 B 在 `first_locked` 下被拒绝且当前播放地址与会话归属不变；<br>4. AirPlay 视频活跃期间收到迟到或异协议的 DLNA Seek/音量/静音指令时被严格丢弃，不干扰当前播放头与音量；<br>5. 遇到无法播放的加密流时平稳返回待机并展示明确提示，不崩溃。 |
 | **FR-TV-11** | `QuickScreen Direct` 超低延迟双通道接收 | **P0** | 通过 `quickscreen-core` 接收来自桌面客户端的控制信令（TCP `9870`）与低延迟媒体流（UDP `9871`，自动支持 TCP 交错回退），支持 `mirror`（镜像）、`extend`（扩展副屏）、`app_window`（共享应用窗口）三种模式及其投屏中途热切换（`SWITCH_MODE`），通过共享低延迟 `MediaCodec`（`KEY_LOW_LATENCY = 1`）+ `SurfaceView` + `AudioTrack`（48kHz Stereo）输出。 | 1. 1080p60 / 4K60 / 单窗口动态分辨率切换时无缝重建解码器无花屏卡死；<br>2. 局域网 5GHz/有线端到端延迟 P50 `<= 25ms`、P95 `<= 35ms`；<br>3. 封禁 UDP 端口时自动经 TCP 9870 通道正常渲染画面与声音。 |
-| **FR-TV-12** | 双引擎单一会话仲裁与并发抢占策略 | **P0** | `CastSessionCoordinator` 统一管理 `UxPlay` 与 `QuickScreen Direct` 的生命周期与硬解资源所有权：任一时刻仅允许 1 路全屏解码活跃；支持 4 位投屏 PIN（动态/固定，HMAC-SHA256 质询防重放）；支持 `last_wins`（默认：先通知/断开旧发送端再接入新设备）与 `first_locked`（拒绝新连接并返回当前占用者设备名）。 | 1. iOS 镜像中 Mac 发起 `last_wins` 投屏，1 秒内平稳释放 AirPlay 并切入 Mac 画面，无硬解冲突闪退；<br>2. `first_locked` 下新连接被明确拒绝，当前投屏零中断；<br>3. 开启 PIN 后错输 PIN 被拒绝且触发重试提示。 |
+| **FR-TV-12** | 三引擎单一会话仲裁与跨协议抢占策略 | **P0** | `CastSessionCoordinator` 统一管理 **`UxPlay`（引擎 A）**、**`QuickScreen Direct`（引擎 B）** 与 **内置 DLNA `MediaRenderer:1`（引擎 C）** 的生命周期、硬解与 `ExoPlayer` 所有权：任一时刻仅允许 1 路全屏渲染活跃；支持 4 位投屏 PIN（动态/固定：`Direct` 走 HMAC-SHA256 质询，`AirPlay` 走标准 PIN，**`DLNA` 自动拒绝 `SetAVTransportURI` 并返回 SOAP Fault `701 Transition not available (PIN required)`**）；支持 `last_wins`（默认：按 §4.2 三引擎跨协议抢占矩阵通知/停止旧会话并切入新会话）与 `first_locked`（拒绝异端或跨协议新连接并返回当前占用者或 SOAP Fault `701`，仅放行同一 DLNA 归属控制端在当前 `sessionId` 内换片与播控）；所有播放器播控指令携带协议来源与 `sessionId` 防止跨协议串流。 | 1. 在 `last_wins` 下，Direct、AirPlay（镜像/视频/音频）与 DLNA 视频任意两两跨协议抢占均在 1 秒内平稳释放旧引擎并切入新画面，无硬解冲突闪退；<br>2. 在 `first_locked` 下，跨协议新连接与异端/无法确认归属的 DLNA 控制端均被拒绝且当前投屏零中断，同一 DLNA 归属控制端仍可正常换片与播控；<br>3. 开启 PIN 后错输 PIN 被拒绝且触发重试提示，DLNA 发起投屏返回 SOAP Fault `701 Transition not available (PIN required)`；<br>4. 跨协议切换后迟到的旧协议播控指令不会误触发新会话的 Seek、音量或静音。 |
 | **FR-TV-13** | 投屏纯净度、切态轻提示与 15s 闪断保活遮罩 | **P0** | 投屏期间画面等比居中铺满，**100% 零常驻水印、零悬浮球**。仅在建链、模式热切换（`镜像屏幕`/`扩展副屏`/`应用窗口共享`）、音频路由变更或被抢占时，右上角弹出 **`2.5 秒` 半透明胶囊轻提示**并自动淡出。当 `QuickScreen Direct` 发生无线断链时，保持最后一帧画面轻微降亮度并展示倒计时轻提示「网络波动，正在恢复信号… (15s)」，15 秒内收到 `RESUME_SESSION` 瞬间恢复，超时平滑回待机页。 | 1. 投屏 2.5 秒后全屏无任何叠加 UI 元素；<br>2. 模式切换时右上角准确展示设备名与对应模式标签；<br>3. 模拟断网 8 秒后恢复，电视未跳回待机页且瞬间恢复流畅画面；断网 16 秒后自动回待机。 |
-| **FR-TV-14** | 待机零焦点与遥控器隐藏运维抽屉 | **P1** | 待机界面默认隐藏一切 D-Pad 焦点框，保障大屏视觉纯净。按下遥控器 `OK` 或 `Menu` 键从右侧滑出运维抽屉，提供：① 本机 LAN IP、6 位快连码、端口、Wi-Fi 状态；② 临时显示/刷新配置二维码（即便已隐藏）；③ 强制断开当前投屏；④ **一键重置管理员密码**（强制二次确认防误触）；⑤ 开机自启/防休眠/OLED 防烧屏开关；⑥ 手动检查 GitHub 新版本。按 `返回键` 关闭抽屉。 | 1. 待机静置时屏幕无任何遥控器选中高亮框；<br>2. 仅用红外/蓝牙 TV 遥控器方向键 + OK + 返回可 100% 完成抽屉所有操作；<br>3. 管理员忘记密码后可在 TV 端经二次确认重置为免密状态。 |
-| **FR-TV-15** | 商显常驻、开机自启与 OLED 防烧屏 | **P1** | 支持监听 `BOOT_COMPLETED` 实现通电开机自动启动（Android 10+ 首次开启时引导授予 `SYSTEM_ALERT_WINDOW` 悬浮窗权限以绕过后台启动限制）；支持 `FLAG_KEEP_SCREEN_ON` 防止电视进入系统屏保或休眠；支持开启 OLED 防烧屏保护，待机根容器每 **60 秒** 按李萨如微轨迹平滑平移 **`±3dp`**。 | 1. 电视盒子断电重启后自动进入 QuickScreen 待机页；<br>2. 开启防休眠后连续待机 12 小时不黑屏休眠；<br>3. 开启 OLED 像素微移后每 60s 观察到平滑位移且不裁切边缘内容。 |
+| **FR-TV-14** | 待机零焦点、受管本机配对授权与遥控器运维抽屉 | **P1** | 待机界面默认隐藏一切 D-Pad 焦点框，保障大屏视觉纯净。开启可选 **「受管配对保护（`managed_pairing_required`）」** 后，浏览器发起配置修改需先发送配对申请，电视端弹出**配对验证码确认弹窗**由遥控器现场批准或拒绝授权。按下遥控器 `OK` 或 `Menu` 键从右侧滑出运维抽屉，提供：① 本机 LAN IP、6 位快连码、端口、Wi-Fi 状态；② 临时显示/刷新配置二维码（即便已隐藏）；③ 强制断开当前投屏；④ **一键重置管理员密码**（强制二次确认防误触）；⑤ 开机自启/防休眠/OLED 防烧屏开关；⑥ 手动检查 GitHub 新版本。按 `返回键` 关闭抽屉。 | 1. 待机静置时屏幕无任何遥控器选中高亮框；<br>2. 仅用红外/蓝牙 TV 遥控器方向键 + OK + 返回可 100% 完成配对授权弹窗与抽屉所有操作；<br>3. 开启受管配对保护时，未经电视端遥控器现场批准的浏览器修改请求被服务端拒绝；<br>4. 管理员忘记密码后可在 TV 端经二次确认重置为免密状态。 |
+| **FR-TV-15** | 商显常驻、开机自启与 OLED 防烧屏 | **P1** | 支持监听 `BOOT_COMPLETED` 实现通电开机自动启动（Android 10+ 首次开启时引导授予 `SYSTEM_ALERT_WINDOW` 悬浮窗权限以绕过后台启动限制）；支持 `FLAG_KEEP_SCREEN_ON` 防止电视进入系统屏保或休眠；支持开启 OLED 防烧屏保护，每 **60 秒** 按李萨如微轨迹平滑平移 **`±3dp`**——该微移**仅作用于前景悬浮信息卡片与左下角二维码，底层全屏壁纸保持边缘 100% 贴边固定**，彻底杜绝沉浸壁纸顶部或边缘出现深色黑条。 | 1. 电视盒子断电重启后自动进入 QuickScreen 待机页；<br>2. 开启防休眠后连续待机 12 小时不黑屏休眠；<br>3. 开启 OLED 像素微移后每 60s 观察到前景信息卡片与二维码平滑位移且不裁切边缘内容，同时沉浸壁纸四边始终 100% 贴边零黑边。 |
 | **FR-TV-16** | 配置原子持久化与端口冲突自适应 | **P1** | 本地配置写入 `filesDir/config.json` 必须采用临时文件 `.tmp` + 原子 `rename` 策略，防止会议室直接拉闸断电导致配置文件损坏；Ktor Web 服务默认 `:9980`、控制通道默认 `:9870`，端口被占用时自动顺延可用端口，并实时更新左下角二维码 URL 与 mDNS SRV 记录。 | 1. 频繁改配并模拟强杀/断电重启，配置 100% 完好不归零；<br>2. 预先占用 `9980` 端口后启动应用，自动监听 `9981` 且二维码地址同步为 `:9981`。 |
 
 ---
@@ -259,12 +278,12 @@ Android TV 接收端并行运行两大协议引擎，并由单一 **`CastSession
 | 编号 | 需求模块 | 优先级 | 详细功能规范 | 可测验收标准（Acceptance Criteria） |
 | :--- | :--- | :---: | :--- | :--- |
 | **FR-WEB-01** | 局域网扫码直连 H5 SPA | **P0** | 由 Android TV 内置 Ktor CIO HTTP/WebSocket 服务（默认 `:9980`）直接下发静态单页应用，手机连同局域网扫码即可在系统浏览器打开，**零外网依赖、免安装手机 App**；采用移动端单手操作优先设计并自适应平板/桌面宽屏浏览器。 | 1. 切断路由器外网连接，手机扫码仍可在 `< 1s` 内完整加载全部静态资源与图标；<br>2. 在 iOS Safari、Android Chrome、桌面 Chrome 下布局无横向滚动条、按钮可点击区域 `>= 44×44px`。 |
-| **FR-WEB-02** | 免密开箱与可选管理员密码鉴权 | **P0** | 默认未设管理员密码，扫码直达配置首页；管理员设置密码后，服务端以加盐 **PBKDF2** 哈希落盘存储，再次访问呈现简洁登录卡片，校验通过后签发 **24 小时有效 Bearer Token**（`Authorization: Bearer <token>`），所有敏感写操作与下载接口均受 Token 保护。 | 1. 未设密时扫码零拦截；<br>2. 设密后未携带或携带过期/错误 Token 调用 `PATCH /api/v1/config`、上传或导出接口均返回 `401 Unauthorized`；<br>3. 配置文件中不以明文或弱哈希保存密码。 |
+| **FR-WEB-02** | 免密开箱、管理员密码与受管本机配对鉴权 | **P0** | 默认未设管理员密码，扫码直达配置首页；管理员设置密码后，服务端以加盐 **PBKDF2** 哈希落盘存储，再次访问呈现简洁登录卡片，校验通过后签发 **24 小时有效 Bearer Token**（`Authorization: Bearer <token>`），所有敏感写操作与下载接口均受 Token 保护。同时支持可选开启 **「受管配对保护（`managed_pairing_required`）」**：开启后，浏览器发起配置修改或实时样式预览前须先发送配对申请，电视端弹出配对验证码由遥控器现场批准授权后方可写入，且 Web 端可查看并随时撤销已授权配对会话。 | 1. 未设密且未开启受管配对时扫码零拦截；<br>2. 设密后未携带或携带过期/错误 Token 调用 `PATCH /api/v1/config`、上传或导出接口均返回 `401 Unauthorized`；<br>3. 开启受管配对保护后，未获电视本机遥控器批准或已被撤销的浏览器会话发起修改一律被拦截，批准 A 会话不放行未配对的 B 会话；<br>4. 配置文件中不以明文或弱哈希保存密码。 |
 | **FR-WEB-03** | 顶部实时连接状态条与远程断开 | **P0** | 顶部常驻状态条展示：当前房间名称、WebSocket 连接指示灯（断开自动重连）、当前投屏状态（空闲 / 正在投屏的设备名与模式），投屏活跃时提供 **「强制断开」** 按钮（覆盖 AirPlay 与 `QuickScreen Direct`）。 | 1. Mac 或 iPhone 投屏瞬间，已打开的手机配置页 `< 500ms` 刷新显示对方设备名；<br>2. 点击「强制断开」后电视 `< 1s` 返回待机页，桌面端同步收到断开通知。 |
-| **FR-WEB-04** | 品牌与字号 30Hz 滑块实时预览 | **P0** | 提供「品牌与信息展示」分组：支持上传/隐藏/删除公司 Logo，以及全部 5 个实时滑块——**Logo 高度（`24–160dp`）**、**公司名称字号（`18–64sp`）**、**时间字号（`32–96sp`）**、**日期字号（`12–32sp`）**、**房间名称字号（`16–48sp`）**，以及 **右侧信息「居左 / 居中」一键切换**。滑块拖动期间以 **30Hz 节流**经 `/ws/v1/events` 发送 `PREVIEW_BRAND_STYLE` 实时驱动大屏重绘，松手后自动调用 `PATCH /api/v1/config` 持久化保存。 | 1. 连续拖动任意滑块时电视大屏丝滑跟随缩放，延迟 `< 100ms` 且无请求风暴；<br>2. 松手刷新网页或重启电视后，最终数值完整保留；<br>3. 服务端对越界值严格钳位（Clamp）到合法区间。 |
+| **FR-WEB-04** | 品牌、面板几何与二维码 30Hz 滑块实时预览 | **P0** | 提供「品牌与信息展示」分组：支持上传/热替换/隐藏/删除公司 Logo，并将 **30Hz 节流 WebSocket（`/ws/v1/events` `PREVIEW_BRAND_STYLE`）实时预览**扩展覆盖全部样式项：<br>• **原 5 项 Logo 与字号**：Logo 高度（`24–160dp`）、公司名称字号（`18–64sp`）、时间字号（`32–96sp`）、日期字号（`12–32sp`）、房间名称字号（`16–48sp`），以及右侧信息 **「居左 / 居中」** 一键切换；<br>• **6 项右侧信息面板几何与透明度**：右侧面板宽度（`24%–58%`，默认 `38%`）、上/下/左/右独立边距（`0–96dp`，默认上/下/右 `32dp`、左 `24dp`）、卡片背景不透明度（`0%–100%`，默认 `78%`），附一键恢复默认尺寸与透明度按钮；<br>• **左下角二维码样式**：二维码尺寸（`24–180dp`，默认 `84dp`）及 **「二维码 + 文字说明」/「仅显示二维码」** 文字显隐开关。<br>滑块拖动期间以 30Hz 节流实时驱动大屏重绘，松手后自动调用 `PATCH /api/v1/config` 持久化保存。 | 1. 连续拖动任意 Logo/字号、面板宽高边距/透明度或二维码尺寸滑块，或切换对齐/二维码纯码开关时，电视大屏丝滑跟随重绘，延迟 `< 100ms` 且无请求风暴；<br>2. 松手刷新网页或重启电视后，全部最终数值完整保留；<br>3. 服务端对全部样式越界值严格钳位（Clamp）到合法区间。 |
 | **FR-WEB-05** | 布局模板、卡片主题与状态行配置 | **P0** | 提供 3 套布局可视化缩略图一键切换（`split`/`immersive`/`guide`）；3 种毛玻璃卡片主题（`dark`/`light`/`auto`）；时钟 12/24 小时制、日期开关、访客 Wi-Fi（SSID/密码）、显示快连码与 IP、自定义欢迎短句开关，以及折叠的「高级广播名覆写」设置。 | 1. 所有开关与输入框变更后 TV 实时生效；<br>2. 修改房间名或高级广播覆写名后，mDNS 广播名称同步变更。 |
 | **FR-WEB-06** | 浏览器 Canvas 大图压缩上传与图库管理 | **P0** | 支持手机相册单选/多选上传海报与照片（兼容 iPhone HEIC 浏览器解码）。上传前由浏览器 **Canvas 在前端自动等比缩放至最大 `3840×2160`（检测为 1080p 电视盒子时自动降至 `1920×1080`）并转码为高画质 WebP/JPEG**，避免低配盒子解码 20MB 原图 OOM。支持图库预览、拖拽/上下排序、单张删除、填充模式（`Cover`/`Contain`）与轮播间隔（`5–300s`）设置。 | 1. 手机上传 12MB 手机原图时，前端压缩至 `<= 2MB` 后提交，单张上传限制校验 `<= 8MB`（Logo `<= 5MB`），总壁纸上限 20 张；<br>2. 调整图片排序并保存后，电视端严格按新顺序轮播。 |
-| **FR-WEB-07** | 投屏安全与并发策略配置 | **P0** | 提供投屏安全分组：开关 4 位防误投 PIN（选择「每次刷新动态码」或「固定 4 位码」并校验必须为 4 位纯数字）；单选并发抢占策略（`last_wins` 后投抢占 vs `first_locked` 先到先得锁）；设置/修改/清除管理员密码；开关「隐藏待机左下角二维码」。 | 1. 切换动态 PIN 后，每次新连接前电视待机页与指引页刷新 4 位数字；<br>2. 开启「隐藏二维码」后电视左下角立即消失，取消后立即恢复。 |
+| **FR-WEB-07** | 投屏安全、受管配对管理与并发策略配置 | **P0** | 提供投屏安全分组：开关 4 位防误投 PIN（选择「每次刷新动态码」或「固定 4 位码」并校验必须为 4 位纯数字）；单选并发抢占策略（`last_wins` 后投抢占 vs `first_locked` 先到先得锁）；设置/修改/清除管理员密码；开关「隐藏待机左下角二维码」；开关 **「受管配对保护（`managed_pairing_required`）」**，并在 Web 端查看当前已授权配对会话列表及随时撤销任意配对会话。 | 1. 切换动态 PIN 后，每次新连接前电视待机页与指引页刷新 4 位数字；<br>2. 开启「隐藏二维码」后电视左下角立即消失，取消后立即恢复；<br>3. 开启受管配对保护后，新浏览器提交配对申请并在电视端遥控器批准后获得编辑权限，Web 端撤销该配对会话后其写权限与实时预览立即失效。 |
 | **FR-WEB-08** | `.qsbackup.zip` 多房间克隆与防 Zip-Slip 校验 | **P1** | 支持一键导出 `.qsbackup.zip`（包含 `config.json`、Logo 与所有壁纸）；支持上传 `.qsbackup.zip` 批量克隆配置，默认勾选 **「保留目标电视原房间名（`keep_room_name=true`）」** 防止覆盖 301/302 房号。服务端解压前严格执行 **防 Zip-Slip 路径穿越校验**（禁止 `..`、绝对路径及非 `config.json`/`media/*` 条目）、最大条目数（`<= 128`）与最大解压体积（`<= 128MB`）防压缩炸弹限制。 | 1. 导出 A 会议室配置并导入 B 会议室（勾选保留房号），5 秒内 B 会议室获得与 A 完全一致的 Logo、字号、布局与壁纸，但房号仍保持 B；<br>2. 上传构造的含 `../evil` 路径穿越或超大 Zip 炸弹文件时，服务端直接拒绝返回 `400`，不写入任何脏文件。 |
 | **FR-WEB-09** | 系统运维开关远程配置 | **P1** | 提供远程配置「开机自启」、「防休眠常亮」、「OLED 像素微移防烧屏」开关，状态与电视遥控器运维抽屉双向实时同步。 | 在手机 Web 切换任一运维开关，打开电视遥控器抽屉可见状态完全一致并立即生效。 |
 | **FR-WEB-10** | GitHub 检查与局域网上传 APK 升级 | **P1** | 展示当前软件版本与设备信息：① 支持点击「检查新版本」请求 GitHub Releases（无外网内网时优雅返回 `offline: true` 提示改用局域网上传）；② 支持局域网直接选择新版 `.apk` 上传（显示实时上传进度条），服务端流式落盘并执行 **APK 完整性、合法包名（与当前应用一致）与签名校验**，通过后自动在 TV 端唤起系统安装器完成平滑升级。 | 1. 离线内网点击检查更新提示清晰无报错白屏；<br>2. 上传篡改包名或损坏的伪造 `.apk` 被服务端拒绝；<br>3. 上传合法新版 `.apk` 后电视端弹出系统升级确认框并保留原配置完成更新。 |
@@ -275,11 +294,11 @@ Android TV 接收端并行运行两大协议引擎，并由单一 **`CastSession
 
 | 编号 | 需求模块 | 优先级 | 详细功能规范 | 可测验收标准（Acceptance Criteria） |
 | :--- | :--- | :---: | :--- | :--- |
-| **FR-MAC-01** | 主窗口与顶部菜单栏双形态同步 | **P0** | 提供紧凑现代的原生 SwiftUI **主窗口（`760×520pt`）** 与顶部系统菜单栏 **`MenuBarExtra` Popover（宽约 `320pt`）**，两者共享同一 `@Observable CastController` 状态源。点击主窗口关闭按钮（`⌘W`/红叉）仅隐藏窗口不退出进程，保持后台发现与投屏；菜单栏 Popover 零跳转直达：投屏状态头 + 一键断开、可用电视列表、模式分段切换（镜像/副屏/应用窗口）、电视声音开关、快连码入口、打开主窗口与退出。 | 1. 在主窗口或菜单栏任一处切换模式、目标电视或音频开关，另一处状态瞬时同步；<br>2. 投屏中关闭主窗口，投屏画面与声音零中断，通过菜单栏可随时查看延迟与断开。 |
+| **FR-MAC-01** | 主窗口与顶部菜单栏双形态同步 | **P0** | 提供紧凑现代的原生 SwiftUI **主窗口（`760×520pt`）** 与顶部系统菜单栏 **`MenuBarExtra` Popover（宽约 `320pt`）**，两者共享同一 `@Observable CastController` 状态源。点击主窗口关闭按钮（`⌘W`/红叉）仅隐藏窗口不退出进程，保持后台发现与投屏；菜单栏 Popover 零跳转直达：投屏状态头、可用电视列表（支持**设备行高亮选中**与**行内显式「连接 / 接管」按钮**）、模式分段切换（镜像/副屏/应用窗口）、电视声音开关、**内联快连码/IP 输入栏**、**底部全宽主操作按钮（「连接并投屏 · `<设备>`」/「断开连接」）**、打开主窗口与退出。 | 1. 在主窗口或菜单栏任一处切换模式、目标电视或音频开关，另一处状态瞬时同步；<br>2. 菜单栏点击设备行高亮选中后，既可点击行内「连接 / 接管」按钮也可点击底部全宽「连接并投屏 · `<设备>`」发起投屏，投屏中底部按钮切为「断开连接」；<br>3. 投屏中关闭主窗口，投屏画面与声音零中断，通过菜单栏可随时查看延迟与断开。 |
 | **FR-MAC-02** | 纯菜单栏模式（隐藏 Dock 图标） | **P1** | 偏好设置提供「仅在菜单栏运行（隐藏 Dock 图标）」开关，开启后动态切换 `NSApp.setActivationPolicy(.accessory)` 隐藏 Dock 图标与 `⌘Tab` 占位，用户仍可通过菜单栏 Popover 打开主窗口或直接操控投屏。 | 开启纯菜单栏模式后 Dock 图标立即消失；点击菜单栏「打开主窗口」可正常呼出主界面，关闭后保持纯菜单栏静默驻留。 |
 | **FR-MAC-03** | 局域网 mDNS 发现与设备收藏 | **P0** | 自动监听 `_quickscreen._tcp.local.` 发现局域网内所有 QuickScreen 电视，卡片展示：房间名、公司名副标题、在线状态、空闲/占用标签、是否需 PIN 图标、预估延迟 `ms` 与星标收藏（常用会议室置顶且持久化，即使跨网段也可点击直连）。 | 1. 电视启动或修改房间名后，Mac 列表在 3 秒内自动更新无重复卡片；<br>2. 收藏的电视重开客户端后仍置顶显示。 |
-| **FR-MAC-04** | 跨 VLAN 6 位快连码 / IP 直连与 PIN 弹窗 | **P0** | 主窗口顶部与菜单栏均提供「输入快连码 / IP 连接」入口，同一输入框原生兼容 3 种格式：① **6 位快连码**（如 `000-5CC`，自动大小写归一化、`O→0`/`I,L→1` 容错与本地 CRC4 输错拦截）；② **纯 IPv4**（如 `192.168.1.88`）；③ **`IP:Port`**（如 `10.20.3.45:9875`）。连接开启 PIN 的电视时弹出 4 位数字校验弹窗，输完第 4 位自动提交 HMAC-SHA256 认证。 | 1. 路由器屏蔽 UDP 5353（mDNS）后，输入 `000-5CC` 可准确解析 `192.168.1.88:9870` 并在 `< 2s` 内建链投屏；<br>2. 故意输错快连码任意 1 位，输入栏立即本地标红拦截提示；<br>3. 4 位 PIN 输错时给出清晰错误提示并允许重试。 |
-| **FR-MAC-05** | 模式一：镜像屏幕（`mirror`） | **P0** | 将选定的物理显示器画面实时镜像投射至电视。当 Mac 连接 `>= 2` 块物理显示器时，展示**源显示器下拉选择器**及画面比例选项（保持原屏比例 / 适配电视 16:9）。底层基于 `ScreenCaptureKit`（NV12 60fps 含光标）零拷贝送入 `VideoToolbox`（优先 HEVC、自动回退 H.264、零 B 帧 `AllowFrameReordering = false`）硬编推流。 | 1. 外接双屏 Mac 可准确选择主屏或外接屏镜像；<br>2. 拖动窗口、播放 60fps 视频丝滑无拖影，电视端画面无拉伸变形。 |
+| **FR-MAC-04** | 跨 VLAN 6 位快连码 / IP 直连与 PIN 弹窗 | **P0** | 主窗口顶部与菜单栏均提供「输入快连码 / IP 连接」入口（菜单栏内置**内联快连码/IP 输入栏**直接发起直连），同一输入框原生兼容 3 种格式：① **6 位快连码**（如 `000-5CC`，自动大小写归一化、`O→0`/`I,L→1` 容错与本地 CRC4 输错拦截）；② **纯 IPv4**（如 `192.168.1.88`）；③ **`IP:Port`**（如 `10.20.3.45:9875`）。手动通过快连码或 IP 连接的目标**自动持久保留在发现列表中**，便于后续选中、收藏与一键重连。连接开启 PIN 的电视时弹出 4 位数字校验弹窗，输完第 4 位自动提交 HMAC-SHA256 认证。 | 1. 路由器屏蔽 UDP 5353（mDNS）后，在主窗口或菜单栏内联输入栏输入 `000-5CC` 可准确解析 `192.168.1.88:9870` 并在 `< 2s` 内建链投屏；<br>2. 手动通过快连码或 IP 连接的设备断开或重启客户端后仍持久保留在发现列表中；<br>3. 故意输错快连码任意 1 位，输入栏立即本地标红拦截提示；<br>4. 4 位 PIN 输错时给出清晰错误提示并允许重试。 |
+| **FR-MAC-05** | 模式一：镜像屏幕（`mirror`，双比例零拉伸） | **P0** | 将选定的物理显示器画面实时镜像投射至电视。当 Mac 连接 `>= 2` 块物理显示器时，展示**源显示器下拉选择器**。镜像画面比例**仅提供两种均保持 1:1 像素比例、零拉伸变形的选项（移除拉伸模式）**：<br>• **「保持原屏比例」（`keep_native`，默认）**：Mac 屏幕分辨率不变，按偶数像素对齐等比编码输出（如 16" MacBook Pro `1728×1117 → 1670×1080`），电视端等比居中显示（左右留窄黑边）；<br>• **「适配电视 16:9」（`fit_16x9`）**：创建独立 `1920×1080 @ 2x Retina HiDPI` 虚拟主屏（`600×338mm`）并通过系统 `CGConfigureDisplayMirrorOfDisplay(..., .forAppOnly)` 将所选物理屏临时硬件镜像为原生 `16:9`（Mac 本机上下留细黑边，界面给出清晰提示），电视端 `1920×1080` 100% 满屏零黑边零变形；支持投屏中在主窗口与菜单栏实时切换，断开、切回或异常退出时 100% 自动恢复 Mac 原生分辨率。<br>底层基于 `ScreenCaptureKit`（NV12 60fps 含光标、`preservesAspectRatio = true`）零拷贝送入 `VideoToolbox`（优先 HEVC、自动回退 H.264、零 B 帧 `AllowFrameReordering = false`）硬编推流。 | 1. 外接双屏 Mac 可准确选择主屏或外接屏镜像；<br>2. `keep_native` 下 Mac 原生分辨率不变，偶数像素对齐等比输出（如 `1728×1117 → 1670×1080`），电视端等比居中无拉伸；<br>3. `fit_16x9` 下电视端 `1920×1080` 100% 满屏零黑边零变形、界面清晰提示本机临时切换为 16:9；投屏中可在主窗口与菜单栏即时互切，断开、切回或异常退出后 Mac 100% 自动恢复原生分辨率；<br>4. 拖动窗口、播放 60fps 视频丝滑无拖影。 |
 | **FR-MAC-06** | 模式二：零驱动无线扩展副屏（`extend`） | **P0** | 基于 `CGVirtualDisplay` 创建零驱动无线虚拟显示器，支持三档清晰度规格：**`1080p @ 60fps`（默认低延迟）**、**`4K @ 60fps`**、**`4K HiDPI`（1080p 逻辑 / 4K 2x Retina 渲染，办公文字锐利）**。将目标电视持久化 `device_id` 哈希为确定性 `serialNum`，使 macOS `WindowServer` 自动记忆每台电视上次摆放的左/右/上/下排列位置。 | 1. 全程不弹出管理员密码、不安装任何 `.kext`/驱动；<br>2. 在系统「显示器」设置中拖动电视到 MacBook 右侧后断开再重连，系统自动恢复在右侧排列；<br>3. `4K HiDPI` 模式下在副屏打开 IDE 与文档，文字边缘清晰锐利无模糊。 |
 | **FR-MAC-07** | 扩展副屏 15 秒闪断保活与休眠安全销毁 | **P0** | Wi-Fi 瞬时抖动或断网时，**不销毁 `CGVirtualDisplay` 实例**，暂停编码并在后台按指数退避（`200ms → 500ms → 1s`）发起 `RESUME_SESSION` 重连，最长宽限 **15 秒**；重连成功瞬间续流，副屏中已打开的窗口位置 0 变动。仅在用户主动断开、系统触发休眠/合盖/锁屏（`willSleepNotification`）或超过 15 秒未恢复时安全销毁虚拟屏。 | 1. 副屏拖入 3 个应用窗口，关闭 Mac Wi-Fi 8 秒后再开启，3 个窗口始终停留在副屏未弹回主屏；<br>2. 断网超过 15 秒或合盖休眠后，虚拟屏干净销毁不残留「幽灵显示器」。 |
 | **FR-MAC-08** | 模式三：共享应用窗口可视化选窗面板（`app_window`） | **P0** | 提供媲美 Zoom/腾讯会议的可视化选窗交互：<br>• 主窗口点击选窗打开 **`680×460pt` 选窗 Sheet**，包含：关键词实时搜索（匹配应用名/窗口标题/Bundle ID）、按应用名称分组筛选胶囊（带窗口计数）、**实时窗口缩略图网格**与手动刷新按钮；<br>• 顶部菜单栏 Popover 同步提供**下拉快捷选窗选择器**，无需打开主窗口即可一键切换共享窗口。 | 1. 打开 Keynote、Chrome、VS Code 等多个应用时，选窗面板准确列出全部可见窗口并展示对应缩略图；<br>2. 输入关键词或点击应用筛选标签可即时过滤窗口；<br>3. 菜单栏下拉列表与主窗口当前所选目标窗口保持完全同步。 |
@@ -355,7 +374,7 @@ Android TV 接收端并行运行两大协议引擎，并由单一 **`CastSession
 
 | 平台 | 最低版本要求 | 芯片架构与硬件适配要求 |
 | :--- | :--- | :--- |
-| **Android TV / 电视盒子** | Android 8.0（API 26）及以上 | 必须同时打包 **`arm64-v8a` + `armeabi-v7a`** 双架构原生 `.so`（覆盖大量 64 位芯片但刷写 32 位 Android TV OS 的国产电视与投影仪）；适配高通、晶晨（Amlogic）、瑞芯微（Rockchip）、联发科等主流电视 SoC 的 `MediaCodec` 硬解；兼容纯 5 键红外/蓝牙电视遥控器操作。 |
+| **Android TV / 电视盒子** | Android 7.0（API 24）及以上（兼容 Amazon Fire TV / Fire OS 6+） | 必须同时打包 **`arm64-v8a` + `armeabi-v7a`** 双架构原生 `.so`（覆盖大量 64 位芯片但刷写 32 位 Android TV OS / Fire OS 的电视、盒子与投影仪）；适配高通、晶晨（Amlogic）、瑞芯微（Rockchip）、联发科等主流电视 SoC 的 `MediaCodec` 硬解；兼容纯 5 键红外/蓝牙电视遥控器操作。 |
 | **macOS 客户端** | macOS 14.2（Sonoma）及以上 | Universal Binary（**Apple Silicon `arm64` + Intel `x86_64`**）；支持 VideoToolbox 硬件编码；支持外接多显示器及 4K HiDPI 虚拟屏；Developer ID 签名与 Apple 公证直发 DMG（无需关闭 SIP，无需管理员密码）。 |
 | **iOS / iPadOS** | iOS 14 / iPadOS 14 及以上 | 零安装，适配 iPhone 与 iPad 系统原生 AirPlay 镜像、HLS 视频直投及 RAOP 音频输出。 |
 | **Windows 客户端（Phase 2）** | Windows 10 2004+ / Windows 11 | `x64` 与 `ARM64`；硬件编码兼容 NVIDIA NVENC、AMD AMF、Intel QuickSync；提供标准安装包（内置已签名开源 `IddCx` 驱动）与无管理员权限的绿色便携降级版。 |
@@ -375,27 +394,27 @@ Android TV 接收端并行运行两大协议引擎，并由单一 **`CastSession
 
 ## 8. 版本里程碑与当前交付状态
 
-> **验收口径说明（按 [v1 真机测试前评审 §2.1](./05-v1-pre-device-review.md)）**：下文严格区分 **「本机自动化与模拟器端到端已验证」** 与 **「待实体硬件验收（见 [`docs/review-v1/device-checklist.md`](./review-v1/device-checklist.md)）」**。25/35 ms 玻璃到玻璃延迟、24 小时 1GB 盒子内存、实体 iPhone AirPlay 镜像与多机型兼容性等物理硬件指标不可由本机环回或模拟器外推，必须在实体设备上逐项留证后方可进入会议室试点或公开发布。
+> **验收口径说明（按 [v1 真机测试前评审 §2.1](./05-v1-pre-device-review.md) 与 [二轮整改复审](./06-v1-fix-review.md)）**：下文严格区分 **「本机自动化与模拟器端到端已验证」** 与 **「待实体硬件验收（见 [`docs/review-v1/device-checklist.md`](./review-v1/device-checklist.md)）」**。25/35 ms 玻璃到玻璃延迟、24 小时 1GB 盒子内存、实体 iPhone AirPlay 镜像与多机型兼容性等物理硬件指标不可由本机环回或模拟器外推，必须在实体设备上逐项留证后方可进入会议室试点或公开发布。
 
 ### 8.1 Phase 1 交付状态（自动化与模拟器已验证 / 待实体硬件验收）与 Phase 2 规划
 
 | 阶段 | 里程碑 | 本机自动化与模拟器端到端已验证 | 待实体硬件验收（见 `docs/review-v1/device-checklist.md`） |
 | :---: | :--- | :--- | :--- |
-| **Phase 1** | **M1：`quickscreen-core` 协议闭环** | **已验证**：`cargo fmt --check`、`cargo clippy -D warnings`（0 警告）、41 项 Rust 测试通过，涵盖 TLS 1.3 TOFU 证书持久化与校验、PIN HMAC-SHA256、UDP 探针 HMAC 会话绑定、306,000B / 306,001B 12-bit 大帧分片重组、双向控制事件队列、实时策略更新/强断/关键帧请求、并发句柄注册表安全；`scripts/e2e-interop.sh` TLS 1.3 环回通过。 | 真实多品牌路由器与跨 VLAN / 弱网丢包过载恢复实测（检查表 B2、B5）。 |
-| **Phase 1** | **M2：Android TV 待机大屏与扫码 Web 配置** | **已验证**：`:tv-core` 27 项 + `:tv-web` 7 项 + `:app` 5 项单测 + `web-admin` 10 项 Node 测试通过；无头 Chrome 对接真实 Ktor `WebAdminServer` 实测通过（清空 `custom_broadcast_name`、双标签页 `< 1s`（29ms）实时同步、改密即刻断开旧 WS（194ms `code=1008`）、`390px` 视口交互按钮 `>= 44×44px` 且 `320px/390px` 零横向溢出）；配置 `.bak` 损坏恢复与非 4 位静态 PIN 拦截已测。 | 3 米扫码识别耗时、实体电视 Overscan 安全区与极限字号实拍、多图 24 小时轮播与 1GB 盒子 RSS（`<= 120MB`）、物理红外/蓝牙遥控器操作与真实断网 3 秒反馈（检查表 A1–A5、E2）。 |
-| **Phase 1** | **M3：Android TV AirPlay 双模式与双引擎仲裁** | **已验证**：真源码集成 `UxPlay` + `libplist` + `OpenSSL`（双 ABI `arm64-v8a`/`armeabi-v7a`），Android 14 TV 模拟器实测 `UxPlay` 监听 `:5000` 并发布 `_airplay._tcp` / `_raop._tcp`；`QuickScreenCoreJNI` TLS 1.3 监听 `:9870`；macOS VideoToolbox H.264 `CSD`+IDR + 48kHz PCM16 实时投屏至模拟器完成 `CASTING_QSD`、`LowLatencySurfaceDecoder`（`1280×720`）与 `LowLatencyAudioSink` 启动、`POST /api/v1/session/disconnect` `55ms` 回归 `IDLE` 及二次 TOFU 重连。 | 实体 iPhone/iPad 原生屏幕镜像、HLS 非零起播锁屏 5 分钟与遥控器联动、RAOP 曲目卡片、实体设备 iOS↔Mac 跨引擎抢占与硬解兼容性（检查表 B1–B4、C1–C3）。 |
-| **Phase 1** | **M4：macOS 原生客户端与单应用窗口隐私共享** | **已验证**：`swift test` 73 项全通过（含 `docs/review-v1/regression.patch` 全部 4 项 `testReview*` 回归用例、默认 `1080p60`、单调时钟 15s 宽限期、音视频共享时钟、独立 `CSD`/IDR、无静默目标回退、原子失败回收、TOFU 指纹拒绝）；已构建并校验 Universal（`x86_64`+`arm64`）Developer ID 签名 `dist/QuickScreen-macOS-1.0.0.dmg` 与 `dist/QuickScreen.app`。 | 实体 Apple Silicon 与 Intel Mac 真机验证：1080p60/4K HiDPI 副屏排布记忆、单窗口遮挡与跨应用零串音、8s/16s 真实断网恢复、`kill -9` 声音恢复、玻璃到玻璃延迟（`P50 <= 25ms` / `P95 <= 35ms`）及干净系统首次打开公证安装（检查表 B3、B5、D1–D3、E1、E4）。 |
-| **Phase 1** | **M5：安全、克隆、运维与安装包交付** | **已验证**：PBKDF2 鉴权、WS `AUTH` 握手与改密/远程重置即时失效、默认安全克隆（保留目标凭据与安全策略）+ `<= 128 MiB` 进出口预算、流式落盘上传、二进制 AXML 包名/版本/v2-v3 签名块校验、`:app:lintDebug` 0 错误（无 `LeanbackUsesWifi`）、`dist/QuickScreen-TV-1.0.0-debug.apk` 双 ABI 验证通过；正式 Release APK 缺少 `QUICKSCREEN_KEYSTORE*` 时明确失败拒绝回退调试证书。 | 正式发布签名密钥签发 Release APK 与局域网平滑升级、Android 15 开机自启限制实机提示、双 ABI 物理盒子冷启动与 12 小时常亮/OLED 位移（检查表 D4、E3、E4）。 |
+| **Phase 1** | **M1：`quickscreen-core` 协议闭环** | **已验证**：`core/` Rust 测试全通过（`cargo fmt --check`、`cargo clippy -D warnings` 0 警告、`45` 项 Rust 测试通过），涵盖 TLS 1.3 TOFU 证书持久化与校验、PIN HMAC-SHA256、UDP 探针 HMAC 会话绑定、306,000B / 306,001B 12-bit 大帧分片重组、双向控制事件队列、实时策略更新/强断/关键帧请求、并发句柄注册表安全；`scripts/e2e-interop.sh` TLS 1.3 环回通过。 | 真实多品牌路由器与跨 VLAN / 弱网丢包过载恢复实测（检查表 B2、B5）。 |
+| **Phase 1** | **M2：Android TV 待机大屏与扫码 Web 配置** | **已验证**：`android-tv/` 全部自动化验证通过——`:tv-core`（39 项）、`:tv-web`（12 项）、`:app` `18` 项单测 + `web-admin` `15` 项 Node 测试 + `:app:lintDebug` 0 错误，覆盖右侧信息面板宽度/四周边距/不透明度、左下角二维码 `24–180dp`/纯码模式、Logo 唯一路径热替换与 SVG/缓存键刷新、受管模式电视本机配对授权与撤销、OLED 仅前景微移全屏壁纸零黑边及快连码/IP 双行排布；无头 Chrome 对接真实 Ktor `WebAdminServer` 实测通过（清空 `custom_broadcast_name`、双标签页 `< 1s`（29ms）实时同步、改密即刻断开旧 WS（194ms `code=1008`）、`390px` 视口交互按钮 `>= 44×44px` 且 `320px/390px` 零横向溢出）；配置 `.bak` 损坏恢复与非 4 位静态 PIN 拦截已测。 | 3 米扫码识别耗时、实体电视 Overscan 安全区与极限字号实拍、多图 24 小时轮播与 1GB 盒子 RSS（`<= 120MB`）、物理红外/蓝牙遥控器操作与真实断网 3 秒反馈（检查表 A1–A5、E2）。 |
+| **Phase 1** | **M3：Android TV AirPlay 双模式与双引擎仲裁** | **已验证**：真源码集成 `UxPlay` + `libplist` + `OpenSSL`（双 ABI `arm64-v8a`/`armeabi-v7a`），Android 14 TV 模拟器实测 `UxPlay` 监听 `:5000` 并发布 `_airplay._tcp` / `_raop._tcp`；`QuickScreenCoreJNI` TLS 1.3 监听 `:9870`；macOS VideoToolbox H.264/HEVC `CSD`+IDR + 48kHz PCM16 实时投屏至模拟器完成 `CASTING_QSD`、`LowLatencySurfaceDecoder` 与 `LowLatencyAudioSink` 启动、`POST /api/v1/session/disconnect` `55ms` 回归 `IDLE` 及二次 TOFU 重连（见 [review-v2/README.md](./review-v2/README.md)）。 | 实体 iPhone/iPad 原生屏幕镜像、HLS 非零起播锁屏 5 分钟与遥控器联动、RAOP 曲目卡片、实体设备 iOS↔Mac 跨引擎抢占与硬解兼容性（检查表 B1–B4、C1–C3）。 |
+| **Phase 1** | **M4：macOS 原生客户端与单应用窗口隐私共享** | **已验证**：`macos/` Swift **`101` 项**测试全通过（含首轮与二轮复审 [06-v1-fix-review.md](./06-v1-fix-review.md) 回归测试、镜像双比例无拉伸及真实 `WindowServer` `1920×1080 @ 2x` Retina HiDPI 在线与硬件镜像干跑校验、菜单栏显式连接与手动目标持久保留、默认 `1080p60`、单调时钟 15s 宽限期、音视频共享时钟、独立 `CSD`/IDR、无静默目标回退、原子失败回收、TOFU 指纹拒绝）；已构建并校验 Universal（`x86_64`+`arm64`）Developer ID 签名 `dist/QuickScreen-macOS-1.0.0.dmg` 与 `dist/QuickScreen.app`。 | 实体 Apple Silicon 与 Intel Mac 真机验证：1080p60/4K HiDPI 副屏排布记忆、16:9 硬件镜像与原屏比例实机切换、单窗口遮挡与跨应用零串音、8s/16s 真实断网恢复、`kill -9` 声音恢复、玻璃到玻璃延迟（`P50 <= 25ms` / `P95 <= 35ms`）及干净系统首次打开公证安装（检查表 B3、B5、D1–D3、E1、E4）。 |
+| **Phase 1** | **M5：安全、克隆、运维与安装包交付** | **已验证**：PBKDF2 鉴权、WS `AUTH` 握手与改密/远程重置即时失效、可选受管模式本机配对保护与会话撤销、默认安全克隆（保留目标凭据与安全策略）+ `<= 128 MiB` 进出口预算、流式落盘上传、二进制 AXML 包名/版本/v2-v3 签名块校验、`:app:lintDebug` 0 错误（无 `LeanbackUsesWifi`）、`dist/QuickScreen-TV-1.0.0-debug.apk` 双 ABI 验证通过；正式 Release APK 缺少 `QUICKSCREEN_KEYSTORE*` 时明确失败拒绝回退调试证书。 | 正式发布签名密钥签发 Release APK 与局域网平滑升级、Android 15 开机自启限制实机提示、双 ABI 物理盒子冷启动与 12 小时常亮/OLED 位移（检查表 D4、E3、E4）。 |
 | **Phase 2** | **M6：Windows 桌面客户端与 `IddCx` 虚拟副屏** | **规划中（Phase 2）** | 待 Phase 2 启动实施与实体 Windows 设备验收。 |
 
 ### 8.2 相关设计文档与原型索引
 
-- **原始需求输入**：[req.md](../req.md)
 - **首版真机测试前评审与验收记录**：[05-v1-pre-device-review.md](./05-v1-pre-device-review.md) · [review-v1/README.md](./review-v1/README.md) · [review-v1/device-checklist.md](./review-v1/device-checklist.md)
+- **二轮整改复审与模拟器实测**：[06-v1-fix-review.md](./06-v1-fix-review.md) · [review-v2/README.md](./review-v2/README.md)
 - **设计文档总览与 ADR-01~21 决策索引**：[docs/README.md](./README.md)
 - **全端产品交互与视觉规范**：[docs/01-product-and-ux-spec.md](./01-product-and-ux-spec.md)
 - **三端系统架构与底层实现方案**：[docs/02-system-architecture.md](./02-system-architecture.md)
 - **通信协议、6 位快连码、Web/WebSocket API 与 JSON Schema**：[docs/03-protocol-and-api-spec.md](./03-protocol-and-api-spec.md)
 - **Monorepo 工程结构、交叉编译与实施路线图**：[docs/04-roadmap-and-build-plan.md](./04-roadmap-and-build-plan.md)
 - **交互式多端高保真设计原型**：[prototype/index.html](../prototype/index.html)
-- **仓库首页与快速验证构建命令**：[README.md](../README.md)
+- **项目首页与快速上手指南**：[README.md](../README.md)

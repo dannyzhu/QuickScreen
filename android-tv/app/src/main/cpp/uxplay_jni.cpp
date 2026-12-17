@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -70,6 +71,7 @@ struct UxPlayContext {
     jmethodID onRegisterMdns = nullptr;
     jmethodID onUnregisterMdns = nullptr;
     jmethodID onMirrorStart = nullptr;
+    jmethodID onMirrorStartWithFormat = nullptr;
     jmethodID onVideoFormat = nullptr;
     jmethodID onVideoNal = nullptr;
     jmethodID onHlsUrl = nullptr;
@@ -96,6 +98,7 @@ struct UxPlayContext {
     std::atomic<bool> videoPaused{false};
     std::atomic<int> openConnections{0};
     std::atomic<int64_t> lastFeedbackNs{0};
+    std::atomic<int64_t> lastMirrorVideoPtsUs{0};
     std::atomic<double> clientVolumeDb{0.0};
 
     std::mutex hlsMutex;
@@ -141,17 +144,27 @@ void deriveHardwareAddress(const std::string &deviceId, unsigned char outBytes[6
     outMacStr = buf;
 }
 
-// Inspect Annex-B NALUs to classify codec config (SPS/PPS/VPS) and IDR keyframe cleanly
-void inspectAnnexBNals(const uint8_t *data, int len, bool isHevc, bool &hasCsd, bool &hasIdr, bool &hasVcl) {
+// Inspect Annex-B NALUs to classify codec config (SPS/PPS/VPS), IDR keyframe,
+// and the byte offset of the first non-CSD NALU start code after leading CSD NALUs.
+void inspectAnnexBNals(
+    const uint8_t *data,
+    int len,
+    bool isHevc,
+    bool &hasCsd,
+    bool &hasIdr,
+    bool &hasVcl,
+    int &firstNonCsdStartCodeOffset
+) {
     hasCsd = false;
     hasIdr = false;
     hasVcl = false;
+    firstNonCsdStartCodeOffset = -1;
     if (!data || len < 5) return;
 
     int i = 0;
-    while (i + 4 < len) {
+    while (i + 3 < len) {
         int startCodeLen = 0;
-        if (data[i] == 0x00 && data[i + 1] == 0x00 && data[i + 2] == 0x00 && data[i + 3] == 0x01) {
+        if (i + 4 < len && data[i] == 0x00 && data[i + 1] == 0x00 && data[i + 2] == 0x00 && data[i + 3] == 0x01) {
             startCodeLen = 4;
         } else if (data[i] == 0x00 && data[i + 1] == 0x00 && data[i + 2] == 0x01) {
             startCodeLen = 3;
@@ -160,11 +173,13 @@ void inspectAnnexBNals(const uint8_t *data, int len, bool isHevc, bool &hasCsd, 
             int nalIdx = i + startCodeLen;
             if (nalIdx < len) {
                 uint8_t header = data[nalIdx];
+                bool isCsdNal = false;
                 if (isHevc) {
                     uint8_t nalType = (header >> 1) & 0x3F;
                     if (nalType == 32 || nalType == 33 || nalType == 34) {
                         hasCsd = true;
-                    } else if (nalType == 19 || nalType == 20 || nalType == 21) {
+                        isCsdNal = true;
+                    } else if (nalType >= 16 && nalType <= 21) {
                         hasIdr = true;
                         hasVcl = true;
                     } else if (nalType < 32) {
@@ -174,12 +189,16 @@ void inspectAnnexBNals(const uint8_t *data, int len, bool isHevc, bool &hasCsd, 
                     uint8_t nalType = header & 0x1F;
                     if (nalType == 7 || nalType == 8) {
                         hasCsd = true;
+                        isCsdNal = true;
                     } else if (nalType == 5) {
                         hasIdr = true;
                         hasVcl = true;
                     } else if (nalType >= 1 && nalType <= 4) {
                         hasVcl = true;
                     }
+                }
+                if (!isCsdNal && hasCsd && firstNonCsdStartCodeOffset < 0) {
+                    firstNonCsdStartCodeOffset = i;
                 }
             }
             i += startCodeLen;
@@ -189,42 +208,44 @@ void inspectAnnexBNals(const uint8_t *data, int len, bool isHevc, bool &hasCsd, 
     }
 }
 
+uint64_t currentRealtimeNs() {
+    struct timespec ts{};
+    if (clock_gettime(CLOCK_REALTIME, &ts) == 0) {
+        return static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL + static_cast<uint64_t>(ts.tv_nsec);
+    }
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count());
+}
+
+// Unified AirPlay mirroring A/V clock base (CLOCK_REALTIME matching raop_ntp_get_local_time).
+// Clamps minor backward jitter (< 500ms) to prevPtsUs + 1 for monotonic MediaCodec input without
+// drifting away from CLOCK_REALTIME.
+int64_t resolveMirrorVideoPtsUs(uint64_t ntpTimeLocalNs, uint64_t fallbackRealtimeNs, int64_t prevPtsUs) {
+    const uint64_t rawNs = (ntpTimeLocalNs > 0ULL) ? ntpTimeLocalNs : fallbackRealtimeNs;
+    const int64_t candidateUs = static_cast<int64_t>(rawNs / 1000ULL);
+    if (prevPtsUs > 0 && candidateUs <= prevPtsUs) {
+        const int64_t backwardDeltaUs = prevPtsUs - candidateUs;
+        if (backwardDeltaUs < 500000LL) {
+            return prevPtsUs + 1LL;
+        }
+    }
+    return candidateUs;
+}
+
+int64_t resolveRaopAudioPtsMs(uint64_t ntpTimeLocalNs, uint64_t fallbackRealtimeNs) {
+    const uint64_t rawNs = (ntpTimeLocalNs > 0ULL) ? ntpTimeLocalNs : fallbackRealtimeNs;
+    return static_cast<int64_t>(rawNs / 1000000ULL);
+}
+
 #ifdef HAVE_UXPLAY_CORE
 
 void configureDnssdFeatures(dnssd_t *dnssd) {
-    dnssd_set_airplay_features(dnssd, 0, 1);  // AirPlay video supported
-    dnssd_set_airplay_features(dnssd, 1, 1);  // Photo supported
-    dnssd_set_airplay_features(dnssd, 2, 1);  // FairPlay DRM
-    dnssd_set_airplay_features(dnssd, 3, 0);
-    dnssd_set_airplay_features(dnssd, 4, 1);  // HLS supported
-    dnssd_set_airplay_features(dnssd, 5, 1);
-    dnssd_set_airplay_features(dnssd, 6, 1);
-    dnssd_set_airplay_features(dnssd, 7, 1);  // Screen mirroring supported
-    dnssd_set_airplay_features(dnssd, 8, 0);
-    dnssd_set_airplay_features(dnssd, 9, 1);  // Audio supported
-    dnssd_set_airplay_features(dnssd, 10, 1);
-    dnssd_set_airplay_features(dnssd, 11, 1); // Audio packet redundancy
-    dnssd_set_airplay_features(dnssd, 12, 1);
-    dnssd_set_airplay_features(dnssd, 13, 1);
-    dnssd_set_airplay_features(dnssd, 14, 1);
-    dnssd_set_airplay_features(dnssd, 15, 1); // Artwork metadata
-    dnssd_set_airplay_features(dnssd, 16, 1); // Progress metadata
-    dnssd_set_airplay_features(dnssd, 17, 1); // Text metadata
-    dnssd_set_airplay_features(dnssd, 18, 1);
-    dnssd_set_airplay_features(dnssd, 19, 1);
-    dnssd_set_airplay_features(dnssd, 20, 1);
-    dnssd_set_airplay_features(dnssd, 21, 1);
-    dnssd_set_airplay_features(dnssd, 22, 1);
-    dnssd_set_airplay_features(dnssd, 23, 0);
-    dnssd_set_airplay_features(dnssd, 24, 0);
-    dnssd_set_airplay_features(dnssd, 25, 1);
-    dnssd_set_airplay_features(dnssd, 26, 0);
-    dnssd_set_airplay_features(dnssd, 27, 0); // Modern AirPlay pairing (no legacy PIN forced unless pin_pw set)
-    dnssd_set_airplay_features(dnssd, 28, 1);
-    dnssd_set_airplay_features(dnssd, 29, 0);
-    dnssd_set_airplay_features(dnssd, 30, 1); // RAOP support
-    dnssd_set_airplay_features(dnssd, 31, 0);
-    dnssd_set_airplay_features(dnssd, 42, 1); // HEVC / H.265 mirroring support
+    // Keep dnssd_init's default FEATURES_1 = 0x5A7FFEE6 (bit 27 SupportsLegacyPairing ON)
+    // and enable AirPlay video v1, volume control, HLS video, and HEVC mirroring -> 0x5A7FFEF7,0x400.
+    dnssd_set_airplay_features(dnssd, 0, 1);  // AirPlay video v1
+    dnssd_set_airplay_features(dnssd, 3, 1);  // Volume control for video
+    dnssd_set_airplay_features(dnssd, 4, 1);  // HLS video
+    dnssd_set_airplay_features(dnssd, 42, 1); // HEVC / H.265 mirroring
 }
 
 int androidDnssdOnRegister(
@@ -319,6 +340,7 @@ void cbConnInit(void * /*cls*/) {
 
 void notifySessionEnded(const char *reason) {
     g_ctx.mirrorActive.store(false);
+    g_ctx.lastMirrorVideoPtsUs.store(0);
     if (!g_ctx.vm || !g_ctx.callbackObj || !g_ctx.onSessionEnded) return;
     ScopedJniEnv scoped(g_ctx.vm);
     JNIEnv *env = scoped.get();
@@ -348,10 +370,48 @@ void cbConnReset(void * /*cls*/, int reason) {
 
 void cbVideoReset(void * /*cls*/, reset_type_t resetType) {
     LOGI("UxPlay video_reset (type=%d)", static_cast<int>(resetType));
+    g_ctx.lastMirrorVideoPtsUs.store(0);
     if (resetType == RESET_TYPE_RTP_SHUTDOWN || resetType == RESET_TYPE_HLS_SHUTDOWN ||
         resetType == RESET_TYPE_HLS_EOS) {
         notifySessionEnded("airplay_video_stopped");
     }
+}
+
+bool ensureMirrorAdmitted(JNIEnv *env, bool isHevc, int width, int height) {
+    if (g_ctx.mirrorActive.load()) return true;
+    if (!env || !g_ctx.callbackObj || (!g_ctx.onMirrorStartWithFormat && !g_ctx.onMirrorStart)) return false;
+    if (!g_ctx.mirrorActive.exchange(true)) {
+        g_ctx.lastMirrorVideoPtsUs.store(0);
+        std::string clientName;
+        {
+            std::lock_guard<std::mutex> lock(g_ctx.mutex);
+            clientName = g_ctx.activeClientName;
+        }
+        jstring jClient = env->NewStringUTF(clientName.c_str());
+        jboolean admitted = JNI_FALSE;
+        if (g_ctx.onMirrorStartWithFormat) {
+            admitted = env->CallBooleanMethod(
+                g_ctx.callbackObj,
+                g_ctx.onMirrorStartWithFormat,
+                jClient,
+                isHevc ? JNI_TRUE : JNI_FALSE,
+                static_cast<jint>(width),
+                static_cast<jint>(height)
+            );
+        } else if (g_ctx.onMirrorStart) {
+            admitted = env->CallBooleanMethod(g_ctx.callbackObj, g_ctx.onMirrorStart, jClient);
+        }
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            admitted = JNI_FALSE;
+        }
+        if (jClient) env->DeleteLocalRef(jClient);
+        if (!admitted) {
+            g_ctx.mirrorActive.store(false);
+            return false;
+        }
+    }
+    return true;
 }
 
 int cbVideoSetCodecAndSize(
@@ -364,14 +424,18 @@ int cbVideoSetCodecAndSize(
     unsigned short width,
     unsigned short height
 ) {
-    if (!g_ctx.vm || !g_ctx.callbackObj || !g_ctx.onVideoFormat) return 0;
+    if (!g_ctx.running.load() || !g_ctx.vm || !g_ctx.callbackObj || !g_ctx.onVideoFormat) return 0;
     ScopedJniEnv scoped(g_ctx.vm);
     JNIEnv *env = scoped.get();
     if (!env) return 0;
 
-    jboolean isHevc = (codec == VIDEO_CODEC_H265) ? JNI_TRUE : JNI_FALSE;
-    int w = (width > 0) ? width : widthSource;
-    int h = (height > 0) ? height : heightSource;
+    bool isHevcBool = (codec == VIDEO_CODEC_H265);
+    int w = (widthSource > 0) ? widthSource : width;
+    int h = (heightSource > 0) ? heightSource : height;
+
+    if (!ensureMirrorAdmitted(env, isHevcBool, w, h)) return -1;
+
+    jboolean isHevc = isHevcBool ? JNI_TRUE : JNI_FALSE;
     env->CallVoidMethod(g_ctx.callbackObj, g_ctx.onVideoFormat, isHevc, static_cast<jint>(w), static_cast<jint>(h));
     if (env->ExceptionCheck()) env->ExceptionClear();
     return 0;
@@ -385,44 +449,54 @@ void cbVideoProcess(void * /*cls*/, raop_ntp_t * /*ntp*/, video_decode_struct *d
     JNIEnv *env = scoped.get();
     if (!env) return;
 
-    // Admit mirroring session on first video packet if not active
-    if (!g_ctx.mirrorActive.exchange(true)) {
-        std::string clientName;
-        {
-            std::lock_guard<std::mutex> lock(g_ctx.mutex);
-            clientName = g_ctx.activeClientName;
-        }
-        jstring jClient = env->NewStringUTF(clientName.c_str());
-        jboolean admitted = env->CallBooleanMethod(g_ctx.callbackObj, g_ctx.onMirrorStart, jClient);
-        if (env->ExceptionCheck()) {
-            env->ExceptionClear();
-            admitted = JNI_FALSE;
-        }
-        if (jClient) env->DeleteLocalRef(jClient);
-        if (!admitted) {
-            g_ctx.mirrorActive.store(false);
-            return;
-        }
-    }
+    if (!ensureMirrorAdmitted(env, data->is_h265, 0, 0)) return;
 
     bool hasCsd = false;
     bool hasIdr = false;
     bool hasVcl = false;
-    inspectAnnexBNals(data->data, data->data_len, data->is_h265, hasCsd, hasIdr, hasVcl);
+    int firstNonCsdStartCodeOffset = -1;
+    inspectAnnexBNals(
+        data->data,
+        data->data_len,
+        data->is_h265,
+        hasCsd,
+        hasIdr,
+        hasVcl,
+        firstNonCsdStartCodeOffset
+    );
 
-    // Pure CSD (SPS/PPS/VPS without VCL slice) -> BUFFER_FLAG_CODEC_CONFIG only.
-    // IDR slice (with or without prepended CSD) -> BUFFER_FLAG_KEY_FRAME only (never both!).
-    jboolean isCodecConfig = (hasCsd && !hasVcl) ? JNI_TRUE : JNI_FALSE;
-    jboolean isKeyFrame = hasIdr ? JNI_TRUE : JNI_FALSE;
     jboolean isHevc = data->is_h265 ? JNI_TRUE : JNI_FALSE;
-    jlong ptsUs = static_cast<jlong>(data->ntp_time_local / 1000ULL);
+    const uint64_t fallbackRealtimeNs = (data->ntp_time_local > 0ULL) ? 0ULL : currentRealtimeNs();
+    const int64_t prevPtsUs = g_ctx.lastMirrorVideoPtsUs.load();
+    const int64_t resolvedPtsUs = resolveMirrorVideoPtsUs(data->ntp_time_local, fallbackRealtimeNs, prevPtsUs);
+    g_ctx.lastMirrorVideoPtsUs.store(resolvedPtsUs);
+    jlong ptsUs = static_cast<jlong>(resolvedPtsUs);
 
-    jbyteArray arr = env->NewByteArray(static_cast<jsize>(data->data_len));
-    if (!arr) return;
-    env->SetByteArrayRegion(arr, 0, static_cast<jsize>(data->data_len), reinterpret_cast<const jbyte *>(data->data));
-    env->CallVoidMethod(g_ctx.callbackObj, g_ctx.onVideoNal, arr, ptsUs, isCodecConfig, isKeyFrame, isHevc);
-    if (env->ExceptionCheck()) env->ExceptionClear();
-    env->DeleteLocalRef(arr);
+    auto emitVideoNal = [&](const uint8_t *buf, int bufLen, jboolean isCodecConfig, jboolean isKeyFrame) {
+        if (!buf || bufLen <= 0) return;
+        jbyteArray arr = env->NewByteArray(static_cast<jsize>(bufLen));
+        if (!arr) return;
+        env->SetByteArrayRegion(arr, 0, static_cast<jsize>(bufLen), reinterpret_cast<const jbyte *>(buf));
+        env->CallVoidMethod(g_ctx.callbackObj, g_ctx.onVideoNal, arr, ptsUs, isCodecConfig, isKeyFrame, isHevc);
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        env->DeleteLocalRef(arr);
+    };
+
+    if (hasCsd && hasVcl && firstNonCsdStartCodeOffset > 0 && firstNonCsdStartCodeOffset < data->data_len) {
+        emitVideoNal(data->data, firstNonCsdStartCodeOffset, JNI_TRUE, JNI_FALSE);
+        emitVideoNal(
+            data->data + firstNonCsdStartCodeOffset,
+            data->data_len - firstNonCsdStartCodeOffset,
+            JNI_FALSE,
+            hasIdr ? JNI_TRUE : JNI_FALSE
+        );
+    } else {
+        // Pure CSD (SPS/PPS/VPS without VCL slice) -> BUFFER_FLAG_CODEC_CONFIG only.
+        // IDR slice without leading CSD -> BUFFER_FLAG_KEY_FRAME only (never both!).
+        jboolean isCodecConfig = (hasCsd && !hasVcl) ? JNI_TRUE : JNI_FALSE;
+        jboolean isKeyFrame = hasIdr ? JNI_TRUE : JNI_FALSE;
+        emitVideoNal(data->data, data->data_len, isCodecConfig, isKeyFrame);
+    }
 }
 
 void cbAudioProcess(void * /*cls*/, raop_ntp_t * /*ntp*/, audio_decode_struct *data) {
@@ -437,7 +511,8 @@ void cbAudioProcess(void * /*cls*/, raop_ntp_t * /*ntp*/, audio_decode_struct *d
     if (!arr) return;
     env->SetByteArrayRegion(arr, 0, static_cast<jsize>(data->data_len), reinterpret_cast<const jbyte *>(data->data));
 
-    jlong ptsMs = static_cast<jlong>(data->ntp_time_local / 1000000ULL);
+    const uint64_t fallbackRealtimeNs = (data->ntp_time_local > 0ULL) ? 0ULL : currentRealtimeNs();
+    jlong ptsMs = static_cast<jlong>(resolveRaopAudioPtsMs(data->ntp_time_local, fallbackRealtimeNs));
     env->CallVoidMethod(g_ctx.callbackObj, g_ctx.onRaopAudio, static_cast<jint>(data->ct), arr, ptsMs);
     if (env->ExceptionCheck()) env->ExceptionClear();
     env->DeleteLocalRef(arr);
@@ -705,8 +780,9 @@ void cbExportDacp(void * /*cls*/, const char * /*activeRemote*/, const char * /*
 }
 
 void cbGetCustomProfile(void * /*cls*/, const char **customProfile) {
+    static const char *kAndroidTvHlsProfile = "AVC:2160,1080;HEVC:2160,2160;VP9:0,0;AV1:0,0";
     if (customProfile) {
-        *customProfile = nullptr;
+        *customProfile = kAndroidTvHlsProfile;
     }
 }
 
@@ -843,6 +919,7 @@ void teardownNativeLocked() {
     g_ctx.mirrorVideoRunning.store(false);
     g_ctx.videoPaused.store(false);
     g_ctx.openConnections.store(0);
+    g_ctx.lastMirrorVideoPtsUs.store(0);
     if (g_ctx.dnssd) {
         dnssd_unregister_raop(g_ctx.dnssd);
         dnssd_unregister_airplay(g_ctx.dnssd);
@@ -874,6 +951,7 @@ Java_com_quickscreen_tv_airplay_UxPlayBridge_nativeStart(
     jint raopPort
 ) {
     std::lock_guard<std::mutex> lock(g_ctx.mutex);
+    g_ctx.lastMirrorVideoPtsUs.store(0);
 #ifdef HAVE_UXPLAY_CORE
     teardownNativeLocked();
 #endif
@@ -888,6 +966,7 @@ Java_com_quickscreen_tv_airplay_UxPlayBridge_nativeStart(
     g_ctx.onRegisterMdns = env->GetMethodID(cls, "onNativeRegisterMdns", "(Ljava/lang/String;Ljava/lang/String;I[B)Z");
     g_ctx.onUnregisterMdns = env->GetMethodID(cls, "onNativeUnregisterMdns", "(Ljava/lang/String;)V");
     g_ctx.onMirrorStart = env->GetMethodID(cls, "onNativeMirrorStart", "(Ljava/lang/String;)Z");
+    g_ctx.onMirrorStartWithFormat = env->GetMethodID(cls, "onNativeMirrorStartWithFormat", "(Ljava/lang/String;ZII)Z");
     g_ctx.onVideoFormat = env->GetMethodID(cls, "onNativeVideoFormat", "(ZII)V");
     g_ctx.onVideoNal = env->GetMethodID(cls, "onNativeVideoNal", "([BJZZZ)V");
     g_ctx.onHlsUrl = env->GetMethodID(cls, "onNativeHlsUrl", "(Ljava/lang/String;Ljava/lang/String;D)Z");
@@ -962,6 +1041,7 @@ Java_com_quickscreen_tv_airplay_UxPlayBridge_nativeStart(
     raop_set_plist(g_ctx.raop, "refreshRate", 60);
     raop_set_plist(g_ctx.raop, "maxFPS", 60);
     raop_set_plist(g_ctx.raop, "hls", 1);
+    raop_set_lang(g_ctx.raop, "zh-Hans:zh:en", "zh-Hans:zh:en", "zh-Hans:zh:en");
 
     // Attach dnssd before registering so raop_set_dnssd populates dnssd->pk!
     raop_set_dnssd(g_ctx.raop, g_ctx.dnssd);
@@ -1092,10 +1172,29 @@ Java_com_quickscreen_tv_airplay_UxPlayBridge_nativeSelfTestCallbacks(
     // Exercise auxiliary optional callbacks safely
     cbs.video_flush(cbs.cls);
     cbs.audio_stop_coverart_rendering(cbs.cls);
-    const char *customProfile = reinterpret_cast<const char *>(0x1);
+    const char *customProfile = nullptr;
     cbs.get_custom_profile(cbs.cls, &customProfile);
-    if (customProfile != nullptr) {
-        LOGE("UxPlay nativeSelfTestCallbacks FAILED: get_custom_profile did not clear out param");
+    if (!customProfile || std::strstr(customProfile, "VP9:0,0") == nullptr) {
+        LOGE("UxPlay nativeSelfTestCallbacks FAILED: get_custom_profile invalid (%s)",
+             customProfile ? customProfile : "null");
+        return JNI_FALSE;
+    }
+
+    // Verify unified CLOCK_REALTIME A/V timestamp mapping and minor backward jitter clamping
+    const uint64_t baseNs = 1700000000000000000ULL;
+    const int64_t videoPts1Us = resolveMirrorVideoPtsUs(baseNs, 0ULL, 0LL);
+    const int64_t audioPts1Ms = resolveRaopAudioPtsMs(baseNs + 25000000ULL, 0ULL);
+    const int64_t preservedDeltaMs = audioPts1Ms - (videoPts1Us / 1000LL);
+    const int64_t videoJitterUs = resolveMirrorVideoPtsUs(baseNs - 5000000ULL, 0ULL, videoPts1Us);
+    const int64_t videoLargeJumpUs = resolveMirrorVideoPtsUs(baseNs - 1000000000ULL, 0ULL, videoPts1Us);
+    const int64_t videoFallbackUs = resolveMirrorVideoPtsUs(0ULL, baseNs + 50000000ULL, videoPts1Us);
+    const int64_t audioFallbackMs = resolveRaopAudioPtsMs(0ULL, baseNs + 50000000ULL);
+    if (preservedDeltaMs != 25LL ||
+        videoJitterUs != videoPts1Us + 1LL ||
+        videoLargeJumpUs != static_cast<int64_t>((baseNs - 1000000000ULL) / 1000ULL) ||
+        videoFallbackUs != static_cast<int64_t>((baseNs + 50000000ULL) / 1000ULL) ||
+        audioFallbackMs != static_cast<int64_t>((baseNs + 50000000ULL) / 1000000ULL)) {
+        LOGE("UxPlay nativeSelfTestCallbacks FAILED: unified A/V clock self-test mismatch");
         return JNI_FALSE;
     }
 
@@ -1118,6 +1217,7 @@ Java_com_quickscreen_tv_airplay_UxPlayBridge_nativeDisconnectCurrent(
     std::string reasonStr = jstringToStd(env, reason);
     LOGI("UxPlay disconnecting active sessions (reason='%s')", reasonStr.c_str());
     g_ctx.mirrorActive.store(false);
+    g_ctx.lastMirrorVideoPtsUs.store(0);
 #ifdef HAVE_UXPLAY_CORE
     if (g_ctx.raop) {
         raop_remove_known_connections(g_ctx.raop);

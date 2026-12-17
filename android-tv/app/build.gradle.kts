@@ -1,8 +1,59 @@
+import java.io.File
+
 plugins {
     id("com.android.application")
     kotlin("android")
     kotlin("plugin.compose")
     kotlin("plugin.serialization")
+}
+
+val repoRootDir = rootProject.projectDir.parentFile
+val versionFile = File(repoRootDir, "VERSION")
+val bumpVersionScript = File(repoRootDir, "scripts/bump-version.sh")
+
+val isPackagingBuild = gradle.startParameter.taskNames.any { taskName ->
+    val simpleName = taskName.substringAfterLast(':')
+    val lower = simpleName.lowercase()
+    val isTestTask = lower.contains("unittest") || lower.contains("androidtest")
+    !isTestTask && (lower.contains("assemble") || lower.contains("bundle") || lower.contains("package"))
+}
+
+if (isPackagingBuild &&
+    System.getenv("QUICKSCREEN_VERSION_BUMPED") != "1" &&
+    System.getenv("QUICKSCREEN_NO_BUMP") != "1" &&
+    bumpVersionScript.isFile
+) {
+    val process = ProcessBuilder(bumpVersionScript.absolutePath)
+        .directory(repoRootDir)
+        .redirectErrorStream(true)
+        .start()
+    val output = process.inputStream.bufferedReader().readText().trim()
+    val exitCode = process.waitFor()
+    if (exitCode != 0) {
+        throw GradleException("bump-version.sh failed (exit $exitCode): $output")
+    }
+    logger.lifecycle("Auto-bumped QuickScreen version to $output")
+}
+
+val resolvedVersionName = versionFile
+    .takeIf { it.isFile }
+    ?.readText()
+    ?.trim()
+    ?.takeIf { it.isNotEmpty() }
+    ?: "1.0.0"
+
+val resolvedVersionCode = run {
+    val parts = resolvedVersionName.split(".")
+    require(parts.size == 3) {
+        "Invalid VERSION '$resolvedVersionName' in ${versionFile.absolutePath}; expected MAJOR.MINOR.PATCH"
+    }
+    val major = parts[0].toInt()
+    val minor = parts[1].toInt()
+    val patch = parts[2].toInt()
+    require(patch in 0..99) {
+        "Invalid patch '$patch' in VERSION '$resolvedVersionName'; max PATCH is 99"
+    }
+    major * 100_000 + minor * 100 + patch
 }
 
 val releaseKeystorePath = System.getenv("QUICKSCREEN_KEYSTORE")?.takeIf { it.isNotBlank() }
@@ -14,10 +65,10 @@ android {
 
     defaultConfig {
         applicationId = "com.quickscreen.tv"
-        minSdk = 26
+        minSdk = 24
         targetSdk = 35
-        versionCode = 100
-        versionName = "1.0.0"
+        versionCode = resolvedVersionCode
+        versionName = resolvedVersionName
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
@@ -61,6 +112,7 @@ android {
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
+        isCoreLibraryDesugaringEnabled = true
     }
 
     kotlinOptions {
@@ -112,6 +164,8 @@ tasks.configureEach {
 }
 
 dependencies {
+    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs_nio:2.1.4")
+
     implementation(project(":tv-core"))
     implementation(project(":tv-web"))
 

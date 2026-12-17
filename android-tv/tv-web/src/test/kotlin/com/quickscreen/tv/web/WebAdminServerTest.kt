@@ -146,6 +146,8 @@ class WebAdminServerTest {
             assertFalse(boot["auth_required"]!!.jsonPrimitive.boolean)
             assertEquals("000-5CC", boot["quick_code"]!!.jsonPrimitive.content)
             assertEquals("IDLE", boot["cast_state"]!!.jsonPrimitive.content)
+            assertEquals("3840x2160@60", boot["max_res"]!!.jsonPrimitive.content)
+            assertEquals("", boot["codec_caps"]!!.jsonPrimitive.content)
 
             // Config accessible without token when password unset
             assertEquals(HttpStatusCode.OK, client.get("$baseUrl/api/v1/config").status)
@@ -701,6 +703,47 @@ class WebAdminServerTest {
     }
 
     @Test
+    fun `toggles wallpapers dynamic_motion via PATCH config and serves motion toggle in web-admin`(@TempDir tempDir: Path) {
+        withRunningServer(tempDir) { baseUrl, _, _, _, client, _ ->
+            val html = client.get("$baseUrl/").bodyAsText()
+            assertTrue(html.contains("toggle-wallpaper-motion"))
+
+            val initialCfg = json.parseToJsonElement(client.get("$baseUrl/api/v1/config").bodyAsText())
+                .jsonObject["config"]!!.jsonObject["wallpapers"]!!.jsonObject
+            assertTrue(initialCfg["dynamic_motion"]!!.jsonPrimitive.boolean)
+
+            val offRes = client.patch("$baseUrl/api/v1/config") {
+                contentType(ContentType.Application.Json)
+                setBody("""{"wallpapers":{"dynamic_motion":false}}""")
+            }
+            assertEquals(HttpStatusCode.OK, offRes.status)
+            val offWallpapers = json.parseToJsonElement(offRes.bodyAsText())
+                .jsonObject["config"]!!.jsonObject["wallpapers"]!!.jsonObject
+            assertFalse(offWallpapers["dynamic_motion"]!!.jsonPrimitive.boolean)
+
+            // Partial patch on fit_mode preserves dynamic_motion = false
+            val partialRes = client.patch("$baseUrl/api/v1/config") {
+                contentType(ContentType.Application.Json)
+                setBody("""{"wallpapers":{"fit_mode":"contain"}}""")
+            }
+            assertEquals(HttpStatusCode.OK, partialRes.status)
+            val partialWallpapers = json.parseToJsonElement(partialRes.bodyAsText())
+                .jsonObject["config"]!!.jsonObject["wallpapers"]!!.jsonObject
+            assertEquals("contain", partialWallpapers["fit_mode"]!!.jsonPrimitive.content)
+            assertFalse(partialWallpapers["dynamic_motion"]!!.jsonPrimitive.boolean)
+
+            val onRes = client.patch("$baseUrl/api/v1/config") {
+                contentType(ContentType.Application.Json)
+                setBody("""{"wallpapers":{"dynamic_motion":true}}""")
+            }
+            assertEquals(HttpStatusCode.OK, onRes.status)
+            val onWallpapers = json.parseToJsonElement(onRes.bodyAsText())
+                .jsonObject["config"]!!.jsonObject["wallpapers"]!!.jsonObject
+            assertTrue(onWallpapers["dynamic_motion"]!!.jsonPrimitive.boolean)
+        }
+    }
+
+    @Test
     fun `rejects zip-slip backup uploads via HTTP and enforces WS token gate when password set`(@TempDir tempDir: Path) {
         withRunningServer(tempDir) { baseUrl, wsUrl, _, _, client, _ ->
             // Zip-slip upload returns 400 Bad Request
@@ -1228,6 +1271,36 @@ class WebAdminServerTest {
                 Files.exists(mediaDir.resolve(logoFile1.removePrefix("media/"))),
                 "Previous versioned logo file should be cleaned up",
             )
+        }
+    }
+
+    @Test
+    fun `bootstrap exposes max_res matching coordinator maxResolution including live updates`(@TempDir tempDir: Path) {
+        withRunningServer(tempDir) { baseUrl, _, _, coordinator, client, _ ->
+            val bootInitial = json.parseToJsonElement(client.get("$baseUrl/api/v1/bootstrap").bodyAsText()).jsonObject
+            assertEquals(coordinator.maxResolution(), bootInitial["max_res"]!!.jsonPrimitive.content)
+
+            coordinator.updateMaxResolution(1920, 1080, 60)
+            val boot1080p = json.parseToJsonElement(client.get("$baseUrl/api/v1/bootstrap").bodyAsText()).jsonObject
+            assertEquals("1920x1080@60", boot1080p["max_res"]!!.jsonPrimitive.content)
+
+            coordinator.updateMaxResolution(3840, 2160, 30)
+            val boot4k30 = json.parseToJsonElement(client.get("$baseUrl/api/v1/bootstrap").bodyAsText()).jsonObject
+            assertEquals("3840x2160@30", boot4k30["max_res"]!!.jsonPrimitive.content)
+        }
+    }
+
+    @Test
+    fun `bootstrap exposes per-codec codec_caps alongside max_res`(@TempDir tempDir: Path) {
+        withRunningServer(tempDir) { baseUrl, _, _, coordinator, client, _ ->
+            coordinator.updateMaxResolution(1920, 1080, 60)
+            coordinator.updateCodecCapabilities("h265:1920x1080@60,h264:3840x2160@60")
+
+            val bootRes = client.get("$baseUrl/api/v1/bootstrap")
+            assertEquals(HttpStatusCode.OK, bootRes.status)
+            val boot = json.parseToJsonElement(bootRes.bodyAsText()).jsonObject
+            assertEquals("1920x1080@60", boot["max_res"]!!.jsonPrimitive.content)
+            assertEquals("h265:1920x1080@60,h264:3840x2160@60", boot["codec_caps"]!!.jsonPrimitive.content)
         }
     }
 

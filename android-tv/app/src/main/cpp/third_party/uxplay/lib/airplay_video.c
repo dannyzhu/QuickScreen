@@ -1153,10 +1153,15 @@ bool filter_master_playlist(char **master_playlist_ptr, const char * custom_prof
         fprintf(stderr, "filter_master_playlist: failed to allocate filtered playlist\n");
         return false;
     }
+    char *work = strdup(orig);
+    if (!work) {
+        free(filtered);
+        return false;
+    }
     filtered[0] = '\0';
     char *out_p = filtered;
 
-    char *current_line = orig;
+    char *current_line = work;
     char *next_line = NULL;
     char *saved_info = NULL;
     bool have_saved_info = false;
@@ -1203,8 +1208,16 @@ bool filter_master_playlist(char **master_playlist_ptr, const char * custom_prof
             next = false;
         }
         current_line = next_line;
-    }   
-    free (orig);
+    }
+    free(work);
+    if (!strstr(filtered, "#EXT-X-STREAM-INF:")) {
+        logger_log(logger, LOGGER_WARNING,
+                   "filter_master_playlist: custom profile '%s' stripped all streams; keeping original playlist",
+                   custom_profile_string);
+        free(filtered);
+        return false;
+    }
+    free(orig);
     *master_playlist_ptr = filtered;
     return true;
 }

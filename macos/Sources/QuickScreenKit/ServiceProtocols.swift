@@ -167,9 +167,30 @@ public enum TransportError: Error, Sendable, Equatable, LocalizedError {
 
 public protocol VirtualDisplayManaging: Sendable {
     var activeDisplay: VirtualDisplayHandle? { get }
+    var isHardwareMirrorActive: Bool { get }
+    var mirroredPhysicalDisplayID: UInt32? { get }
     func createDisplay(forDeviceID deviceID: String, name: String, preset: VirtualDisplayPreset) throws -> VirtualDisplayHandle
+    func startHardwareMirror16x9(physicalDisplayID: UInt32, forDeviceID deviceID: String, name: String) async throws -> VirtualDisplayHandle
     func updatePreset(_ preset: VirtualDisplayPreset) throws
     func destroyDisplay()
+    func stopAndDestroyDisplayAsync() async
+}
+
+public extension VirtualDisplayManaging {
+    var isHardwareMirrorActive: Bool { false }
+    var mirroredPhysicalDisplayID: UInt32? { nil }
+
+    func startHardwareMirror16x9(
+        physicalDisplayID: UInt32,
+        forDeviceID deviceID: String,
+        name: String
+    ) async throws -> VirtualDisplayHandle {
+        try createDisplay(forDeviceID: deviceID, name: name, preset: .hd1080p60)
+    }
+
+    func stopAndDestroyDisplayAsync() async {
+        destroyDisplay()
+    }
 }
 
 public enum CaptureTarget: Sendable {
@@ -187,11 +208,45 @@ public protocol ScreenCapturing: Sendable {
         onFrame: @escaping @Sendable (EncodedVideoFrame) -> Void,
         onFallbackAudioPacket: (@Sendable (EncodedAudioPacket) -> Void)?
     ) async throws
+    func startCapture(
+        target: CaptureTarget,
+        width: Int,
+        height: Int,
+        fps: Int,
+        codec: VideoCodec,
+        qualityTier: StreamQualityTier,
+        onFrame: @escaping @Sendable (EncodedVideoFrame) -> Void,
+        onFallbackAudioPacket: (@Sendable (EncodedAudioPacket) -> Void)?
+    ) async throws
+    func updateEncodingQuality(bitrateKbps: Int, quality: Float)
     func requestKeyFrame()
     func stopCapture() async
 }
 
 public extension ScreenCapturing {
+    func startCapture(
+        target: CaptureTarget,
+        width: Int,
+        height: Int,
+        fps: Int,
+        codec: VideoCodec,
+        qualityTier: StreamQualityTier,
+        onFrame: @escaping @Sendable (EncodedVideoFrame) -> Void,
+        onFallbackAudioPacket: (@Sendable (EncodedAudioPacket) -> Void)?
+    ) async throws {
+        try await startCapture(
+            target: target,
+            width: width,
+            height: height,
+            fps: fps,
+            codec: codec,
+            onFrame: onFrame,
+            onFallbackAudioPacket: onFallbackAudioPacket
+        )
+    }
+
+    func updateEncodingQuality(bitrateKbps: Int, quality: Float) {}
+
     func startCapture(
         displayID: UInt32,
         width: Int,

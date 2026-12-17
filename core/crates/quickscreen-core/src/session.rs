@@ -266,7 +266,7 @@ impl Default for ReceiverConfig {
             preemption_policy: PreemptionPolicy::LastWins,
             supported_codecs: vec!["h265".into(), "h264".into()],
             grace_period: Duration::from_secs(15),
-            max_bitrate_kbps: 20_000,
+            max_bitrate_kbps: 40_000,
             disable_udp_probe_reply: false,
             tls_identity: None,
         }
@@ -382,6 +382,7 @@ impl ReceiverServer {
         let tcp_addr = tcp_listener.local_addr()?;
 
         let udp_socket = Arc::new(UdpSocket::bind(config.udp_bind).await?);
+        configure_udp_socket_buffers(&udp_socket);
         let udp_addr = udp_socket.local_addr()?;
 
         let (event_tx, _) = broadcast::channel(512);
@@ -1472,7 +1473,7 @@ impl SenderClient {
             session_token,
             selected_codec: "h264".into(),
             udp_media_port,
-            initial_bitrate_kbps: 20_000,
+            initial_bitrate_kbps: 40_000,
             grace_period_sec: 15,
         };
 
@@ -1505,6 +1506,7 @@ impl SenderClient {
                 IpAddr::V6(_) => IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
             };
             let sock = UdpSocket::bind(SocketAddr::new(bind_ip, 0)).await?;
+            configure_udp_socket_buffers(&sock);
             if probe_udp(
                 &sock,
                 udp_target,
@@ -1702,7 +1704,11 @@ impl SenderClient {
     async fn send_media_packets(&self, packets: Vec<Vec<u8>>) -> Result<(), SessionError> {
         match (&self.udp_socket, self.transport_mode) {
             (Some(sock), TransportMode::Udp) => {
-                for pkt in packets {
+                let pace_burst = !self.udp_target.ip().is_loopback() && packets.len() > 24;
+                for (idx, pkt) in packets.into_iter().enumerate() {
+                    if pace_burst && idx > 0 && idx % 24 == 0 {
+                        tokio::time::sleep(Duration::from_micros(200)).await;
+                    }
                     sock.send_to(&pkt, self.udp_target).await?;
                 }
             }
@@ -1815,3 +1821,30 @@ async fn probe_udp(
     }
     false
 }
+
+#[cfg(unix)]
+fn configure_udp_socket_buffers(sock: &UdpSocket) {
+    use std::os::fd::AsRawFd;
+
+    let fd = sock.as_raw_fd();
+    let candidates: [libc::c_int; 4] = [4 * 1024 * 1024, 2 * 1024 * 1024, 1_310_720, 1024 * 1024];
+    for opt in [libc::SO_RCVBUF, libc::SO_SNDBUF] {
+        for &size in &candidates {
+            let rc = unsafe {
+                libc::setsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    opt,
+                    (&size as *const libc::c_int).cast::<libc::c_void>(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                )
+            };
+            if rc == 0 {
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn configure_udp_socket_buffers(_sock: &UdpSocket) {}

@@ -82,6 +82,7 @@ public final class ScreenCaptureEngine: NSObject, ScreenCapturing, SCStreamOutpu
         config.queueDepth = 3
         config.scalesToFit = scalesToFit
         config.preservesAspectRatio = preservesAspectRatio
+        config.captureResolution = .best
         if capturesAudio {
             config.capturesAudio = true
             config.sampleRate = 48_000
@@ -112,6 +113,28 @@ public final class ScreenCaptureEngine: NSObject, ScreenCapturing, SCStreamOutpu
         height: Int,
         fps: Int,
         codec: VideoCodec,
+        onFrame: @escaping @Sendable (EncodedVideoFrame) -> Void,
+        onFallbackAudioPacket: (@Sendable (EncodedAudioPacket) -> Void)?
+    ) async throws {
+        try await startCapture(
+            target: target,
+            width: width,
+            height: height,
+            fps: fps,
+            codec: codec,
+            qualityTier: .high,
+            onFrame: onFrame,
+            onFallbackAudioPacket: onFallbackAudioPacket
+        )
+    }
+
+    public func startCapture(
+        target: CaptureTarget,
+        width: Int,
+        height: Int,
+        fps: Int,
+        codec: VideoCodec,
+        qualityTier: StreamQualityTier,
         onFrame: @escaping @Sendable (EncodedVideoFrame) -> Void,
         onFallbackAudioPacket: (@Sendable (EncodedAudioPacket) -> Void)?
     ) async throws {
@@ -184,6 +207,14 @@ public final class ScreenCaptureEngine: NSObject, ScreenCapturing, SCStreamOutpu
             height: height,
             fps: fps,
             codec: codec,
+            bitrateKbps: VideoToolboxEncoder.recommendedBitrateKbps(
+                width: width,
+                height: height,
+                fps: fps,
+                codec: codec,
+                qualityTier: qualityTier
+            ),
+            quality: qualityTier.encoderQuality,
             onFrame: onFrame
         )
 
@@ -201,6 +232,11 @@ public final class ScreenCaptureEngine: NSObject, ScreenCapturing, SCStreamOutpu
         }
 
         try await scStream.startCapture()
+    }
+
+    public func updateEncodingQuality(bitrateKbps: Int, quality: Float) {
+        let activeEncoder = lock.withLock { encoder }
+        activeEncoder?.updateQuality(bitrateKbps: bitrateKbps, quality: quality)
     }
 
     public func requestKeyFrame() {

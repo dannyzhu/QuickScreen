@@ -9,7 +9,7 @@ pub const MEDIA_HEADER_LEN: usize = 16;
 pub const MAX_MEDIA_PAYLOAD_BYTES: usize = 1200;
 pub const MAX_MEDIA_FRAGS: usize = 4095;
 pub const MAX_MEDIA_FRAME_BYTES: usize = MAX_MEDIA_FRAGS * MAX_MEDIA_PAYLOAD_BYTES;
-pub const RETRANSMIT_BUFFER_CAPACITY: usize = 256;
+pub const RETRANSMIT_BUFFER_CAPACITY: usize = 2048;
 pub const MAX_NACK_SEQS: usize = 16;
 pub const UDP_PROBE_AUTH_TAG_LEN: usize = 8;
 

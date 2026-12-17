@@ -36,38 +36,254 @@ public enum MirrorAspectMode: String, Sendable, Equatable, Codable, CaseIterable
     }
 }
 
-public enum VirtualDisplayPreset: String, Sendable, Equatable, Codable, CaseIterable, Identifiable {
-    case hd1080p60 = "1080p60"
-    case uhd4K60 = "4k60"
-    case uhd4KHiDPI = "4k_hidpi"
+public struct DeviceResolutionSpec: Sendable, Equatable, Hashable {
+    public let width: Int
+    public let height: Int
+    public let refreshRateHz: Int
+
+    public init(width: Int, height: Int, refreshRateHz: Int = 60) {
+        if width <= 0 || height <= 0 {
+            self.width = 1920
+            self.height = 1080
+        } else {
+            self.width = max(width, height)
+            self.height = min(width, height)
+        }
+        self.refreshRateHz = refreshRateHz > 0 ? refreshRateHz : 60
+    }
+
+    public static func parseStrict(_ raw: String) -> DeviceResolutionSpec? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            return nil
+        }
+
+        let atParts = trimmed.split(separator: "@", maxSplits: 2, omittingEmptySubsequences: false)
+        guard atParts.count == 1 || atParts.count == 2 else {
+            return nil
+        }
+
+        let dimsRaw = String(atParts[0])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "×", with: "x")
+            .lowercased()
+        let dimParts = dimsRaw.split(separator: "x", maxSplits: 2, omittingEmptySubsequences: false)
+        guard dimParts.count == 2,
+              let parsedW = Int(dimParts[0].trimmingCharacters(in: .whitespacesAndNewlines)),
+              let parsedH = Int(dimParts[1].trimmingCharacters(in: .whitespacesAndNewlines)),
+              parsedW > 0,
+              parsedH > 0 else {
+            return nil
+        }
+
+        var fps = 60
+        if atParts.count == 2 {
+            var fpsText = String(atParts[1])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            if fpsText.hasSuffix("hz") {
+                fpsText = String(fpsText.dropLast(2)).trimmingCharacters(in: .whitespacesAndNewlines)
+            } else if fpsText.hasSuffix("fps") {
+                fpsText = String(fpsText.dropLast(3)).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            if let parsedFps = Int(fpsText), parsedFps > 0 {
+                fps = parsedFps
+            }
+        }
+
+        return DeviceResolutionSpec(width: parsedW, height: parsedH, refreshRateHz: fps)
+    }
+
+    public static func parse(_ raw: String) -> DeviceResolutionSpec {
+        parseStrict(raw) ?? DeviceResolutionSpec(width: 1920, height: 1080, refreshRateHz: 60)
+    }
+
+    public var tierBadge: String {
+        if width >= 3840 && height >= 2160 {
+            return "4K"
+        }
+        if width >= 2560 && height >= 1440 {
+            return "2K"
+        }
+        if width >= 1920 && height >= 1080 {
+            return "1080p"
+        }
+        if width >= 1280 && height >= 720 {
+            return "720p"
+        }
+        return "\(String(height))p"
+    }
+
+    public var dimensionsText: String {
+        "\(String(width))×\(String(height))"
+    }
+
+    public var compactLabel: String {
+        "\(tierBadge) · \(dimensionsText)"
+    }
+
+    public var supports4K: Bool {
+        width >= 3840 && height >= 2160
+    }
+}
+
+public enum MirrorResolutionPreset: String, Sendable, Equatable, Codable, CaseIterable, Identifiable {
+    case hd1080p = "1080p"
+    case uhd4K = "4k"
 
     public var id: String { rawValue }
 
     public var displayTitle: String {
         switch self {
-        case .hd1080p60: return "1080p @ 60fps（推荐低延迟）"
-        case .uhd4K60: return "4K @ 60fps"
-        case .uhd4KHiDPI: return "4K HiDPI（1080p Retina 锐利文字）"
+        case .hd1080p: return "1080p 流畅"
+        case .uhd4K: return "4K 超清"
+        }
+    }
+
+    public var maxWidth: Int {
+        switch self {
+        case .hd1080p: return 1920
+        case .uhd4K: return 3840
+        }
+    }
+
+    public var maxHeight: Int {
+        switch self {
+        case .hd1080p: return 1080
+        case .uhd4K: return 2160
+        }
+    }
+
+    public func isSupported(by spec: DeviceResolutionSpec) -> Bool {
+        maxWidth <= spec.width && maxHeight <= spec.height
+    }
+
+    public static func supportedPresets(for device: DiscoveredDevice?) -> [MirrorResolutionPreset] {
+        guard let device else { return allCases }
+        let supported = allCases.filter { $0.isSupported(by: device.resolutionSpec) }
+        return supported.isEmpty ? [.hd1080p] : supported
+    }
+
+    public func clamped(to device: DiscoveredDevice?) -> MirrorResolutionPreset {
+        let supported = Self.supportedPresets(for: device)
+        return supported.contains(self) ? self : (supported.first ?? .hd1080p)
+    }
+}
+
+public enum StreamQualityTier: String, Sendable, Equatable, Codable, CaseIterable, Identifiable {
+    case smooth = "smooth"
+    case high = "high"
+    case ultra = "ultra"
+
+    public var id: String { rawValue }
+
+    public var displayTitle: String {
+        switch self {
+        case .smooth: return "流畅"
+        case .high: return "高清"
+        case .ultra: return "超清原画"
+        }
+    }
+
+    public var detailDescription: String {
+        detailDescription(maxWidth: 3840, maxHeight: 2160)
+    }
+
+    public func detailDescription(maxWidth: Int, maxHeight: Int) -> String {
+        let w = max(maxWidth, maxHeight)
+        let h = min(maxWidth, maxHeight)
+        switch self {
+        case .smooth:
+            return "省流低延迟（适合信号一般的多人无线网络）"
+        case .high:
+            if w >= 3840 && h >= 2160 {
+                return "均衡高画质（4K 约 36 Mbps，兼顾清晰度与流畅度）"
+            } else if w >= 2560 && h >= 1440 {
+                return "均衡高画质（2K 约 24 Mbps，兼顾清晰度与流畅度）"
+            } else {
+                return "均衡高画质（1080p 约 16 Mbps，兼顾清晰度与流畅度）"
+            }
+        case .ultra:
+            if w >= 3840 && h >= 2160 {
+                return "原画高码率（4K 约 52 Mbps，代码与细小文字极锐利）"
+            } else if w >= 2560 && h >= 1440 {
+                return "原画高码率（2K 约 35 Mbps，代码与细小文字极锐利）"
+            } else {
+                return "原画高码率（1080p 约 23 Mbps，代码与细小文字极锐利）"
+            }
+        }
+    }
+
+    public var bitrateMultiplier: Double {
+        switch self {
+        case .smooth: return 0.60
+        case .high: return 1.00
+        case .ultra: return 1.45
+        }
+    }
+
+    public var encoderQuality: Float {
+        switch self {
+        case .smooth: return 0.68
+        case .high: return 0.82
+        case .ultra: return 0.92
+        }
+    }
+
+    public static func recommendedBitrateKbps(
+        width: Int,
+        height: Int,
+        codec: VideoCodec = .h265,
+        qualityTier: StreamQualityTier = .high
+    ) -> Int {
+        let pixels = max(0, width) * max(0, height)
+        let base: Int
+        if pixels >= 3840 * 2000 {
+            base = (codec == .h265) ? 36_000 : 42_000
+        } else if pixels >= 2560 * 1400 {
+            base = (codec == .h265) ? 24_000 : 28_000
+        } else {
+            base = (codec == .h265) ? 16_000 : 20_000
+        }
+        return max(2_000, Int((Double(base) * qualityTier.bitrateMultiplier).rounded()))
+    }
+}
+
+public enum VirtualDisplayPreset: String, Sendable, Equatable, Codable, CaseIterable, Identifiable {
+    case hd1080p60 = "1080p60"
+    case uhd4KHiDPI = "4k_hidpi"
+    case uhd4K2KHiDPI = "4k_2k_hidpi"
+    case uhd4K60 = "4k60"
+
+    public var id: String { rawValue }
+
+    public var displayTitle: String {
+        switch self {
+        case .hd1080p60: return "1080p @ 60fps（极速低延迟）"
+        case .uhd4KHiDPI: return "4K HiDPI · 1080p 视野（推荐 4K 电视 · Retina 超清）"
+        case .uhd4K2KHiDPI: return "4K HiDPI · 2K 视野（大桌面 · Retina 清晰）"
+        case .uhd4K60: return "4K 原生 1:1（3840×2160 · 界面较小）"
         }
     }
 
     public var pixelWidth: Int {
         switch self {
         case .hd1080p60: return 1920
-        case .uhd4K60, .uhd4KHiDPI: return 3840
+        case .uhd4KHiDPI, .uhd4K2KHiDPI, .uhd4K60: return 3840
         }
     }
 
     public var pixelHeight: Int {
         switch self {
         case .hd1080p60: return 1080
-        case .uhd4K60, .uhd4KHiDPI: return 2160
+        case .uhd4KHiDPI, .uhd4K2KHiDPI, .uhd4K60: return 2160
         }
     }
 
     public var logicalWidth: Int {
         switch self {
         case .hd1080p60, .uhd4KHiDPI: return 1920
+        case .uhd4K2KHiDPI: return 2560
         case .uhd4K60: return 3840
         }
     }
@@ -75,15 +291,47 @@ public enum VirtualDisplayPreset: String, Sendable, Equatable, Codable, CaseIter
     public var logicalHeight: Int {
         switch self {
         case .hd1080p60, .uhd4KHiDPI: return 1080
+        case .uhd4K2KHiDPI: return 1440
         case .uhd4K60: return 2160
         }
     }
 
+    public var backingPixelWidth: Int {
+        switch self {
+        case .hd1080p60: return 1920
+        case .uhd4KHiDPI, .uhd4K60: return 3840
+        case .uhd4K2KHiDPI: return 5120
+        }
+    }
+
+    public var backingPixelHeight: Int {
+        switch self {
+        case .hd1080p60: return 1080
+        case .uhd4KHiDPI, .uhd4K60: return 2160
+        case .uhd4K2KHiDPI: return 2880
+        }
+    }
+
     public var isHiDPI: Bool {
-        self == .uhd4KHiDPI
+        self == .uhd4KHiDPI || self == .uhd4K2KHiDPI
     }
 
     public var refreshRateHz: Int { 60 }
+
+    public func isSupported(by spec: DeviceResolutionSpec) -> Bool {
+        pixelWidth <= spec.width && pixelHeight <= spec.height
+    }
+
+    public static func supportedPresets(for device: DiscoveredDevice?) -> [VirtualDisplayPreset] {
+        guard let device else { return allCases }
+        let supported = allCases.filter { $0.isSupported(by: device.resolutionSpec) }
+        return supported.isEmpty ? [.hd1080p60] : supported
+    }
+
+    public func clamped(to device: DiscoveredDevice?) -> VirtualDisplayPreset {
+        let supported = Self.supportedPresets(for: device)
+        return supported.contains(self) ? self : (supported.first ?? .hd1080p60)
+    }
 }
 
 public struct PhysicalDisplayInfo: Sendable, Equatable, Identifiable, Hashable {
@@ -91,13 +339,25 @@ public struct PhysicalDisplayInfo: Sendable, Equatable, Identifiable, Hashable {
     public let name: String
     public let width: Int
     public let height: Int
+    public let pixelWidth: Int
+    public let pixelHeight: Int
     public let isMain: Bool
 
-    public init(id: UInt32, name: String, width: Int, height: Int, isMain: Bool = false) {
+    public init(
+        id: UInt32,
+        name: String,
+        width: Int,
+        height: Int,
+        pixelWidth: Int? = nil,
+        pixelHeight: Int? = nil,
+        isMain: Bool = false
+    ) {
         self.id = id
         self.name = name
         self.width = width
         self.height = height
+        self.pixelWidth = pixelWidth ?? width
+        self.pixelHeight = pixelHeight ?? height
         self.isMain = isMain
     }
 }
@@ -191,11 +451,28 @@ public struct DiscoveredDevice: Sendable, Equatable, Identifiable, Hashable, Cod
     public var port: UInt16
     public var supportedCodecs: [VideoCodec]
     public var maxResolution: String
+    public var codecCapabilities: String
     public var requiresPin: Bool
     public var isBusy: Bool
     public var preemptionPolicy: PreemptionPolicy
     public var appVersion: String
     public var estimatedLatencyMs: Int?
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case roomName
+        case organizationName
+        case host
+        case port
+        case supportedCodecs
+        case maxResolution
+        case codecCapabilities
+        case requiresPin
+        case isBusy
+        case preemptionPolicy
+        case appVersion
+        case estimatedLatencyMs
+    }
 
     public init(
         id: String,
@@ -205,6 +482,7 @@ public struct DiscoveredDevice: Sendable, Equatable, Identifiable, Hashable, Cod
         port: UInt16 = QuickScreenDefaults.controlPort,
         supportedCodecs: [VideoCodec] = [.h265, .h264],
         maxResolution: String = "3840x2160@60",
+        codecCapabilities: String = "",
         requiresPin: Bool = false,
         isBusy: Bool = false,
         preemptionPolicy: PreemptionPolicy = .lastWins,
@@ -218,11 +496,94 @@ public struct DiscoveredDevice: Sendable, Equatable, Identifiable, Hashable, Cod
         self.port = port
         self.supportedCodecs = supportedCodecs
         self.maxResolution = maxResolution
+        self.codecCapabilities = codecCapabilities
         self.requiresPin = requiresPin
         self.isBusy = isBusy
         self.preemptionPolicy = preemptionPolicy
         self.appVersion = appVersion
         self.estimatedLatencyMs = estimatedLatencyMs
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(String.self, forKey: .id)
+        self.roomName = try container.decode(String.self, forKey: .roomName)
+        self.organizationName = try container.decodeIfPresent(String.self, forKey: .organizationName) ?? ""
+        self.host = try container.decode(String.self, forKey: .host)
+        self.port = try container.decode(UInt16.self, forKey: .port)
+        self.supportedCodecs = try container.decodeIfPresent([VideoCodec].self, forKey: .supportedCodecs) ?? [.h265, .h264]
+        self.maxResolution = try container.decodeIfPresent(String.self, forKey: .maxResolution) ?? "1920x1080@60"
+        self.codecCapabilities = try container.decodeIfPresent(String.self, forKey: .codecCapabilities) ?? ""
+        self.requiresPin = try container.decodeIfPresent(Bool.self, forKey: .requiresPin) ?? false
+        self.isBusy = try container.decodeIfPresent(Bool.self, forKey: .isBusy) ?? false
+        self.preemptionPolicy = try container.decodeIfPresent(PreemptionPolicy.self, forKey: .preemptionPolicy) ?? .lastWins
+        self.appVersion = try container.decodeIfPresent(String.self, forKey: .appVersion) ?? "1.0.0"
+        self.estimatedLatencyMs = try container.decodeIfPresent(Int.self, forKey: .estimatedLatencyMs)
+    }
+
+    public var parsedCodecCapabilities: [VideoCodec: DeviceResolutionSpec] {
+        let trimmed = codecCapabilities.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [:] }
+        var result: [VideoCodec: DeviceResolutionSpec] = [:]
+        for entry in trimmed.split(separator: ",") {
+            let parts = entry.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+            guard parts.count == 2 else { continue }
+            let codecKey = parts[0].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let specRaw = parts[1].trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !specRaw.isEmpty else { continue }
+            let codec: VideoCodec?
+            switch codecKey {
+            case "h265", "hevc":
+                codec = .h265
+            case "h264", "avc":
+                codec = .h264
+            default:
+                codec = VideoCodec(rawValue: codecKey)
+            }
+            guard let resolvedCodec = codec,
+                  let spec = DeviceResolutionSpec.parseStrict(specRaw) else {
+                continue
+            }
+            result[resolvedCodec] = spec
+        }
+        return result
+    }
+
+    public func resolutionSpec(for codec: VideoCodec) -> DeviceResolutionSpec {
+        if let cap = parsedCodecCapabilities[codec] {
+            return cap
+        }
+        return DeviceResolutionSpec.parse(maxResolution)
+    }
+
+    public func preferredCodecs(forWidth width: Int, height: Int) -> [VideoCodec] {
+        let reqW = max(width, height)
+        let reqH = min(width, height)
+        let baseOrder: [VideoCodec] = [.h265, .h264]
+        let supporting = baseOrder.filter { codec in
+            let spec = resolutionSpec(for: codec)
+            return spec.width >= reqW && spec.height >= reqH
+        }
+        let others = baseOrder.filter { !supporting.contains($0) }
+        return supporting + others
+    }
+
+    public var resolutionSpec: DeviceResolutionSpec {
+        let caps = parsedCodecCapabilities.values
+        if let best = caps.max(by: { lhs, rhs in
+            let lhsArea = lhs.width * lhs.height
+            let rhsArea = rhs.width * rhs.height
+            if lhsArea != rhsArea {
+                return lhsArea < rhsArea
+            }
+            if lhs.refreshRateHz != rhs.refreshRateHz {
+                return lhs.refreshRateHz < rhs.refreshRateHz
+            }
+            return lhs.width < rhs.width
+        }) {
+            return best
+        }
+        return DeviceResolutionSpec.parse(maxResolution)
     }
 
     public var quickConnectCode: String? {
@@ -252,6 +613,7 @@ public struct DiscoveredDevice: Sendable, Equatable, Identifiable, Hashable, Cod
             .compactMap { VideoCodec(rawValue: $0.trimmingCharacters(in: .whitespaces).lowercased()) }
         let codecs = parsedCodecs.isEmpty ? [VideoCodec.h264] : parsedCodecs
         let maxRes = txtRecord["max_res"] ?? "1920x1080@60"
+        let codecCaps = txtRecord["codec_caps"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let requiresPin = txtRecord["pin"] == "1" || txtRecord["pin"]?.lowercased() == "true"
         let isBusy = txtRecord["busy"] == "1" || txtRecord["busy"]?.lowercased() == "true"
         let preempt: PreemptionPolicy = (txtRecord["preempt"] == "lock" || txtRecord["preempt"] == "first_locked")
@@ -267,6 +629,7 @@ public struct DiscoveredDevice: Sendable, Equatable, Identifiable, Hashable, Cod
             port: port,
             supportedCodecs: codecs,
             maxResolution: maxRes,
+            codecCapabilities: codecCaps,
             requiresPin: requiresPin,
             isBusy: isBusy,
             preemptionPolicy: preempt,
@@ -274,13 +637,18 @@ public struct DiscoveredDevice: Sendable, Equatable, Identifiable, Hashable, Cod
         )
     }
 
-    public static func manual(from endpoint: ResolvedEndpoint, label: String? = nil) -> DiscoveredDevice {
+    public static func manual(
+        from endpoint: ResolvedEndpoint,
+        label: String? = nil,
+        maxResolution: String = "1920x1080@60"
+    ) -> DiscoveredDevice {
         DiscoveredDevice(
             id: "manual-\(endpoint.host)-\(endpoint.port)",
             roomName: label ?? endpoint.host,
             organizationName: endpoint.source == .quickCode ? "快连码直连" : "IP 直连",
             host: endpoint.host,
-            port: endpoint.port
+            port: endpoint.port,
+            maxResolution: maxResolution
         )
     }
 }

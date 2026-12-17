@@ -11,6 +11,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 internal fun resolveOutputDimensions(
     width: Int,
@@ -82,6 +83,7 @@ internal data class VideoCodecSpec(
     val maxWidth: Int = 4096,
     val maxHeight: Int = 4096,
     val supportsLowLatency: Boolean = false,
+    val supportsAdaptivePlayback: Boolean = false,
 )
 
 internal interface DecoderCodec {
@@ -95,6 +97,7 @@ internal interface DecoderCodec {
     fun queueInputBuffer(index: Int, offset: Int, size: Int, presentationTimeUs: Long, flags: Int)
     fun dequeueOutputBuffer(info: MediaCodec.BufferInfo, timeoutUs: Long): Int
     fun releaseOutputBuffer(index: Int, render: Boolean)
+    fun releaseOutputBufferAtTime(index: Int, renderTimestampNs: Long) = releaseOutputBuffer(index, true)
     val outputFormat: MediaFormat
 }
 
@@ -105,6 +108,8 @@ private class MediaCodecAdapter(private val mediaCodec: MediaCodec) : DecoderCod
             val videoCaps = caps?.videoCapabilities
             val supportsLowLatency = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
                 caps?.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency) == true
+            val supportsAdaptivePlayback =
+                caps?.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_AdaptivePlayback) == true
             if (videoCaps != null) {
                 val minW = videoCaps.supportedWidths.lower.coerceAtLeast(2)
                 val minH = videoCaps.supportedHeights.lower.coerceAtLeast(2)
@@ -118,9 +123,13 @@ private class MediaCodecAdapter(private val mediaCodec: MediaCodec) : DecoderCod
                     maxWidth = maxW,
                     maxHeight = maxH,
                     supportsLowLatency = supportsLowLatency,
+                    supportsAdaptivePlayback = supportsAdaptivePlayback,
                 )
             } else {
-                VideoCodecSpec(supportsLowLatency = supportsLowLatency)
+                VideoCodecSpec(
+                    supportsLowLatency = supportsLowLatency,
+                    supportsAdaptivePlayback = supportsAdaptivePlayback,
+                )
             }
         }.getOrElse {
             VideoCodecSpec()
@@ -145,6 +154,9 @@ private class MediaCodecAdapter(private val mediaCodec: MediaCodec) : DecoderCod
     override fun releaseOutputBuffer(index: Int, render: Boolean) =
         mediaCodec.releaseOutputBuffer(index, render)
 
+    override fun releaseOutputBufferAtTime(index: Int, renderTimestampNs: Long) =
+        mediaCodec.releaseOutputBuffer(index, renderTimestampNs)
+
     override val outputFormat: MediaFormat
         get() = mediaCodec.outputFormat
 }
@@ -167,6 +179,7 @@ class LowLatencySurfaceDecoder(
     @Volatile var onFirstFrameRendered: ((Boolean) -> Unit)? = null,
     private val surfaceValidator: (Surface) -> Boolean = { it.isValid },
     private val codecFactory: (String) -> MediaCodec? = { mime -> MediaCodec.createDecoderByType(mime) },
+    @Volatile var onPliRequested: (() -> Unit)? = null,
 ) {
 
     @Volatile
@@ -175,6 +188,9 @@ class LowLatencySurfaceDecoder(
     private val lock = Any()
     private val running = AtomicBoolean(false)
     private val firstFrameFlag = AtomicBoolean(false)
+    private val consecutiveInputTimeouts = AtomicInteger(0)
+    @Volatile
+    private var forceBaselineNextStart: Boolean = false
     private var codec: DecoderCodec? = null
     private var currentMime: String = MediaFormat.MIMETYPE_VIDEO_HEVC
     private var currentWidth: Int = 1920
@@ -183,8 +199,32 @@ class LowLatencySurfaceDecoder(
     private var lastRequestedHeight: Int = 1080
     private var currentSurface: Surface? = null
     private var drainThread: Thread? = null
+    private data class RecoveryTarget(
+        val surface: Surface,
+        val mime: String,
+        val width: Int,
+        val height: Int,
+    )
+
+    private data class BufferedAnnexBFrame(
+        val data: ByteArray,
+        val ptsUs: Long,
+        val mime: String?,
+    )
+
     private var cachedCsd: ByteArray? = null
     private var cachedCsdMime: String? = null
+    private var cachedKeyFrame: ByteArray? = null
+    private var cachedKeyFramePtsUs: Long = 0L
+    private var cachedKeyFrameMime: String? = null
+    private val preSurfacePFrames = ArrayDeque<BufferedAnnexBFrame>()
+    private var preSurfacePBytes: Int = 0
+    private var preSurfacePFramesOverflowed: Boolean = false
+    private var activeCodecHasCsd: Boolean = false
+    private var activeCodecHasKeyFrame: Boolean = false
+    private var lastReplayableKeyFrame: ByteArray? = null
+    private var lastReplayableKeyFramePtsUs: Long = 0L
+    private var lastReplayableKeyFrameMime: String? = null
 
     private val _videoSize = MutableStateFlow(1920 to 1080)
     val videoSize: StateFlow<Pair<Int, Int>> = _videoSize.asStateFlow()
@@ -215,6 +255,7 @@ class LowLatencySurfaceDecoder(
         val (preAlignedW, preAlignedH) = alignVideoDimensions(width, height)
         var notifyFirstFrameCleared = false
         var started = false
+        var requestPli = false
         synchronized(lock) {
             if (codec != null && currentSurface === surface && currentMime == mimeType &&
                 running.get() &&
@@ -262,7 +303,7 @@ class LowLatencySurfaceDecoder(
                 mimeType = mimeType,
                 alignedW = alignedW,
                 alignedH = alignedH,
-                supportsLowLatency = spec.supportsLowLatency,
+                spec = spec,
             )
             if (activeDecoder == null) {
                 codec = null
@@ -271,6 +312,9 @@ class LowLatencySurfaceDecoder(
             }
 
             codec = activeDecoder
+            activeCodecHasCsd = false
+            activeCodecHasKeyFrame = false
+            consecutiveInputTimeouts.set(0)
             running.set(true)
             started = true
 
@@ -285,6 +329,29 @@ class LowLatencySurfaceDecoder(
             if (csd != null && (cachedCsdMime == null || cachedCsdMime == mimeType)) {
                 queueBufferLocked(activeDecoder, csd, 0L, MediaCodec.BUFFER_FLAG_CODEC_CONFIG)
             }
+            val kf = cachedKeyFrame
+            if (kf != null && (cachedKeyFrameMime == null || cachedKeyFrameMime == mimeType)) {
+                if (queueBufferLocked(activeDecoder, kf, cachedKeyFramePtsUs, MediaCodec.BUFFER_FLAG_KEY_FRAME)) {
+                    cachedKeyFrame = null
+                    cachedKeyFramePtsUs = 0L
+                    cachedKeyFrameMime = null
+                    for (frame in preSurfacePFrames) {
+                        if (frame.mime == null || frame.mime == mimeType) {
+                            if (!queueBufferLocked(activeDecoder, frame.data, frame.ptsUs, 0)) {
+                                requestPli = true
+                                break
+                            }
+                        }
+                    }
+                    if (preSurfacePFramesOverflowed) {
+                        requestPli = true
+                    }
+                    clearPreSurfacePFramesLocked()
+                } else if (running.get()) {
+                    Log.w(TAG, "Failed to queue cached keyframe (${kf.size} bytes) after retries; requesting PLI")
+                    requestPli = true
+                }
+            }
             Log.i(
                 TAG,
                 "LowLatencySurfaceDecoder started: $mimeType requested=${width}x${height} aligned=${alignedW}x${alignedH}",
@@ -295,6 +362,69 @@ class LowLatencySurfaceDecoder(
         }
         if (started) {
             onSurfaceReady?.invoke()
+        }
+        if (requestPli) {
+            onPliRequested?.invoke()
+        }
+    }
+
+    /**
+     * Non-destructive geometry/MIME hint for AirPlay Mirroring.
+     *
+     * When a hardware decoder is already running on the same MIME type, updates geometry hints
+     * without tearing down MediaCodec, clearing cached CSD/keyframes, or resetting first-frame state,
+     * allowing adaptive playback / in-band SPS changes to transition smoothly.
+     */
+    fun notifyStreamGeometryHint(mimeType: String, width: Int, height: Int) {
+        val hasDims = width > 0 && height > 0
+        val (alignedW, alignedH) = if (hasDims) {
+            alignVideoDimensions(width, height)
+        } else {
+            currentWidth to currentHeight
+        }
+        val targetW = if (hasDims) width else lastRequestedWidth
+        val targetH = if (hasDims) height else lastRequestedHeight
+        val surfaceToStart: Surface? = synchronized(lock) {
+            if (codec != null && running.get() && currentMime == mimeType) {
+                if (hasDims) {
+                    lastRequestedWidth = width
+                    lastRequestedHeight = height
+                    if (!_hasRenderedFirstFrame.value) {
+                        _videoSize.value = alignedW to alignedH
+                    }
+                }
+                return@synchronized null
+            }
+
+            if (cachedCsdMime != null && cachedCsdMime != mimeType) {
+                cachedCsd = null
+                cachedCsdMime = null
+            }
+            if (cachedKeyFrameMime != null && cachedKeyFrameMime != mimeType) {
+                cachedKeyFrame = null
+                cachedKeyFramePtsUs = 0L
+                cachedKeyFrameMime = null
+                clearPreSurfacePFramesLocked()
+            }
+
+            val surface = currentSurface
+            val validSurface = surface != null && surfaceValidator(surface)
+            if (!validSurface) {
+                currentMime = mimeType
+                if (hasDims) {
+                    lastRequestedWidth = width
+                    lastRequestedHeight = height
+                    currentWidth = alignedW
+                    currentHeight = alignedH
+                }
+            }
+            if (hasDims) {
+                _videoSize.value = alignedW to alignedH
+            }
+            if (validSurface) surface else null
+        }
+        if (surfaceToStart != null) {
+            configureAndStart(surfaceToStart, mimeType, targetW, targetH)
         }
     }
 
@@ -307,14 +437,35 @@ class LowLatencySurfaceDecoder(
         val surfaceToRebind: Surface? = synchronized(lock) {
             val surface = currentSurface
             val needsStart = codec == null || !running.get()
-            val formatChanged = currentMime != mimeType ||
-                (
-                    (currentWidth != alignedW || currentHeight != alignedH) &&
-                        (lastRequestedWidth != width || lastRequestedHeight != height)
-                    )
-            if (formatChanged) {
+            val mimeChanged = currentMime != mimeType
+            val sizeChanged = (currentWidth != alignedW || currentHeight != alignedH) &&
+                (lastRequestedWidth != width || lastRequestedHeight != height)
+            val formatChanged = mimeChanged || sizeChanged
+            if (mimeChanged) {
+                if (cachedCsdMime != null && cachedCsdMime != mimeType) {
+                    cachedCsd = null
+                    cachedCsdMime = null
+                }
+                if (cachedKeyFrameMime != null && cachedKeyFrameMime != mimeType) {
+                    cachedKeyFrame = null
+                    cachedKeyFramePtsUs = 0L
+                    cachedKeyFrameMime = null
+                    clearPreSurfacePFramesLocked()
+                }
+            } else if (sizeChanged) {
                 cachedCsd = null
                 cachedCsdMime = null
+                cachedKeyFrame = null
+                cachedKeyFramePtsUs = 0L
+                cachedKeyFrameMime = null
+                clearPreSurfacePFramesLocked()
+            }
+            if (formatChanged && surface == null) {
+                currentMime = mimeType
+                currentWidth = alignedW
+                currentHeight = alignedH
+                lastRequestedWidth = width
+                lastRequestedHeight = height
             }
             if (surface == null || needsStart || formatChanged) {
                 _videoSize.value = alignedW to alignedH
@@ -330,6 +481,35 @@ class LowLatencySurfaceDecoder(
         }
     }
 
+    /**
+     * Restarts MediaCodec on the active Surface using the last cached CSD and replayable keyframe
+     * when the user triggers manual recovery during AirPlay Mirroring.
+     */
+    fun requestAirPlayMirrorRecovery(): Boolean {
+        val target: RecoveryTarget? = synchronized(lock) {
+            val surface = currentSurface ?: return@synchronized null
+            if (!surfaceValidator(surface)) return@synchronized null
+            val csd = cachedCsd ?: return@synchronized null
+            val kf = lastReplayableKeyFrame ?: return@synchronized null
+            if (csd.isEmpty() || kf.isEmpty()) return@synchronized null
+            val mime = cachedCsdMime ?: lastReplayableKeyFrameMime ?: currentMime
+            if (lastReplayableKeyFrameMime != null && lastReplayableKeyFrameMime != mime) {
+                return@synchronized null
+            }
+            cachedKeyFrame = kf.copyOf()
+            cachedKeyFramePtsUs = lastReplayableKeyFramePtsUs
+            cachedKeyFrameMime = mime
+            clearPreSurfacePFramesLocked()
+            val w = lastRequestedWidth
+            val h = lastRequestedHeight
+            releaseCodecOnlyLocked()
+            RecoveryTarget(surface = surface, mime = mime, width = w, height = h)
+        }
+        if (target == null) return false
+        configureAndStart(target.surface, target.mime, target.width, target.height)
+        return isRunning
+    }
+
     private fun createDecoderCodec(mimeType: String): DecoderCodec? {
         decoderCodecFactoryForTest?.let { factory ->
             return runCatching { factory(mimeType) }
@@ -341,7 +521,7 @@ class LowLatencySurfaceDecoder(
             .getOrNull()
     }
 
-    private fun buildVideoFormat(
+    internal fun buildVideoFormat(
         mimeType: String,
         width: Int,
         height: Int,
@@ -349,14 +529,9 @@ class LowLatencySurfaceDecoder(
         supportsLowLatency: Boolean,
     ): MediaFormat {
         val format = MediaFormat.createVideoFormat(mimeType, width, height) ?: MediaFormat()
-        if (enhanced) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && supportsLowLatency) {
-                format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
-            }
-            format.setInteger(MediaFormat.KEY_PRIORITY, 0) // Real-time priority
-            format.setInteger("vendor.qti-ext-dec-low-latency.enable", 1)
-            format.setInteger("vendor.amlogic.low-latency", 1)
-            format.setInteger("vendor.rk.low-latency", 1)
+        if (enhanced && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && supportsLowLatency) {
+            format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+            format.setInteger(MediaFormat.KEY_PRIORITY, 0)
         }
         return format
     }
@@ -367,15 +542,42 @@ class LowLatencySurfaceDecoder(
         mimeType: String,
         alignedW: Int,
         alignedH: Int,
-        supportsLowLatency: Boolean,
+        spec: VideoCodecSpec,
     ): DecoderCodec? {
-        // Attempt 1: enhanced low-latency format (supported KEY_LOW_LATENCY + priority + vendor hints)
+        if (forceBaselineNextStart) {
+            forceBaselineNextStart = false
+            val baselineFormat = buildVideoFormat(
+                mimeType = mimeType,
+                width = alignedW,
+                height = alignedH,
+                enhanced = false,
+                supportsLowLatency = false,
+            )
+            val baselineError = runCatching {
+                initialDecoder.configure(baselineFormat, surface, enhanced = false)
+                initialDecoder.start()
+            }.exceptionOrNull()
+            if (baselineError == null) {
+                Log.i(TAG, "Started MediaCodec directly with baseline format: $mimeType ${alignedW}x${alignedH}")
+                return initialDecoder
+            }
+            Log.e(
+                TAG,
+                "Direct baseline MediaCodec configure/start failed for $mimeType ${alignedW}x${alignedH}: " +
+                    "${baselineError.javaClass.simpleName}: ${baselineError.message}",
+                baselineError,
+            )
+            runCatching { initialDecoder.release() }
+            return null
+        }
+
+        // Attempt 1: enhanced low-latency format (API 30+ KEY_LOW_LATENCY + KEY_PRIORITY when supported)
         val enhancedFormat = buildVideoFormat(
             mimeType = mimeType,
             width = alignedW,
             height = alignedH,
             enhanced = true,
-            supportsLowLatency = supportsLowLatency,
+            supportsLowLatency = spec.supportsLowLatency,
         )
         val firstError = runCatching {
             initialDecoder.configure(enhancedFormat, surface, enhanced = true)
@@ -433,31 +635,130 @@ class LowLatencySurfaceDecoder(
     ) {
         if (nalBytes.isEmpty()) return
 
-        // Always cache pure CSD packets even if the SurfaceView hasn't mounted yet!
-        if (isCodecConfig && !isKeyFrame) {
-            synchronized(lock) {
+        var reconfigureTarget: Triple<Surface, Int, Int>? = null
+        synchronized(lock) {
+            // Always cache pure CSD packets even if the SurfaceView hasn't mounted yet!
+            if (isCodecConfig && !isKeyFrame) {
                 cachedCsd = nalBytes.copyOf()
                 cachedCsdMime = mimeHint ?: currentMime
             }
+            if (isKeyFrame && !isCodecConfig) {
+                lastReplayableKeyFrame = nalBytes.copyOf()
+                lastReplayableKeyFramePtsUs = ptsUs
+                lastReplayableKeyFrameMime = mimeHint ?: currentMime
+            }
+
+            val surface = currentSurface
+            if (
+                mimeHint != null &&
+                surface != null &&
+                codec != null &&
+                running.get() &&
+                currentMime != mimeHint
+            ) {
+                reconfigureTarget = Triple(surface, lastRequestedWidth, lastRequestedHeight)
+            } else if (
+                isKeyFrame &&
+                !isCodecConfig &&
+                (codec == null || !running.get() || !_hasRenderedFirstFrame.value)
+            ) {
+                cachedKeyFrame = nalBytes.copyOf()
+                cachedKeyFramePtsUs = ptsUs
+                cachedKeyFrameMime = mimeHint ?: currentMime
+                clearPreSurfacePFramesLocked()
+            } else if (
+                (codec == null || !running.get()) &&
+                !isCodecConfig &&
+                !isKeyFrame &&
+                cachedKeyFrame != null
+            ) {
+                if (cachedKeyFrameMime == null || mimeHint == null || cachedKeyFrameMime == mimeHint) {
+                    if (
+                        !preSurfacePFramesOverflowed &&
+                        preSurfacePFrames.size < MAX_PRE_SURFACE_P_FRAMES &&
+                        preSurfacePBytes + nalBytes.size <= MAX_PRE_SURFACE_P_BYTES
+                    ) {
+                        preSurfacePFrames.addLast(BufferedAnnexBFrame(nalBytes.copyOf(), ptsUs, mimeHint))
+                        preSurfacePBytes += nalBytes.size
+                    } else {
+                        preSurfacePFramesOverflowed = true
+                    }
+                }
+            }
         }
 
+        var reconfigured = false
+        reconfigureTarget?.let { (surface, reqW, reqH) ->
+            if (surfaceValidator(surface) && mimeHint != null) {
+                configureAndStart(surface, mimeHint, reqW, reqH)
+                reconfigured = true
+            }
+        }
+
+        var requestPli = false
+        var shouldAutoRecover = false
         synchronized(lock) {
+            if (reconfigured && isCodecConfig && !isKeyFrame) {
+                return
+            }
+            if (
+                reconfigured &&
+                isKeyFrame &&
+                !isCodecConfig &&
+                (codec == null || !running.get() || !_hasRenderedFirstFrame.value)
+            ) {
+                cachedKeyFrame = nalBytes.copyOf()
+                cachedKeyFramePtsUs = ptsUs
+                cachedKeyFrameMime = mimeHint ?: currentMime
+                clearPreSurfacePFramesLocked()
+            }
             val decoder = codec ?: return
             if (!running.get()) return
+            // Drop orphan P-frames before any keyframe is queued so MediaTek MtkOmxVdec
+            // never crashes on uninitialized P-slices.
+            if (!isCodecConfig && !isKeyFrame && !activeCodecHasKeyFrame) {
+                return
+            }
+            if (isKeyFrame && !isCodecConfig && !activeCodecHasCsd) {
+                val csd = cachedCsd
+                if (csd != null && (cachedCsdMime == null || cachedCsdMime == currentMime)) {
+                    queueBufferLocked(decoder, csd, 0L, MediaCodec.BUFFER_FLAG_CODEC_CONFIG)
+                }
+            }
             // Strictly separate CODEC_CONFIG vs KEY_FRAME flags per Android MediaCodec contract
             val flags = when {
                 isCodecConfig && !isKeyFrame -> MediaCodec.BUFFER_FLAG_CODEC_CONFIG
                 isKeyFrame -> MediaCodec.BUFFER_FLAG_KEY_FRAME
                 else -> 0
             }
-            queueBufferLocked(decoder, nalBytes, ptsUs, flags)
+            val queued = queueBufferLocked(decoder, nalBytes, ptsUs, flags)
+            val isCsdFlags = (flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+            if (!queued && !isCsdFlags && running.get()) {
+                Log.w(TAG, "Dropped non-CSD video frame after retries (keyFrame=$isKeyFrame, bytes=${nalBytes.size}); requesting PLI")
+                requestPli = true
+                val timeouts = consecutiveInputTimeouts.incrementAndGet()
+                if (timeouts >= WEDGED_INPUT_TIMEOUT_THRESHOLD) {
+                    consecutiveInputTimeouts.set(0)
+                    shouldAutoRecover = true
+                }
+            }
+        }
+        if (shouldAutoRecover) {
+            Log.w(
+                TAG,
+                "Auto-recovering wedged MediaCodec after $WEDGED_INPUT_TIMEOUT_THRESHOLD consecutive input timeouts",
+            )
+            forceBaselineNextStart = true
+            requestAirPlayMirrorRecovery()
+        }
+        if (requestPli) {
+            onPliRequested?.invoke()
         }
     }
 
     fun clearCachedCsd() {
         val notifyCleared = synchronized(lock) {
-            cachedCsd = null
-            cachedCsdMime = null
+            clearCachedMediaLocked()
             lastRenderedVideoPtsMs = 0L
             updateFirstFrameLocked(false)
         }
@@ -479,8 +780,7 @@ class LowLatencySurfaceDecoder(
                 currentSurface = null
             }
             if (clearCsd) {
-                cachedCsd = null
-                cachedCsdMime = null
+                clearCachedMediaLocked()
                 lastRenderedVideoPtsMs = 0L
                 notifyCleared = updateFirstFrameLocked(false)
             }
@@ -496,8 +796,7 @@ class LowLatencySurfaceDecoder(
             releaseCodecOnlyLocked()
             currentSurface = null
             if (clearCsd) {
-                cachedCsd = null
-                cachedCsdMime = null
+                clearCachedMediaLocked()
                 lastRenderedVideoPtsMs = 0L
                 notifyCleared = updateFirstFrameLocked(false)
             }
@@ -505,6 +804,24 @@ class LowLatencySurfaceDecoder(
         if (notifyCleared) {
             onFirstFrameRendered?.invoke(false)
         }
+    }
+
+    private fun clearPreSurfacePFramesLocked() {
+        preSurfacePFrames.clear()
+        preSurfacePBytes = 0
+        preSurfacePFramesOverflowed = false
+    }
+
+    private fun clearCachedMediaLocked() {
+        cachedCsd = null
+        cachedCsdMime = null
+        cachedKeyFrame = null
+        cachedKeyFramePtsUs = 0L
+        cachedKeyFrameMime = null
+        clearPreSurfacePFramesLocked()
+        lastReplayableKeyFrame = null
+        lastReplayableKeyFramePtsUs = 0L
+        lastReplayableKeyFrameMime = null
     }
 
     internal fun attachSurfaceForTest(surface: Surface) = synchronized(lock) {
@@ -524,26 +841,47 @@ class LowLatencySurfaceDecoder(
         return changed
     }
 
-    private fun queueBufferLocked(decoder: DecoderCodec, data: ByteArray, ptsUs: Long, flags: Int) {
+    private fun queueBufferLocked(decoder: DecoderCodec, data: ByteArray, ptsUs: Long, flags: Int): Boolean {
+        val isCsd = (flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+        val isKeyFrame = (flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0
+        val maxAttempts = if (isCsd || isKeyFrame) 25 else 20
         try {
-            val inputIndex = decoder.dequeueInputBuffer(10_000)
+            var inputIndex = -1
+            for (attempt in 0 until maxAttempts) {
+                if (!running.get()) break
+                inputIndex = decoder.dequeueInputBuffer(10_000)
+                if (inputIndex >= 0) break
+            }
             if (inputIndex >= 0) {
-                val inputBuffer = decoder.getInputBuffer(inputIndex) ?: return
+                val inputBuffer = decoder.getInputBuffer(inputIndex) ?: return false
                 inputBuffer.clear()
                 if (data.size > inputBuffer.capacity()) {
                     Log.w(TAG, "Frame size ${data.size} exceeds MediaCodec input buffer ${inputBuffer.capacity()}, dropping")
-                    return
+                    return false
                 }
                 inputBuffer.put(data)
                 decoder.queueInputBuffer(inputIndex, 0, data.size, ptsUs, flags)
+                consecutiveInputTimeouts.set(0)
+                if (isCsd) {
+                    activeCodecHasCsd = true
+                }
+                if (isKeyFrame) {
+                    activeCodecHasKeyFrame = true
+                }
+                return true
             }
+            return false
         } catch (e: Exception) {
             Log.w(TAG, "submitAnnexBFrame dropped frame: ${e.message}")
+            return false
         }
     }
 
     private fun releaseCodecOnlyLocked() {
         running.set(false)
+        consecutiveInputTimeouts.set(0)
+        activeCodecHasCsd = false
+        activeCodecHasKeyFrame = false
         val thread = drainThread
         drainThread = null
         thread?.interrupt()
@@ -561,9 +899,10 @@ class LowLatencySurfaceDecoder(
                 val outIndex = decoder.dequeueOutputBuffer(info, 10_000)
                 when {
                     outIndex >= 0 -> {
+                        consecutiveInputTimeouts.set(0)
                         lastRenderedVideoPtsMs = info.presentationTimeUs / 1_000L
                         val becameReady = updateFirstFrameLocked(true)
-                        decoder.releaseOutputBuffer(outIndex, true)
+                        decoder.releaseOutputBufferAtTime(outIndex, System.nanoTime())
                         if (becameReady) {
                             onFirstFrameRendered?.invoke(true)
                         }
@@ -603,5 +942,8 @@ class LowLatencySurfaceDecoder(
 
     companion object {
         private const val TAG = "LowLatencyDecoder"
+        private const val MAX_PRE_SURFACE_P_FRAMES = 24
+        private const val MAX_PRE_SURFACE_P_BYTES = 1_572_864
+        private const val WEDGED_INPUT_TIMEOUT_THRESHOLD = 8
     }
 }

@@ -45,6 +45,7 @@ sealed interface SessionAdmission {
         val selectedCodec: String,
         val udpMediaPort: Int,
         val gracePeriodSec: Int,
+        val mediaGeneration: Long = 0L,
     ) : SessionAdmission
 
     data class PinChallenge(
@@ -93,6 +94,7 @@ data class CastSessionSnapshot(
     val engineHealth: EngineHealth = EngineHealth(),
     val hasFirstFrame: Boolean = false,
     val appInForeground: Boolean = true,
+    val mediaGeneration: Long = 0L,
 ) {
     val isBusy: Boolean
         get() = state != CastState.IDLE && state != CastState.PIN_CHALLENGE
@@ -102,6 +104,7 @@ interface EngineEventSink {
     fun onPreemptQsd(sessionId: String, byClientName: String) {}
     fun onStopAirPlayMirror(reason: String) {}
     fun onStopAirPlayVideo(reason: String) {}
+    fun onStopDlnaVideo(reason: String) {}
     fun onStopAirPlayAudio(reason: String) {}
     fun onSessionEnded(sessionId: String, reason: String) {}
     fun onPolicyChanged(requiredPin: String?, preemptionPolicy: String) {}
@@ -129,7 +132,8 @@ class CastSessionCoordinator(
     private val mdnsAdvertiser: MdnsAdvertiser = MdnsAdvertiser.NoOp,
     private val appVersion: String = "1.0.0",
     private val supportedCodecs: List<String> = listOf("h265", "h264"),
-    private val maxResolution: String = "3840x2160@60",
+    maxResolution: String = "3840x2160@60",
+    codecCapabilities: String = "",
     private val gracePeriodSec: Int = 15,
     private val udpMediaPort: Int = DEFAULT_MEDIA_PORT,
     private val nonceGenerator: () -> String = PinAuth::generateNonce,
@@ -151,6 +155,9 @@ class CastSessionCoordinator(
     private val policyListeners = CopyOnWriteArrayList<(String?, String) -> Unit>()
     private val rotatedSessionIds = ArrayDeque<String>()
     private var config: QuickScreenConfig = initialConfig.clamped()
+    private var currentMaxResolution: String = maxResolution
+    private var currentCodecCapabilities: String = codecCapabilities.trim()
+    private var nextMediaGeneration: Long = 0L
     private var activeSessionToken: String? = null
     private var pendingChallenge: PendingPinChallenge? = null
     private var graceJob: Job? = null
@@ -183,6 +190,41 @@ class CastSessionCoordinator(
 
     fun currentRequiredPin(): String? = synchronized(lock) {
         currentRequiredPinLocked()
+    }
+
+    fun maxResolution(): String = synchronized(lock) {
+        currentMaxResolution
+    }
+
+    fun updateMaxResolution(maxRes: String) {
+        val normalized = maxRes.trim()
+        if (normalized.isBlank()) return
+        synchronized(lock) {
+            if (normalized != currentMaxResolution) {
+                currentMaxResolution = normalized
+                publishMdnsIfNeeded()
+            }
+        }
+    }
+
+    fun updateMaxResolution(width: Int, height: Int, fps: Int = 60) {
+        if (width <= 0 || height <= 0) return
+        val formatted = "${maxOf(width, height)}x${minOf(width, height)}@${fps.coerceIn(24, 120)}"
+        updateMaxResolution(formatted)
+    }
+
+    fun codecCapabilities(): String = synchronized(lock) {
+        currentCodecCapabilities
+    }
+
+    fun updateCodecCapabilities(codecCaps: String) {
+        val normalized = codecCaps.trim()
+        synchronized(lock) {
+            if (normalized != currentCodecCapabilities) {
+                currentCodecCapabilities = normalized
+                publishMdnsIfNeeded()
+            }
+        }
     }
 
     fun markFirstFrameRendered(rendered: Boolean = true) = synchronized(lock) {
@@ -268,25 +310,21 @@ class CastSessionCoordinator(
             if (current.sessionId != sessionId) {
                 cancelGraceJobLocked()
                 pendingChallenge = null
-                when (current.state) {
-                    CastState.CASTING_AP_MIRROR -> {
-                        actions += { engineSink.onStopAirPlayMirror("preempted_by_qsd") }
-                        actions += { engineSink.onExternalBusyChanged(null) }
-                    }
-                    CastState.CASTING_AP_VIDEO -> {
-                        actions += { engineSink.onStopAirPlayVideo("preempted_by_qsd") }
-                        actions += { engineSink.onExternalBusyChanged(null) }
-                    }
-                    CastState.CASTING_AP_AUDIO -> {
-                        actions += { engineSink.onStopAirPlayAudio("preempted_by_qsd") }
-                        actions += { engineSink.onExternalBusyChanged(null) }
-                    }
-                    CastState.CASTING_QSD, CastState.RECONNECT_GRACE, CastState.PIN_CHALLENGE, CastState.IDLE -> Unit
-                }
+                actions += buildStopActiveActionsLocked(
+                    current = current,
+                    reason = "preempted_by_qsd",
+                    clearExternalBusyOnExternalStop = true,
+                )
                 if (current.isBusy) {
                     policyNotification = rotateDynamicPinForTerminatedSessionLocked(current.sessionId)
                 }
                 activeSessionToken = null
+            }
+
+            val nextGeneration = if (current.sessionId != sessionId) {
+                allocateMediaGenerationLocked()
+            } else {
+                current.mediaGeneration.takeIf { it > 0L } ?: allocateMediaGenerationLocked()
             }
 
             _state.value = CastSessionSnapshot(
@@ -305,6 +343,7 @@ class CastSessionCoordinator(
                 engineHealth = _engineHealth.value,
                 hasFirstFrame = if (preserveFirstFrame) current.hasFirstFrame else false,
                 appInForeground = appInForeground,
+                mediaGeneration = nextGeneration,
             )
             publishMdnsIfNeeded()
             PendingSideEffects(actions = actions, policyNotification = policyNotification)
@@ -503,7 +542,12 @@ class CastSessionCoordinator(
         return admission
     }
 
-    fun requestAirPlayMirror(deviceName: String): SessionAdmission {
+    fun requestAirPlayMirror(
+        deviceName: String,
+        codec: String = "h264",
+        width: Int = 0,
+        height: Int = 0,
+    ): SessionAdmission {
         val (admission, effects) = synchronized(lock) {
             val current = _state.value
             if (current.isBusy && config.security.preemptionPolicy == "first_locked") {
@@ -519,25 +563,137 @@ class CastSessionCoordinator(
             )
 
             val sessionId = PinAuth.generateToken("ap-mir")
+            val generation = allocateMediaGenerationLocked()
             activeSessionToken = null
             _state.value = CastSessionSnapshot(
                 state = CastState.CASTING_AP_MIRROR,
                 sessionId = sessionId,
                 activeCaster = deviceName,
                 activeMode = "airplay_mirror",
+                width = width,
+                height = height,
                 activePin = currentRequiredPinLocked(),
+                videoCodec = codec,
+                videoWidth = width,
+                videoHeight = height,
                 engineHealth = _engineHealth.value,
                 hasFirstFrame = false,
                 appInForeground = appInForeground,
+                mediaGeneration = generation,
             )
             publishMdnsIfNeeded()
             val allActions = displaced.actions + listOf { engineSink.onExternalBusyChanged(deviceName) }
             SessionAdmission.Admitted(
                 sessionId = sessionId,
                 sessionToken = "",
-                selectedCodec = "h264",
+                selectedCodec = codec,
                 udpMediaPort = udpMediaPort,
                 gracePeriodSec = 0,
+                mediaGeneration = generation,
+            ) to displaced.copy(actions = allActions)
+        }
+        runSideEffects(effects)
+        return admission
+    }
+
+    fun updateAirPlayMirrorFormat(
+        sessionId: String,
+        codec: String,
+        width: Int,
+        height: Int,
+    ): Boolean = synchronized(lock) {
+        val current = _state.value
+        if (current.sessionId != sessionId || current.state != CastState.CASTING_AP_MIRROR) {
+            return@synchronized false
+        }
+        val nextW = if (width > 0) width else current.width
+        val nextH = if (height > 0) height else current.height
+        _state.value = current.copy(
+            videoCodec = codec,
+            width = nextW,
+            height = nextH,
+            videoWidth = nextW,
+            videoHeight = nextH,
+        )
+        true
+    }
+
+    fun requestDlnaVideo(
+        deviceName: String,
+        mediaUrl: String,
+        existingSessionId: String? = null,
+    ): SessionAdmission {
+        val (admission, effects) = synchronized(lock) {
+            val current = _state.value
+            if (
+                current.isBusy &&
+                config.security.preemptionPolicy == "first_locked" &&
+                (existingSessionId == null || current.sessionId != existingSessionId)
+            ) {
+                return@synchronized SessionAdmission.Rejected(
+                    code = "BUSY_LOCKED",
+                    currentCaster = current.activeCaster,
+                ) to PendingSideEffects()
+            }
+
+            if (
+                existingSessionId != null &&
+                current.sessionId == existingSessionId &&
+                current.state == CastState.CASTING_AP_VIDEO
+            ) {
+                val generation = allocateMediaGenerationLocked()
+                _state.value = current.copy(
+                    activeCaster = deviceName,
+                    activeMode = "dlna_video",
+                    activeMediaUrl = mediaUrl,
+                    activeMediaStartPositionSec = 0.0,
+                    hasFirstFrame = false,
+                    mediaGeneration = generation,
+                )
+                publishMdnsIfNeeded()
+                return@synchronized SessionAdmission.Admitted(
+                    sessionId = existingSessionId,
+                    sessionToken = "",
+                    selectedCodec = "dlna",
+                    udpMediaPort = udpMediaPort,
+                    gracePeriodSec = 0,
+                    mediaGeneration = generation,
+                ) to PendingSideEffects(
+                    actions = listOf { engineSink.onExternalBusyChanged(deviceName) },
+                )
+            }
+
+            val displaced = displaceActiveLocked(
+                newCaster = deviceName,
+                reasonForAirPlay = "preempted_by_dlna_video",
+                clearExternalBusyOnAirPlayStop = false,
+            )
+
+            val sessionId = PinAuth.generateToken("dlna-vid")
+            val generation = allocateMediaGenerationLocked()
+            activeSessionToken = null
+            _state.value = CastSessionSnapshot(
+                state = CastState.CASTING_AP_VIDEO,
+                sessionId = sessionId,
+                activeCaster = deviceName,
+                activeMode = "dlna_video",
+                activeMediaUrl = mediaUrl,
+                activeMediaStartPositionSec = 0.0,
+                activePin = currentRequiredPinLocked(),
+                engineHealth = _engineHealth.value,
+                hasFirstFrame = false,
+                appInForeground = appInForeground,
+                mediaGeneration = generation,
+            )
+            publishMdnsIfNeeded()
+            val allActions = displaced.actions + listOf { engineSink.onExternalBusyChanged(deviceName) }
+            SessionAdmission.Admitted(
+                sessionId = sessionId,
+                sessionToken = "",
+                selectedCodec = "dlna",
+                udpMediaPort = udpMediaPort,
+                gracePeriodSec = 0,
+                mediaGeneration = generation,
             ) to displaced.copy(actions = allActions)
         }
         runSideEffects(effects)
@@ -564,6 +720,7 @@ class CastSessionCoordinator(
             )
 
             val sessionId = PinAuth.generateToken("ap-vid")
+            val generation = allocateMediaGenerationLocked()
             activeSessionToken = null
             _state.value = CastSessionSnapshot(
                 state = CastState.CASTING_AP_VIDEO,
@@ -576,6 +733,7 @@ class CastSessionCoordinator(
                 engineHealth = _engineHealth.value,
                 hasFirstFrame = false,
                 appInForeground = appInForeground,
+                mediaGeneration = generation,
             )
             publishMdnsIfNeeded()
             val allActions = displaced.actions + listOf { engineSink.onExternalBusyChanged(deviceName) }
@@ -585,6 +743,7 @@ class CastSessionCoordinator(
                 selectedCodec = "hls",
                 udpMediaPort = udpMediaPort,
                 gracePeriodSec = 0,
+                mediaGeneration = generation,
             ) to displaced.copy(actions = allActions)
         }
         runSideEffects(effects)
@@ -610,6 +769,7 @@ class CastSessionCoordinator(
             )
 
             val sessionId = PinAuth.generateToken("ap-aud")
+            val generation = allocateMediaGenerationLocked()
             activeSessionToken = null
             _state.value = CastSessionSnapshot(
                 state = CastState.CASTING_AP_AUDIO,
@@ -621,6 +781,7 @@ class CastSessionCoordinator(
                 engineHealth = _engineHealth.value,
                 hasFirstFrame = false,
                 appInForeground = appInForeground,
+                mediaGeneration = generation,
             )
             publishMdnsIfNeeded()
             val allActions = displaced.actions + listOf { engineSink.onExternalBusyChanged(deviceName) }
@@ -630,6 +791,7 @@ class CastSessionCoordinator(
                 selectedCodec = "alac",
                 udpMediaPort = udpMediaPort,
                 gracePeriodSec = 0,
+                mediaGeneration = generation,
             ) to displaced.copy(actions = allActions)
         }
         runSideEffects(effects)
@@ -729,10 +891,17 @@ class CastSessionCoordinator(
         ResumeResult.Resumed
     }
 
-    fun endSession(sessionId: String, reason: String = "client_bye"): Boolean {
+    fun endSession(
+        sessionId: String,
+        reason: String = "client_bye",
+        expectedMediaGeneration: Long? = null,
+    ): Boolean {
         val effects: PendingSideEffects? = synchronized(lock) {
             val current = _state.value
             if (current.sessionId != sessionId) return@synchronized null
+            if (expectedMediaGeneration != null && current.mediaGeneration != expectedMediaGeneration) {
+                return@synchronized null
+            }
             cancelGraceJobLocked()
             val wasAirPlay = current.state.isAirPlay()
             activeSessionToken = null
@@ -757,27 +926,12 @@ class CastSessionCoordinator(
             if (current.state == CastState.IDLE) return@synchronized null
             cancelGraceJobLocked()
             pendingChallenge = null
-            val actions = mutableListOf<() -> Unit>()
-            when (current.state) {
-                CastState.CASTING_QSD, CastState.RECONNECT_GRACE -> {
-                    current.sessionId?.let { id ->
-                        actions += { engineSink.onSessionEnded(id, "force_disconnect") }
-                    }
-                }
-                CastState.CASTING_AP_MIRROR -> {
-                    actions += { engineSink.onStopAirPlayMirror("force_disconnect") }
-                    actions += { engineSink.onExternalBusyChanged(null) }
-                }
-                CastState.CASTING_AP_VIDEO -> {
-                    actions += { engineSink.onStopAirPlayVideo("force_disconnect") }
-                    actions += { engineSink.onExternalBusyChanged(null) }
-                }
-                CastState.CASTING_AP_AUDIO -> {
-                    actions += { engineSink.onStopAirPlayAudio("force_disconnect") }
-                    actions += { engineSink.onExternalBusyChanged(null) }
-                }
-                CastState.PIN_CHALLENGE, CastState.IDLE -> Unit
-            }
+            val actions = buildStopActiveActionsLocked(
+                current = current,
+                reason = "force_disconnect",
+                clearExternalBusyOnExternalStop = true,
+                qsdAction = { id -> engineSink.onSessionEnded(id, "force_disconnect") },
+            )
             activeSessionToken = null
             val policyNotification = if (current.isBusy) {
                 rotateDynamicPinForTerminatedSessionLocked(current.sessionId)
@@ -886,6 +1040,7 @@ class CastSessionCoordinator(
         val sessionId = PinAuth.generateToken("sess")
         val token = PinAuth.generateToken("tok")
         val codec = supportedCodecs.firstOrNull { it in request.supportedCodecs } ?: "h264"
+        val generation = allocateMediaGenerationLocked()
         activeSessionToken = token
         _state.value = CastSessionSnapshot(
             state = CastState.CASTING_QSD,
@@ -903,6 +1058,7 @@ class CastSessionCoordinator(
             engineHealth = _engineHealth.value,
             hasFirstFrame = false,
             appInForeground = appInForeground,
+            mediaGeneration = generation,
         )
         publishMdnsIfNeeded()
         return SessionAdmission.Admitted(
@@ -911,6 +1067,7 @@ class CastSessionCoordinator(
             selectedCodec = codec,
             udpMediaPort = udpMediaPort,
             gracePeriodSec = gracePeriodSec,
+            mediaGeneration = generation,
         ) to displaced
     }
 
@@ -921,33 +1078,12 @@ class CastSessionCoordinator(
     ): PendingSideEffects {
         val current = _state.value
         cancelGraceJobLocked()
-        val actions = mutableListOf<() -> Unit>()
-        when (current.state) {
-            CastState.CASTING_QSD, CastState.RECONNECT_GRACE -> {
-                current.sessionId?.let { id ->
-                    actions += { engineSink.onPreemptQsd(id, newCaster) }
-                }
-            }
-            CastState.CASTING_AP_MIRROR -> {
-                actions += { engineSink.onStopAirPlayMirror(reasonForAirPlay) }
-                if (clearExternalBusyOnAirPlayStop) {
-                    actions += { engineSink.onExternalBusyChanged(null) }
-                }
-            }
-            CastState.CASTING_AP_VIDEO -> {
-                actions += { engineSink.onStopAirPlayVideo(reasonForAirPlay) }
-                if (clearExternalBusyOnAirPlayStop) {
-                    actions += { engineSink.onExternalBusyChanged(null) }
-                }
-            }
-            CastState.CASTING_AP_AUDIO -> {
-                actions += { engineSink.onStopAirPlayAudio(reasonForAirPlay) }
-                if (clearExternalBusyOnAirPlayStop) {
-                    actions += { engineSink.onExternalBusyChanged(null) }
-                }
-            }
-            CastState.PIN_CHALLENGE, CastState.IDLE -> Unit
-        }
+        val actions = buildStopActiveActionsLocked(
+            current = current,
+            reason = reasonForAirPlay,
+            clearExternalBusyOnExternalStop = clearExternalBusyOnAirPlayStop,
+            qsdAction = { id -> engineSink.onPreemptQsd(id, newCaster) },
+        )
         val policyNotification = if (current.isBusy) {
             rotateDynamicPinForTerminatedSessionLocked(current.sessionId)
         } else {
@@ -955,6 +1091,47 @@ class CastSessionCoordinator(
         }
         activeSessionToken = null
         return PendingSideEffects(actions = actions, policyNotification = policyNotification)
+    }
+
+    private fun buildStopActiveActionsLocked(
+        current: CastSessionSnapshot,
+        reason: String,
+        clearExternalBusyOnExternalStop: Boolean,
+        qsdAction: ((sessionId: String) -> Unit)? = null,
+    ): List<() -> Unit> {
+        val actions = mutableListOf<() -> Unit>()
+        when (current.state) {
+            CastState.CASTING_QSD, CastState.RECONNECT_GRACE -> {
+                val id = current.sessionId
+                if (id != null && qsdAction != null) {
+                    actions += { qsdAction(id) }
+                }
+            }
+            CastState.CASTING_AP_MIRROR -> {
+                actions += { engineSink.onStopAirPlayMirror(reason) }
+                if (clearExternalBusyOnExternalStop) {
+                    actions += { engineSink.onExternalBusyChanged(null) }
+                }
+            }
+            CastState.CASTING_AP_VIDEO -> {
+                if (current.activeMode == "dlna_video") {
+                    actions += { engineSink.onStopDlnaVideo(reason) }
+                } else {
+                    actions += { engineSink.onStopAirPlayVideo(reason) }
+                }
+                if (clearExternalBusyOnExternalStop) {
+                    actions += { engineSink.onExternalBusyChanged(null) }
+                }
+            }
+            CastState.CASTING_AP_AUDIO -> {
+                actions += { engineSink.onStopAirPlayAudio(reason) }
+                if (clearExternalBusyOnExternalStop) {
+                    actions += { engineSink.onExternalBusyChanged(null) }
+                }
+            }
+            CastState.PIN_CHALLENGE, CastState.IDLE -> Unit
+        }
+        return actions
     }
 
     private fun CastState.isAirPlay(): Boolean =
@@ -967,6 +1144,11 @@ class CastSessionCoordinator(
         graceJob = null
     }
 
+    private fun allocateMediaGenerationLocked(): Long {
+        nextMediaGeneration += 1L
+        return nextMediaGeneration
+    }
+
     private fun publishMdnsIfNeeded(force: Boolean = false) {
         val broadcastName = config.resolvedBroadcastName()
         val txt = linkedMapOf(
@@ -975,12 +1157,15 @@ class CastSessionCoordinator(
             "room" to config.room.roomName,
             "org" to config.brand.companyName,
             "codecs" to supportedCodecs.joinToString(","),
-            "max_res" to maxResolution,
+            "max_res" to currentMaxResolution,
             "pin" to if (config.security.castPinEnabled) "1" else "0",
             "busy" to if (_state.value.isBusy) "1" else "0",
             "preempt" to if (config.security.preemptionPolicy == "first_locked") "lock" else "last",
             "ver" to appVersion,
         )
+        if (currentCodecCapabilities.isNotBlank()) {
+            txt["codec_caps"] = currentCodecCapabilities
+        }
         if (force || broadcastName != lastBroadcastName || txt != lastPublishedTxt) {
             lastBroadcastName = broadcastName
             lastPublishedTxt = txt

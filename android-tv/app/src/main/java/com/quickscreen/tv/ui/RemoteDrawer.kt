@@ -60,7 +60,10 @@ fun RemoteAdminDrawer(
     onToggleAutoStart: (Boolean) -> Unit,
     onToggleKeepScreenOn: (Boolean) -> Unit,
     onToggleOledShift: (Boolean) -> Unit,
+    onToggleWallpaperMotion: (Boolean) -> Unit = {},
     onCheckUpdate: () -> Unit,
+    overlayPermissionMissing: Boolean = false,
+    onOpenOverlayPermissionGuide: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     var confirmPasswordReset by remember { mutableStateOf(false) }
@@ -207,10 +210,23 @@ fun RemoteAdminDrawer(
             }
 
             DrawerSwitchRow(
-                label = "开机自启",
+                label = "开机自动启动",
+                subtitle = if (overlayPermissionMissing) {
+                    "未授予悬浮窗权限，Android 10+ 开机可能无法自动拉起前台画面"
+                } else {
+                    null
+                },
                 checked = uiState.config.system.autoStartOnBoot,
                 onCheckedChange = onToggleAutoStart,
             )
+            if (overlayPermissionMissing) {
+                OutlinedButton(
+                    onClick = onOpenOverlayPermissionGuide,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text("前往开启悬浮窗权限", color = Color(0xFFFCD34D))
+                }
+            }
             DrawerSwitchRow(
                 label = "保持常亮防休眠",
                 checked = uiState.config.system.keepScreenOn,
@@ -220,6 +236,11 @@ fun RemoteAdminDrawer(
                 label = "OLED 像素微移防烧屏",
                 checked = uiState.config.system.oledPixelShift,
                 onCheckedChange = onToggleOledShift,
+            )
+            DrawerSwitchRow(
+                label = "背景图片灵动动效",
+                checked = uiState.config.wallpapers.dynamicMotion,
+                onCheckedChange = onToggleWallpaperMotion,
             )
 
             OutlinedButton(onClick = onCheckUpdate, modifier = Modifier.fillMaxWidth()) {
@@ -387,17 +408,105 @@ fun ManagedPairingApprovalOverlay(
 }
 
 @Composable
+fun AutoStartOverlayPermissionOverlay(
+    visible: Boolean,
+    onOpenSettings: () -> Unit,
+    onLater: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    if (!visible) return
+
+    val openSettingsFocusRequester = remember { FocusRequester() }
+    LaunchedEffect(visible) {
+        runCatching { openSettingsFocusRequester.requestFocus() }
+    }
+
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .background(Color(0xBB020617)),
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(
+            modifier = Modifier
+                .width(560.dp)
+                .clip(RoundedCornerShape(24.dp))
+                .background(Color(0xFF0F172A))
+                .padding(32.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            Text(
+                text = "开机自动启动 · 权限引导",
+                color = Color(0xFFFCD34D),
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Bold,
+            )
+            Text(
+                text = "需开启「悬浮窗权限」以支持开机自启",
+                color = Color.White,
+                fontSize = 22.sp,
+                fontWeight = FontWeight.Bold,
+                textAlign = TextAlign.Center,
+            )
+            Text(
+                text = "Android 10 及以上电视系统限制应用在开机后台直接启动前台画面。授予「显示在其他应用上层 / 悬浮窗权限」后，电视通电开机时 QuickScreen 可自动展示待机画面并监听投屏。",
+                color = Color(0xFFCBD5E1),
+                fontSize = 14.sp,
+                lineHeight = 22.sp,
+                textAlign = TextAlign.Center,
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(16.dp),
+            ) {
+                Button(
+                    onClick = onOpenSettings,
+                    modifier = Modifier
+                        .weight(1f)
+                        .focusRequester(openSettingsFocusRequester),
+                ) {
+                    Text("前往开启悬浮窗权限")
+                }
+                OutlinedButton(
+                    onClick = onLater,
+                    modifier = Modifier.weight(0.6f),
+                ) {
+                    Text("稍后再说", color = Color(0xFFCBD5E1))
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun DrawerSwitchRow(
     label: String,
     checked: Boolean,
     onCheckedChange: (Boolean) -> Unit,
+    subtitle: String? = null,
 ) {
     Row(
         modifier = Modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
     ) {
-        Text(text = label, color = Color.White, fontSize = 15.sp)
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .padding(end = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Text(text = label, color = Color.White, fontSize = 15.sp)
+            if (!subtitle.isNullOrBlank()) {
+                Text(
+                    text = subtitle,
+                    color = Color(0xFFFCD34D),
+                    fontSize = 12.sp,
+                    lineHeight = 16.sp,
+                )
+            }
+        }
         Switch(checked = checked, onCheckedChange = onCheckedChange)
     }
 }

@@ -31,6 +31,10 @@ class CastSessionCoordinatorTest {
             events += "stop_ap_video:$reason"
         }
 
+        override fun onStopDlnaVideo(reason: String) {
+            events += "stop_dlna_video:$reason"
+        }
+
         override fun onStopAirPlayAudio(reason: String) {
             events += "stop_ap_audio:$reason"
         }
@@ -711,5 +715,238 @@ class CastSessionCoordinatorTest {
         assertTrue(coordinator.onExternalQsdStarted("s-next", "Bob", "h264", "mirror", 1920, 1080, 60, true))
         assertFalse(coordinator.state.value.hasFirstFrame)
         assertTrue(coordinator.state.value.appInForeground)
+    }
+
+    @Test
+    fun `updates AirPlay mirror codec and dimensions for active mirror session only`() = runTest {
+        val coordinator = CastSessionCoordinator(initialConfig = QuickScreenConfig(), scope = this)
+
+        val admitted = coordinator.requestAirPlayMirror("Danny's iPhone 16 Pro") as SessionAdmission.Admitted
+        assertEquals(CastState.CASTING_AP_MIRROR, coordinator.state.value.state)
+        assertEquals("h264", coordinator.state.value.videoCodec)
+        assertEquals("h264", admitted.selectedCodec)
+
+        assertTrue(coordinator.updateAirPlayMirrorFormat(admitted.sessionId, "h265", 1179, 2556))
+        val snap = coordinator.state.value
+        assertEquals("h265", snap.videoCodec)
+        assertEquals(1179, snap.width)
+        assertEquals(2556, snap.height)
+        assertEquals(1179, snap.videoWidth)
+        assertEquals(2556, snap.videoHeight)
+
+        // Zero dimensions preserve existing width/height while updating codec if needed
+        assertTrue(coordinator.updateAirPlayMirrorFormat(admitted.sessionId, "h264", 0, 0))
+        assertEquals("h264", coordinator.state.value.videoCodec)
+        assertEquals(1179, coordinator.state.value.videoWidth)
+        assertEquals(2556, coordinator.state.value.videoHeight)
+
+        // Wrong sessionId is rejected without mutating state
+        assertFalse(coordinator.updateAirPlayMirrorFormat("stale-session", "h265", 1920, 1080))
+        assertEquals("h264", coordinator.state.value.videoCodec)
+        assertEquals(1179, coordinator.state.value.videoWidth)
+    }
+
+    @Test
+    fun `requestDlnaVideo supports same-session updates, first_locked rejection, and stop callback`() = runTest {
+        val sink = RecordingSink()
+        val coordinator = CastSessionCoordinator(
+            initialConfig = QuickScreenConfig(
+                security = SecurityConfig(preemptionPolicy = "first_locked"),
+            ),
+            scope = this,
+            engineSink = sink,
+        )
+
+        val first = coordinator.requestDlnaVideo(
+            deviceName = "爱奇艺 App",
+            mediaUrl = "https://cdn.example/ep1.m3u8?token=abc&sig=123",
+        ) as SessionAdmission.Admitted
+        assertEquals(CastState.CASTING_AP_VIDEO, coordinator.state.value.state)
+        assertEquals("dlna_video", coordinator.state.value.activeMode)
+        assertEquals("https://cdn.example/ep1.m3u8?token=abc&sig=123", coordinator.state.value.activeMediaUrl)
+        assertEquals("爱奇艺 App", coordinator.state.value.activeCaster)
+
+        // Same-session update succeeds under first_locked without self-preemption
+        val updated = coordinator.requestDlnaVideo(
+            deviceName = "爱奇艺 App",
+            mediaUrl = "https://cdn.example/ep2.m3u8",
+            existingSessionId = first.sessionId,
+        ) as SessionAdmission.Admitted
+        assertEquals(first.sessionId, updated.sessionId)
+        assertEquals("https://cdn.example/ep2.m3u8", coordinator.state.value.activeMediaUrl)
+        assertFalse(sink.events.any { it.startsWith("stop_dlna_video:") })
+
+        // Competing DLNA caller (no existingSessionId) rejected under first_locked
+        val rejected = coordinator.requestDlnaVideo(
+            deviceName = "腾讯视频 App",
+            mediaUrl = "https://cdn.example/other.mp4",
+        ) as SessionAdmission.Rejected
+        assertEquals("BUSY_LOCKED", rejected.code)
+        assertEquals("爱奇艺 App", rejected.currentCaster)
+        assertEquals("https://cdn.example/ep2.m3u8", coordinator.state.value.activeMediaUrl)
+
+        // forceDisconnect notifies onStopDlnaVideo (not onStopAirPlayVideo) and clears external busy
+        assertTrue(coordinator.forceDisconnect())
+        assertEquals(CastState.IDLE, coordinator.state.value.state)
+        assertTrue(sink.events.contains("stop_dlna_video:force_disconnect"))
+        assertFalse(sink.events.any { it.startsWith("stop_ap_video:") })
+        assertTrue(sink.events.contains("external_busy:none"))
+    }
+
+    @Test
+    fun `publishes initial maxResolution in mDNS TXT max_res`() = runTest {
+        val advertiser = RecordingAdvertiser()
+        val coordinator = CastSessionCoordinator(
+            initialConfig = QuickScreenConfig(),
+            scope = this,
+            mdnsAdvertiser = advertiser,
+            maxResolution = "1920x1080@60",
+        )
+
+        assertEquals("1920x1080@60", coordinator.maxResolution())
+        assertEquals(1, advertiser.publications.size)
+        assertEquals("1920x1080@60", advertiser.publications.last().txt["max_res"])
+    }
+
+    @Test
+    fun `updateMaxResolution republishes mDNS TXT on changes and is idempotent on unchanged values`() = runTest {
+        val advertiser = RecordingAdvertiser()
+        val coordinator = CastSessionCoordinator(
+            initialConfig = QuickScreenConfig(),
+            scope = this,
+            mdnsAdvertiser = advertiser,
+            maxResolution = "1920x1080@60",
+        )
+        assertEquals(1, advertiser.publications.size)
+        assertEquals("1920x1080@60", advertiser.publications.last().txt["max_res"])
+
+        // Upgrade to 4K@60 -> triggers publish
+        coordinator.updateMaxResolution(3840, 2160, 60)
+        assertEquals("3840x2160@60", coordinator.maxResolution())
+        assertEquals(2, advertiser.publications.size)
+        assertEquals("3840x2160@60", advertiser.publications.last().txt["max_res"])
+
+        // Same value again (both overloads and swapped portrait ordering) -> idempotent, no extra publish
+        coordinator.updateMaxResolution(3840, 2160, 60)
+        coordinator.updateMaxResolution(2160, 3840, 60)
+        coordinator.updateMaxResolution(" 3840x2160@60 ")
+        assertEquals(2, advertiser.publications.size)
+
+        // Downgrade to 1080p@60 -> triggers publish
+        coordinator.updateMaxResolution(1920, 1080, 60)
+        assertEquals("1920x1080@60", coordinator.maxResolution())
+        assertEquals(3, advertiser.publications.size)
+        assertEquals("1920x1080@60", advertiser.publications.last().txt["max_res"])
+
+        // Same value again -> idempotent
+        coordinator.updateMaxResolution(1920, 1080, 60)
+        assertEquals(3, advertiser.publications.size)
+
+        // Invalid / blank inputs are ignored
+        coordinator.updateMaxResolution(0, 1080, 60)
+        coordinator.updateMaxResolution(1920, -1, 60)
+        coordinator.updateMaxResolution("   ")
+        assertEquals("1920x1080@60", coordinator.maxResolution())
+        assertEquals(3, advertiser.publications.size)
+    }
+
+    @Test
+    fun `requestAirPlayMirror atomically populates videoCodec and dimensions`() = runTest {
+        val coordinator = CastSessionCoordinator(initialConfig = QuickScreenConfig(), scope = this)
+
+        val admitted = coordinator.requestAirPlayMirror(
+            deviceName = "Danny's iPhone 16 Pro",
+            codec = "h265",
+            width = 886,
+            height = 1920,
+        ) as SessionAdmission.Admitted
+
+        assertEquals("h265", admitted.selectedCodec)
+        val snap = coordinator.state.value
+        assertEquals(CastState.CASTING_AP_MIRROR, snap.state)
+        assertEquals("Danny's iPhone 16 Pro", snap.activeCaster)
+        assertEquals("h265", snap.videoCodec)
+        assertEquals(886, snap.width)
+        assertEquals(1920, snap.height)
+        assertEquals(886, snap.videoWidth)
+        assertEquals(1920, snap.videoHeight)
+        assertFalse(snap.hasFirstFrame)
+    }
+
+    @Test
+    fun `endSession rejects stale mediaGeneration after episode switch or preemption`() = runTest {
+        val coordinator = CastSessionCoordinator(
+            initialConfig = QuickScreenConfig(
+                security = SecurityConfig(preemptionPolicy = "last_wins"),
+            ),
+            scope = this,
+        )
+
+        val ep1 = coordinator.requestDlnaVideo(
+            deviceName = "爱奇艺 App",
+            mediaUrl = "https://cdn.example/ep1.m3u8",
+        ) as SessionAdmission.Admitted
+        val gen1 = coordinator.state.value.mediaGeneration
+        assertTrue(gen1 > 0L)
+        assertEquals(gen1, ep1.mediaGeneration)
+
+        // Same-session episode switch increments mediaGeneration while keeping sessionId
+        val ep2 = coordinator.requestDlnaVideo(
+            deviceName = "爱奇艺 App",
+            mediaUrl = "https://cdn.example/ep2.m3u8",
+            existingSessionId = ep1.sessionId,
+        ) as SessionAdmission.Admitted
+        val gen2 = coordinator.state.value.mediaGeneration
+        assertEquals(ep1.sessionId, ep2.sessionId)
+        assertTrue(gen2 > gen1)
+        assertEquals(gen2, ep2.mediaGeneration)
+
+        // Stale endSession from ep1 player must NOT terminate ep2!
+        assertFalse(coordinator.endSession(ep1.sessionId, "player_exit", expectedMediaGeneration = gen1))
+        assertEquals(CastState.CASTING_AP_VIDEO, coordinator.state.value.state)
+        assertEquals("https://cdn.example/ep2.m3u8", coordinator.state.value.activeMediaUrl)
+
+        // Preemption by AirPlay Video allocates new sessionId and mediaGeneration
+        val ap = coordinator.requestAirPlayVideo("Danny's iPhone", "https://cdn.apple.example/video.m3u8") as SessionAdmission.Admitted
+        val gen3 = coordinator.state.value.mediaGeneration
+        assertTrue(gen3 > gen2)
+
+        // Stale endSession from ep2 fails
+        assertFalse(coordinator.endSession(ep2.sessionId, "player_exit", expectedMediaGeneration = gen2))
+        assertEquals(ap.sessionId, coordinator.state.value.sessionId)
+
+        // Exact matching (sessionId, mediaGeneration) ends session cleanly
+        assertTrue(coordinator.endSession(ap.sessionId, "player_error:ERROR_CODE_DECODING_FAILED", expectedMediaGeneration = gen3))
+        assertEquals(CastState.IDLE, coordinator.state.value.state)
+    }
+
+    @Test
+    fun `updateCodecCapabilities publishes codec_caps in mDNS TXT when non-blank and is idempotent`() = runTest {
+        val advertiser = RecordingAdvertiser()
+        val coordinator = CastSessionCoordinator(
+            initialConfig = QuickScreenConfig(),
+            scope = this,
+            mdnsAdvertiser = advertiser,
+            maxResolution = "1920x1080@60",
+        )
+
+        assertEquals("", coordinator.codecCapabilities())
+        assertEquals(1, advertiser.publications.size)
+        assertNull(advertiser.publications.last().txt["codec_caps"])
+
+        coordinator.updateCodecCapabilities("h265:1920x1080@60,h264:3840x2160@60")
+        assertEquals("h265:1920x1080@60,h264:3840x2160@60", coordinator.codecCapabilities())
+        assertEquals(2, advertiser.publications.size)
+        assertEquals("h265:1920x1080@60,h264:3840x2160@60", advertiser.publications.last().txt["codec_caps"])
+
+        // Idempotent repeat does not re-publish
+        coordinator.updateCodecCapabilities("  h265:1920x1080@60,h264:3840x2160@60  ")
+        assertEquals(2, advertiser.publications.size)
+
+        // Clearing removes codec_caps from TXT
+        coordinator.updateCodecCapabilities("")
+        assertEquals("", coordinator.codecCapabilities())
+        assertEquals(3, advertiser.publications.size)
+        assertNull(advertiser.publications.last().txt["codec_caps"])
     }
 }

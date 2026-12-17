@@ -3,7 +3,31 @@ package com.quickscreen.tv.media
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
+import android.os.Build
 import kotlin.math.abs
+
+internal enum class LipSyncDecision {
+    DROP_LAGGING_AUDIO,
+    PLAY_DIRECT,
+    PREPEND_SILENCE_FOR_EARLY_AUDIO,
+}
+
+internal fun evaluateLipSyncDecision(audioPtsMs: Long, videoPtsMs: Long): LipSyncDecision {
+    if (videoPtsMs <= 0L || audioPtsMs <= 0L) {
+        return LipSyncDecision.PLAY_DIRECT
+    }
+    val driftMs = audioPtsMs - videoPtsMs
+    // Only apply lip-sync correction when A/V share a close session clock (< 2s apart).
+    // Large offsets (> 2s) indicate independent clocks (e.g. audio-only or unsynced source)
+    // and must NEVER cause permanent audio drops!
+    if (driftMs < -40L && driftMs > -2_000L) {
+        return LipSyncDecision.DROP_LAGGING_AUDIO
+    }
+    if (driftMs > 40L && abs(driftMs) < 500L) {
+        return LipSyncDecision.PREPEND_SILENCE_FOR_EARLY_AUDIO
+    }
+    return LipSyncDecision.PLAY_DIRECT
+}
 
 /**
  * Low-latency 16-bit Stereo PCM audio sink shared by AirPlay RAOP (44.1kHz) and QuickScreen Direct (48kHz).
@@ -18,7 +42,14 @@ class LowLatencyAudioSink(
     private var currentSampleRateHz: Int = defaultSampleRateHz
     private var silenceChunk = ByteArray(defaultSampleRateHz / 100 * 4) // 10ms stereo 16-bit PCM
 
+    internal val isStarted: Boolean
+        get() = synchronized(lock) { track != null }
+
+    @Volatile
+    internal var startInvocationCountForTest: Int = 0
+
     fun start(sampleRateHz: Int = currentSampleRateHz) = synchronized(lock) {
+        startInvocationCountForTest += 1
         if (track != null && currentSampleRateHz == sampleRateHz) return@synchronized
         stopLocked()
         currentSampleRateHz = sampleRateHz
@@ -46,7 +77,9 @@ class LowLatencyAudioSink(
             .setTransferMode(AudioTrack.MODE_STREAM)
             .setBufferSizeInBytes(maxOf(minBuf, silenceChunk.size * 4))
 
-        builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+        }
 
         track = builder.build().also { it.play() }
     }
@@ -54,17 +87,12 @@ class LowLatencyAudioSink(
     fun writePcm(pcm16Stereo: ByteArray, audioPtsMs: Long = 0L) {
         val activeTrack = synchronized(lock) { track } ?: return
         val videoPts = videoPtsMsProvider()
-        if (videoPts > 0L && audioPtsMs > 0L) {
-            val driftMs = audioPtsMs - videoPts
-            // Only apply lip-sync correction when A/V share a close session clock (< 2s apart).
-            // Large offsets (> 2s) indicate independent clocks (e.g. audio-only or unsynced source)
-            // and must NEVER cause permanent audio drops!
-            if (driftMs < -40L && driftMs > -2_000L) {
-                return
-            }
-            if (driftMs > 40L && abs(driftMs) < 500L) {
+        when (evaluateLipSyncDecision(audioPtsMs, videoPts)) {
+            LipSyncDecision.DROP_LAGGING_AUDIO -> return
+            LipSyncDecision.PREPEND_SILENCE_FOR_EARLY_AUDIO -> {
                 activeTrack.write(silenceChunk, 0, silenceChunk.size, AudioTrack.WRITE_NON_BLOCKING)
             }
+            LipSyncDecision.PLAY_DIRECT -> Unit
         }
         activeTrack.write(pcm16Stereo, 0, pcm16Stereo.size, AudioTrack.WRITE_BLOCKING)
     }

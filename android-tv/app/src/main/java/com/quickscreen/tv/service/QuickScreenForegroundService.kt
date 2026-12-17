@@ -1,19 +1,27 @@
 package com.quickscreen.tv.service
 
-import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.hardware.display.DisplayManager
+import android.media.MediaCodecList
+import android.media.MediaFormat
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
+import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.util.DisplayMetrics
 import android.util.Log
 import android.view.WindowManager
+import androidx.core.app.NotificationCompat
 import com.quickscreen.tv.BuildConfig
 import com.quickscreen.tv.MainActivity
 import com.quickscreen.tv.airplay.QuickScreenCoreBridge
@@ -25,9 +33,15 @@ import com.quickscreen.tv.coordinator.CastSessionCoordinator
 import com.quickscreen.tv.coordinator.CastState
 import com.quickscreen.tv.coordinator.EngineEventSink
 import com.quickscreen.tv.coordinator.MdnsAdvertiser
+import com.quickscreen.tv.dlna.DlnaMediaRendererServer
+import com.quickscreen.tv.media.DisplayModeCandidate
 import com.quickscreen.tv.media.LowLatencyAudioSink
 import com.quickscreen.tv.media.LowLatencySurfaceDecoder
+import com.quickscreen.tv.media.selectBestHdmiDisplayMode
 import com.quickscreen.tv.security.ManagedPairingRegistry
+import com.quickscreen.tv.ui.TvNetworkConnectionInfo
+import com.quickscreen.tv.ui.TvNetworkTransport
+import com.quickscreen.tv.ui.sanitizeWifiSsid
 import com.quickscreen.tv.update.ApkInstaller
 import com.quickscreen.tv.web.WebAdminServer
 import kotlinx.coroutines.CoroutineScope
@@ -39,12 +53,110 @@ import java.io.File
 import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.security.MessageDigest
+import java.util.Locale
+import kotlin.math.roundToInt
+
+internal data class HardwareVideoCodecCap(
+    val codec: String,
+    val maxWidth: Int,
+    val maxHeight: Int,
+    val maxFpsAt4K: Int,
+    val maxFpsAt1080p: Int,
+)
+
+internal fun resolveSingleCodecCapability(
+    dispW: Int,
+    dispH: Int,
+    dispHz: Int,
+    cap: HardwareVideoCodecCap,
+): Triple<Int, Int, Int>? {
+    if (cap.maxWidth <= 0 || cap.maxHeight <= 0) return null
+    val capLong = maxOf(cap.maxWidth, cap.maxHeight)
+    val capShort = minOf(cap.maxWidth, cap.maxHeight)
+    val canDecodeAbove1080p = capLong >= 3840 && capShort >= 2160 && cap.maxFpsAt4K > 0
+    return if ((dispW > 1920 || dispH > 1088) && canDecodeAbove1080p) {
+        val effW = minOf(dispW, capLong).coerceAtLeast(1280)
+        val effH = minOf(dispH, capShort).coerceAtLeast(720)
+        val effFps = minOf(dispHz, cap.maxFpsAt4K).coerceIn(24, 120)
+        Triple(effW, effH, effFps)
+    } else {
+        if (cap.maxFpsAt1080p <= 0) return null
+        val effW = minOf(dispW, 1920, capLong).coerceAtLeast(1280)
+        val effH = minOf(dispH, 1080, capShort).coerceAtLeast(720)
+        val effFps = minOf(dispHz, cap.maxFpsAt1080p).coerceIn(24, 120)
+        Triple(effW, effH, effFps)
+    }
+}
+
+internal fun resolvePerCodecCapabilities(
+    displayWidth: Int,
+    displayHeight: Int,
+    displayRefreshHz: Int,
+    decoderCaps: List<HardwareVideoCodecCap>,
+): Map<String, Triple<Int, Int, Int>> {
+    val dispW = maxOf(displayWidth, displayHeight).coerceIn(1280, 3840)
+    val dispH = minOf(displayWidth, displayHeight).coerceIn(720, 2160)
+    val dispHz = displayRefreshHz.coerceIn(24, 120)
+    if (decoderCaps.isEmpty()) return emptyMap()
+
+    val bestByCodec = LinkedHashMap<String, Triple<Int, Int, Int>>()
+    for (cap in decoderCaps) {
+        val codecKey = cap.codec.trim().lowercase(Locale.US)
+        if (codecKey.isEmpty()) continue
+        val resolved = resolveSingleCodecCapability(dispW, dispH, dispHz, cap) ?: continue
+        val existing = bestByCodec[codecKey]
+        if (existing == null || isBetterVideoCapability(resolved, existing)) {
+            bestByCodec[codecKey] = resolved
+        }
+    }
+    val ordered = LinkedHashMap<String, Triple<Int, Int, Int>>()
+    for (preferred in listOf("h265", "h264")) {
+        bestByCodec[preferred]?.let { ordered[preferred] = it }
+    }
+    for ((k, v) in bestByCodec) {
+        if (k !in ordered) ordered[k] = v
+    }
+    return ordered
+}
+
+private fun isBetterVideoCapability(
+    candidate: Triple<Int, Int, Int>,
+    existing: Triple<Int, Int, Int>,
+): Boolean {
+    val candArea = candidate.first.toLong() * candidate.second.toLong()
+    val existArea = existing.first.toLong() * existing.second.toLong()
+    return candArea > existArea || (candArea == existArea && candidate.third > existing.third)
+}
+
+internal fun formatCodecCapabilities(perCodec: Map<String, Triple<Int, Int, Int>>): String =
+    perCodec.entries.joinToString(",") { (codec, spec) ->
+        "$codec:${spec.first}x${spec.second}@${spec.third}"
+    }
+
+internal fun intersectDisplayAndDecoderCapabilities(
+    displayWidth: Int,
+    displayHeight: Int,
+    displayRefreshHz: Int,
+    decoderCaps: List<HardwareVideoCodecCap>,
+): Triple<Int, Int, Int> {
+    val dispW = maxOf(displayWidth, displayHeight).coerceIn(1280, 3840)
+    val dispH = minOf(displayWidth, displayHeight).coerceIn(720, 2160)
+    val dispHz = displayRefreshHz.coerceIn(24, 120)
+    if (decoderCaps.isEmpty()) {
+        return Triple(dispW, dispH, dispHz)
+    }
+    val perCodec = resolvePerCodecCapabilities(dispW, dispH, dispHz, decoderCaps)
+    return perCodec["h265"] ?: perCodec["h264"] ?: perCodec.values.firstOrNull() ?: Triple(dispW, dispH, dispHz)
+}
 
 class QuickScreenForegroundService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private var multicastLock: WifiManager.MulticastLock? = null
     private var nsdManager: NsdManager? = null
     private var registrationListener: NsdManager.RegistrationListener? = null
+    private var displayManager: DisplayManager? = null
+    private var displayListener: DisplayManager.DisplayListener? = null
     private var lastMdnsBroadcastName: String = ""
     private var lastMdnsTxtRecords: Map<String, String> = emptyMap()
 
@@ -53,6 +165,8 @@ class QuickScreenForegroundService : Service() {
     lateinit var coordinator: CastSessionCoordinator
         private set
     lateinit var webServer: WebAdminServer
+        private set
+    lateinit var dlnaServer: DlnaMediaRendererServer
         private set
     lateinit var videoDecoder: LowLatencySurfaceDecoder
         private set
@@ -90,14 +204,36 @@ class QuickScreenForegroundService : Service() {
                     coordinator.markFirstFrameRendered(rendered)
                 }
             },
+            onPliRequested = {
+                if (::coordinator.isInitialized && ::coreBridge.isInitialized &&
+                    coordinator.state.value.state == CastState.CASTING_QSD
+                ) {
+                    coreBridge.requestKeyframe()
+                }
+            },
         )
         audioSink = LowLatencyAudioSink(videoPtsMsProvider = { videoDecoder.lastRenderedVideoPtsMs })
         nsdManager = getSystemService(Context.NSD_SERVICE) as? NsdManager
 
+        val wifiManager = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+        multicastLock = runCatching {
+            wifiManager?.createMulticastLock("quickscreen_multicast")?.apply {
+                setReferenceCounted(false)
+                acquire()
+                Log.i(TAG, "Acquired WifiManager.MulticastLock (quickscreen_multicast)")
+            }
+        }.onFailure { e ->
+            Log.w(TAG, "Failed to acquire WifiManager.MulticastLock: ${e.message}")
+        }.getOrNull()
+
+        val (displaySpec, codecCaps) = detectTvDisplayCapabilities()
+        val (displayW, displayH, displayFps) = displaySpec
         coordinator = CastSessionCoordinator(
             initialConfig = configRepository.current,
             scope = serviceScope,
             appVersion = BuildConfig.VERSION_NAME,
+            maxResolution = "${displayW}x${displayH}@${displayFps}",
+            codecCapabilities = codecCaps,
             engineSink = object : EngineEventSink {
                 override fun onPreemptQsd(sessionId: String, byClientName: String) {
                     if (::coreBridge.isInitialized) {
@@ -125,6 +261,12 @@ class QuickScreenForegroundService : Service() {
                     }
                 }
 
+                override fun onStopDlnaVideo(reason: String) {
+                    if (::dlnaServer.isInitialized) {
+                        dlnaServer.onSessionStoppedExternally()
+                    }
+                }
+
                 override fun onStopAirPlayAudio(reason: String) {
                     if (::uxPlayBridge.isInitialized) {
                         uxPlayBridge.disconnectCurrent(reason)
@@ -147,6 +289,9 @@ class QuickScreenForegroundService : Service() {
                     if (::uxPlayBridge.isInitialized) {
                         uxPlayBridge.updatePin(requiredPin)
                     }
+                    if (::dlnaServer.isInitialized) {
+                        dlnaServer.announceAlive()
+                    }
                 }
             },
             mdnsAdvertiser = object : MdnsAdvertiser {
@@ -158,6 +303,9 @@ class QuickScreenForegroundService : Service() {
                     }
                     if (::uxPlayBridge.isInitialized) {
                         uxPlayBridge.updateBroadcastName(broadcastName)
+                    }
+                    if (::dlnaServer.isInitialized) {
+                        dlnaServer.announceAlive()
                     }
                 }
             },
@@ -225,8 +373,23 @@ class QuickScreenForegroundService : Service() {
             Log.e(TAG, "UxPlayBridge.nativeSelfTestCallbacks() FAILED")
         }
 
+        dlnaServer = DlnaMediaRendererServer(
+            coordinator = coordinator,
+            broadcastNameProvider = { configRepository.current.resolvedBroadcastName() },
+            deviceIdProvider = { configRepository.current.deviceId },
+            lanIpProvider = ::detectLanIpv4,
+            preferredHttpPort = DlnaMediaRendererServer.DEFAULT_HTTP_PORT,
+            enableSsdp = true,
+            logInfo = { Log.i(TAG, "[DlnaMediaRenderer] $it") },
+            logWarn = { Log.w(TAG, "[DlnaMediaRenderer] $it") },
+        )
+        val dlnaStarted = dlnaServer.start()
+        Log.i(
+            TAG,
+            "DlnaMediaRenderer started=$dlnaStarted httpPort=${dlnaServer.actualHttpPort} ssdpBound=${dlnaServer.ssdpBound}",
+        )
+
         val installer = ApkInstaller(applicationContext)
-        val (displayW, displayH) = detectTvDisplayResolution()
         val (installedVersionCode, installedCertSha256) = extractInstalledApkSigningInfo()
         val apkUpdateValidator = ApkUpdateValidator(
             expectedPackageName = packageName,
@@ -245,6 +408,25 @@ class QuickScreenForegroundService : Service() {
             maxWallpaperWidth = displayW,
             maxWallpaperHeight = displayH,
         )
+
+        displayManager = getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+        val listener = object : DisplayManager.DisplayListener {
+            override fun onDisplayAdded(displayId: Int) {
+                refreshDisplayResolution()
+            }
+
+            override fun onDisplayRemoved(displayId: Int) = Unit
+
+            override fun onDisplayChanged(displayId: Int) {
+                refreshDisplayResolution()
+            }
+        }
+        displayListener = listener
+        runCatching {
+            displayManager?.registerDisplayListener(listener, Handler(Looper.getMainLooper()))
+        }.onFailure { e ->
+            Log.w(TAG, "Failed to register DisplayListener: ${e.message}")
+        }
 
         observeForegroundActivation()
         ActiveRuntime.attach(this)
@@ -338,14 +520,37 @@ class QuickScreenForegroundService : Service() {
         webServer.revokeAllAuthSessions("Admin password reset from TV remote")
     }
 
+    fun currentDisplaySpec(): Triple<Int, Int, Int> = detectTvDisplaySpec()
+
+    fun refreshDisplayResolution() {
+        val (spec, codecCaps) = detectTvDisplayCapabilities()
+        val (w, h, fps) = spec
+        if (::coordinator.isInitialized) {
+            coordinator.updateMaxResolution(w, h, fps)
+            coordinator.updateCodecCapabilities(codecCaps)
+        }
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
 
     override fun onDestroy() {
         ActiveRuntime.detach(this)
+        displayListener?.let { listener ->
+            runCatching { displayManager?.unregisterDisplayListener(listener) }
+        }
+        displayListener = null
+        displayManager = null
         unregisterNsdLocked()
+        runCatching { if (::dlnaServer.isInitialized) dlnaServer.stop() }
         runCatching { webServer.stop() }
         runCatching { uxPlayBridge.stop() }
         runCatching { coreBridge.stopReceiver() }
+        runCatching {
+            multicastLock?.let { lock ->
+                if (lock.isHeld) lock.release()
+            }
+            multicastLock = null
+        }
         videoDecoder.release(clearCsd = true)
         audioSink.stop()
         serviceScope.cancel()
@@ -354,19 +559,109 @@ class QuickScreenForegroundService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    private fun detectTvDisplayResolution(): Pair<Int, Int> {
+    private fun detectTvDisplaySpec(): Triple<Int, Int, Int> =
+        detectTvDisplayCapabilities().first
+
+    private fun detectTvDisplayCapabilities(): Pair<Triple<Int, Int, Int>, String> {
         val wm = getSystemService(Context.WINDOW_SERVICE) as? WindowManager
-        val (w, h) = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && wm != null) {
-            val bounds = wm.maximumWindowMetrics.bounds
-            bounds.width() to bounds.height()
-        } else {
-            val dm: DisplayMetrics = resources.displayMetrics
-            dm.widthPixels to dm.heightPixels
+        @Suppress("DEPRECATION")
+        val supported = runCatching {
+            wm?.defaultDisplay?.supportedModes?.map {
+                DisplayModeCandidate(it.modeId, it.physicalWidth, it.physicalHeight, it.refreshRate)
+            }
+        }.getOrNull().orEmpty()
+        val best = selectBestHdmiDisplayMode(supported)
+        val (w, h) = when {
+            best != null -> best.width to best.height
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && wm != null -> {
+                val bounds = wm.maximumWindowMetrics.bounds
+                bounds.width() to bounds.height()
+            }
+            else -> {
+                val dm: DisplayMetrics = resources.displayMetrics
+                dm.widthPixels to dm.heightPixels
+            }
         }
         val longEdge = maxOf(w, h).coerceIn(1280, 3840)
         val shortEdge = minOf(w, h).coerceIn(720, 2160)
-        return longEdge to shortEdge
+        val fps = (best?.refreshRate?.roundToInt() ?: 60).coerceIn(24, 120)
+        val decoderCaps = queryHardwareVideoDecoderCaps()
+        val perCodec = resolvePerCodecCapabilities(
+            displayWidth = longEdge,
+            displayHeight = shortEdge,
+            displayRefreshHz = fps,
+            decoderCaps = decoderCaps,
+        )
+        val unified = perCodec["h265"] ?: perCodec["h264"] ?: perCodec.values.firstOrNull()
+            ?: Triple(longEdge, shortEdge, fps)
+        return unified to formatCodecCapabilities(perCodec)
     }
+
+    private fun queryHardwareVideoDecoderCaps(): List<HardwareVideoCodecCap> {
+        val targets = listOf(
+            MediaFormat.MIMETYPE_VIDEO_HEVC to "h265",
+            MediaFormat.MIMETYPE_VIDEO_AVC to "h264",
+        )
+        val codecInfos = runCatching {
+            MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+        }.getOrNull() ?: return emptyList()
+
+        val results = mutableListOf<HardwareVideoCodecCap>()
+        for (info in codecInfos) {
+            if (info.isEncoder) continue
+            val lowerName = info.name.lowercase(Locale.US)
+            if (
+                lowerName.startsWith("omx.google.") ||
+                lowerName.startsWith("c2.android.") ||
+                lowerName.contains(".sw.") ||
+                lowerName.contains("ffmpeg")
+            ) {
+                continue
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && info.isSoftwareOnly) {
+                continue
+            }
+            for ((mime, codecLabel) in targets) {
+                if (info.supportedTypes.none { it.equals(mime, ignoreCase = true) }) continue
+                val videoCaps = runCatching {
+                    info.getCapabilitiesForType(mime)?.videoCapabilities
+                }.getOrNull() ?: continue
+                val maxW = videoCaps.supportedWidths.upper
+                val maxH = videoCaps.supportedHeights.upper
+                if (maxW <= 0 || maxH <= 0) continue
+
+                val fps4k = if (
+                    maxOf(maxW, maxH) >= 3840 &&
+                    minOf(maxW, maxH) >= 2160 &&
+                    videoCaps.isSizeSupported(3840, 2160)
+                ) {
+                    runCatching { videoCaps.getSupportedFrameRatesFor(3840, 2160).upper.toInt() }.getOrDefault(30)
+                } else {
+                    0
+                }
+                val fps1080 = if (
+                    maxOf(maxW, maxH) >= 1920 &&
+                    minOf(maxW, maxH) >= 1080 &&
+                    videoCaps.isSizeSupported(1920, 1080)
+                ) {
+                    runCatching { videoCaps.getSupportedFrameRatesFor(1920, 1080).upper.toInt() }.getOrDefault(60)
+                } else {
+                    runCatching { videoCaps.supportedFrameRates.upper.toInt() }.getOrDefault(60)
+                }
+                results += HardwareVideoCodecCap(
+                    codec = codecLabel,
+                    maxWidth = maxW,
+                    maxHeight = maxH,
+                    maxFpsAt4K = fps4k,
+                    maxFpsAt1080p = fps1080,
+                )
+            }
+        }
+        return results
+    }
+
+    private fun detectTvDisplayResolution(): Pair<Int, Int> =
+        detectTvDisplaySpec().let { it.first to it.second }
 
     private fun startWebServerWithFallback(
         mediaDir: java.nio.file.Path,
@@ -454,14 +749,17 @@ class QuickScreenForegroundService : Service() {
 
     private fun startAsForeground() {
         val channelId = "quickscreen_service"
-        val mgr = getSystemService(NotificationManager::class.java)
-        mgr.createNotificationChannel(
-            NotificationChannel(channelId, "QuickScreen Receiver", NotificationManager.IMPORTANCE_LOW),
-        )
-        val notification = Notification.Builder(this, channelId)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val mgr = getSystemService(NotificationManager::class.java)
+            mgr?.createNotificationChannel(
+                NotificationChannel(channelId, "QuickScreen Receiver", NotificationManager.IMPORTANCE_LOW),
+            )
+        }
+        val notification = NotificationCompat.Builder(this, channelId)
             .setContentTitle("QuickScreen 投屏服务运行中")
             .setContentText("等待 AirPlay 或 QuickScreen 桌面端连接")
             .setSmallIcon(android.R.drawable.ic_menu_share)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
             .build()
         startForeground(1001, notification)
     }
@@ -482,6 +780,67 @@ class QuickScreenForegroundService : Service() {
                 }
             }
             return candidates.sortedBy { it.first }.firstOrNull()?.second ?: ""
+        }
+
+        private fun findInterfaceNameForIp(lanIp: String): String? {
+            if (lanIp.isBlank()) return null
+            val interfaces = runCatching { NetworkInterface.getNetworkInterfaces()?.toList() }.getOrNull().orEmpty()
+            for (iface in interfaces) {
+                if (!iface.isUp || iface.isLoopback) continue
+                for (addr in iface.inetAddresses.toList()) {
+                    if (addr is Inet4Address && addr.hostAddress == lanIp) {
+                        return iface.name?.lowercase(Locale.US)
+                    }
+                }
+            }
+            return null
+        }
+
+        fun detectNetworkConnectionInfo(
+            context: Context,
+            lanIp: String = detectLanIpv4(),
+        ): TvNetworkConnectionInfo {
+            val appCtx = context.applicationContext
+            val cm = appCtx.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            val caps = runCatching {
+                cm?.activeNetwork?.let { activeNet -> cm.getNetworkCapabilities(activeNet) }
+            }.getOrNull()
+            val ifaceName = findInterfaceNameForIp(lanIp)
+
+            val isEthernet = caps?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true ||
+                ifaceName?.startsWith("eth") == true
+            if (isEthernet) {
+                return TvNetworkConnectionInfo(transport = TvNetworkTransport.ETHERNET)
+            }
+
+            val isWifi = caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true ||
+                ifaceName?.startsWith("wlan") == true
+            if (isWifi) {
+                @Suppress("DEPRECATION")
+                val wifiInfo = runCatching {
+                    (appCtx.getSystemService(Context.WIFI_SERVICE) as? WifiManager)?.connectionInfo
+                }.getOrNull()
+                val cleanSsid = sanitizeWifiSsid(wifiInfo?.ssid)
+                val band = when (wifiInfo?.frequency) {
+                    in 2400..2499 -> "2.4G"
+                    in 4900..5899 -> "5G"
+                    in 5925..7125 -> "6G"
+                    else -> null
+                }
+                val speed = wifiInfo?.linkSpeed?.takeIf { it > 0 }
+                return TvNetworkConnectionInfo(
+                    transport = TvNetworkTransport.WIFI,
+                    ssid = cleanSsid,
+                    bandLabel = band,
+                    linkSpeedMbps = speed,
+                )
+            }
+
+            return if (lanIp.isNotBlank()) {
+                TvNetworkConnectionInfo(transport = TvNetworkTransport.OTHER)
+            } else {
+                TvNetworkConnectionInfo(transport = TvNetworkTransport.DISCONNECTED)
+            }
         }
     }
 }

@@ -11,6 +11,9 @@ struct MenuBarPopoverView: View {
 
     private var castController: CastController { container.castController }
     private var discovery: DeviceDiscoveryRegistry { container.discovery }
+    private var appVersionText: String {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0.0"
+    }
 
     private var resolvedTargetDevice: DiscoveredDevice? {
         if container.isSelectedDeviceOffline {
@@ -18,6 +21,21 @@ struct MenuBarPopoverView: View {
         }
         return container.selectedDevice
             ?? (container.selectedDeviceID == nil && discovery.devices.count == 1 ? discovery.devices.first : nil)
+    }
+
+    private var effectiveCapabilityDevice: DiscoveredDevice? {
+        if let active = castController.activeTargetDevice {
+            return discovery.resolveLockedDevice(id: active.id) ?? active
+        }
+        return resolvedTargetDevice
+    }
+
+    private var allowedExtendPresets: [VirtualDisplayPreset] {
+        VirtualDisplayPreset.supportedPresets(for: effectiveCapabilityDevice)
+    }
+
+    private var allowedMirrorPresets: [MirrorResolutionPreset] {
+        MirrorResolutionPreset.supportedPresets(for: effectiveCapabilityDevice)
     }
 
     private var resolvedQuickConnectEndpoint: ResolvedEndpoint? {
@@ -61,6 +79,12 @@ struct MenuBarPopoverView: View {
         }
         .padding(14)
         .frame(width: 330)
+        .onAppear {
+            castController.clampPresets(for: effectiveCapabilityDevice)
+        }
+        .onChange(of: effectiveCapabilityDevice) { _, newDevice in
+            castController.clampPresets(for: newDevice)
+        }
     }
 
     @ViewBuilder
@@ -79,7 +103,7 @@ struct MenuBarPopoverView: View {
                 Spacer()
                 Button("断开") {
                     pendingSwitchTarget = nil
-                    Task { await castController.disconnect() }
+                    Task { await container.disconnect() }
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(.red)
@@ -97,7 +121,7 @@ struct MenuBarPopoverView: View {
                 }
                 Spacer()
                 Button("取消") {
-                    Task { await castController.disconnect() }
+                    Task { await container.disconnect() }
                 }
                 .controlSize(.small)
             }
@@ -134,7 +158,7 @@ struct MenuBarPopoverView: View {
                 }
                 Spacer()
                 Button("取消") {
-                    Task { await castController.disconnect() }
+                    Task { await container.disconnect() }
                 }
                 .controlSize(.small)
             }
@@ -269,6 +293,7 @@ struct MenuBarPopoverView: View {
                         Button {
                             container.uiAlertMessage = nil
                             container.selectedDeviceID = device.id
+                            castController.clampPresets(for: device)
                         } label: {
                             HStack(spacing: 6) {
                                 Image(systemName: discovery.isFavorite(device.id) ? "star.fill" : (isSelected ? "checkmark.circle.fill" : "tv"))
@@ -281,6 +306,16 @@ struct MenuBarPopoverView: View {
                                 Text(device.roomName)
                                     .font(.subheadline.weight(isSelected ? .semibold : .regular))
                                     .lineLimit(1)
+                                Text(device.resolutionSpec.tierBadge)
+                                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(device.resolutionSpec.supports4K ? .blue : .secondary)
+                                    .padding(.horizontal, 4)
+                                    .padding(.vertical, 1)
+                                    .background(
+                                        device.resolutionSpec.supports4K ? Color.blue.opacity(0.12) : Color.secondary.opacity(0.14),
+                                        in: RoundedRectangle(cornerRadius: 4)
+                                    )
+                                    .fixedSize()
                                 Spacer(minLength: 0)
                             }
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -338,6 +373,13 @@ struct MenuBarPopoverView: View {
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
+                        Text(fav.resolutionSpec.tierBadge)
+                            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 1)
+                            .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 4))
+                            .fixedSize()
                         Spacer()
                         Button("重试") {
                             handleConnectAction(for: fav.toDiscoveredDevice())
@@ -364,13 +406,14 @@ struct MenuBarPopoverView: View {
 
     private func initiateConnection(to device: DiscoveredDevice) {
         container.selectedDeviceID = device.id
+        castController.clampPresets(for: device)
         if castController.selectedMode == .appWindow && castController.selectedWindow == nil {
             container.openWindowPicker(autoStartCast: true, targetDeviceID: device.id)
             openWindow(id: "main")
             container.openMainWindow()
         } else {
             Task {
-                await castController.connect(to: device)
+                await container.connect(to: device)
                 if case .pinRequired = castController.state {
                     openWindow(id: "main")
                     container.openMainWindow()
@@ -410,6 +453,29 @@ struct MenuBarPopoverView: View {
             .pickerStyle(.segmented)
             .labelsHidden()
 
+            if castController.selectedMode == .extend {
+                Picker("副屏清晰度", selection: Binding(
+                    get: { castController.selectedPreset.clamped(to: effectiveCapabilityDevice) },
+                    set: { preset in
+                        let clamped = preset.clamped(to: effectiveCapabilityDevice)
+                        Task { await castController.updateExtendPreset(to: clamped) }
+                    }
+                )) {
+                    ForEach(allowedExtendPresets) { preset in
+                        Text(preset.displayTitle).tag(preset)
+                    }
+                }
+                .controlSize(.small)
+                .disabled(allowedExtendPresets.count <= 1)
+
+                if let spec = effectiveCapabilityDevice?.resolutionSpec, allowedExtendPresets.count <= 1 {
+                    Text("当前电视最高支持 \(spec.dimensionsText)，已自动限制清晰度上限以避免浪费带宽。")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
             if castController.selectedMode == .mirror {
                 Picker("画面比例", selection: Binding(
                     get: { castController.mirrorAspectMode },
@@ -422,6 +488,34 @@ struct MenuBarPopoverView: View {
                 .pickerStyle(.segmented)
                 .controlSize(.small)
                 .labelsHidden()
+
+                if allowedMirrorPresets.count > 1 {
+                    Picker("清晰度", selection: Binding(
+                        get: { castController.mirrorResolutionPreset.clamped(to: effectiveCapabilityDevice) },
+                        set: { preset in
+                            let clamped = preset.clamped(to: effectiveCapabilityDevice)
+                            Task { await castController.updateMirrorResolutionPreset(to: clamped) }
+                        }
+                    )) {
+                        ForEach(allowedMirrorPresets) { preset in
+                            Text(preset.displayTitle).tag(preset)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .controlSize(.small)
+                } else if let spec = effectiveCapabilityDevice?.resolutionSpec {
+                    Text("清晰度上限：\(spec.compactLabel)（已匹配目标电视分辨率，避免浪费带宽）")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+
+                if castController.mirrorAspectMode == .fit16x9 {
+                    Text("电脑将临时切为 16:9（无拉伸），断开自动恢复")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
 
             if castController.selectedMode == .appWindow {
@@ -459,7 +553,39 @@ struct MenuBarPopoverView: View {
                         Task { await castController.refreshShareableWindows() }
                     }
                 }
+
+                if allowedMirrorPresets.count > 1 {
+                    Picker("清晰度", selection: Binding(
+                        get: { castController.windowResolutionPreset.clamped(to: effectiveCapabilityDevice) },
+                        set: { preset in
+                            let clamped = preset.clamped(to: effectiveCapabilityDevice)
+                            Task { await castController.updateWindowResolutionPreset(to: clamped) }
+                        }
+                    )) {
+                        ForEach(allowedMirrorPresets) { preset in
+                            Text(preset.displayTitle).tag(preset)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .controlSize(.small)
+                } else if let spec = effectiveCapabilityDevice?.resolutionSpec {
+                    Text("清晰度上限：\(spec.compactLabel)（已匹配目标电视分辨率，避免浪费带宽）")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
+
+            Picker("画质", selection: Binding(
+                get: { castController.qualityTier },
+                set: { tier in castController.updateQualityTier(to: tier) }
+            )) {
+                ForEach(StreamQualityTier.allCases) { tier in
+                    Text(tier.displayTitle).tag(tier)
+                }
+            }
+            .pickerStyle(.segmented)
+            .controlSize(.small)
 
             Toggle("声音通过电视播放", isOn: Binding(
                 get: { castController.audioToTVEnabled },
@@ -520,7 +646,7 @@ struct MenuBarPopoverView: View {
         case .streaming(let session), .reconnectingGrace(let session, _):
             Button {
                 pendingSwitchTarget = nil
-                Task { await castController.disconnect() }
+                Task { await container.disconnect() }
             } label: {
                 Label("断开连接 · \(session.device.roomName)", systemImage: "stop.circle.fill")
                     .lineLimit(1)
@@ -533,7 +659,7 @@ struct MenuBarPopoverView: View {
         case .connecting(let device):
             Button {
                 pendingSwitchTarget = nil
-                Task { await castController.disconnect() }
+                Task { await container.disconnect() }
             } label: {
                 Text("正在连接 \(device.roomName)…（取消）")
                     .lineLimit(1)
@@ -639,7 +765,7 @@ struct MenuBarPopoverView: View {
             }
 
             if let ep = resolvedQuickConnectEndpoint {
-                Text("目标：\(ep.host):\(ep.port)")
+                Text("目标：\(ep.host):\(String(ep.port))")
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(.green)
             } else if !quickConnectInput.trimmingCharacters(in: .whitespaces).isEmpty {
@@ -684,6 +810,10 @@ struct MenuBarPopoverView: View {
             .font(.caption)
 
             Spacer()
+
+            Text("v\(appVersionText)")
+                .font(.caption2.monospacedDigit())
+                .foregroundStyle(.tertiary)
 
             Button("退出") {
                 NSApp.terminate(nil)

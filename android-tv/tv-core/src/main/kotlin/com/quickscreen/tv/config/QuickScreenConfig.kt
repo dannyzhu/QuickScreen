@@ -139,6 +139,7 @@ data class WallpaperItem(
 data class WallpapersConfig(
     @SerialName("fit_mode") val fitMode: String = "cover",
     @SerialName("interval_sec") val intervalSec: Int = ConfigBounds.INTERVAL_DEFAULT,
+    @SerialName("dynamic_motion") val dynamicMotion: Boolean = true,
     @SerialName("items") val items: List<WallpaperItem> = listOf(
         WallpaperItem(
             id = "wp-default-1",

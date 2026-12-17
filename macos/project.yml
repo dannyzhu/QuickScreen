@@ -82,7 +82,7 @@ targets:
     platform: macOS
     sources:
       - path: Sources/QuickScreenApp
-      - path: Resources/AppIcon.icns
+      - path: Resources/QuickScreenIcon.icns
         buildPhase: resources
     dependencies:
       - target: QuickScreenKit
@@ -92,9 +92,9 @@ targets:
       path: Resources/Info.plist
       properties:
         CFBundleDisplayName: QuickScreen
-        CFBundleIconFile: AppIcon
-        CFBundleShortVersionString: "1.0.0"
-        CFBundleVersion: "1"
+        CFBundleIconFile: QuickScreenIcon
+        CFBundleShortVersionString: "1.0.16"
+        CFBundleVersion: "100016"
         LSMinimumSystemVersion: "14.2"
         NSHighResolutionCapable: true
         NSScreenCaptureUsageDescription: "QuickScreen 需要屏幕录制权限以捕获物理显示器或虚拟扩展副屏画面并投射至局域网电视。"

@@ -18,7 +18,8 @@
 | `room` | `302 观澜会议室` | 当前房间名称（UTF-8） |
 | `org` | `Wujie Studio` | 公司/组织名称（用于桌面端列表副标题） |
 | `codecs` | `h265,h264` | 电视硬解支持的视频编码器优先级列表 |
-| `max_res` | `3840x2160@60` | 电视物理输出与硬解上限能力 |
+| `max_res` | `3840x2160@60` | 电视物理 HDMI 输出能力与优先硬件视频解码器（按 `h265` → `h264` 优先级筛选，且严格过滤 `isSizeSupported(3840, 2160)` 为假或 `maxFpsAt4K <= 0` 的伪 4K 解码器，不再将不支持的 4K 抬升为 `4K24`）能力上限的交集；同时通过 `GET /api/v1/bootstrap` 的 `max_res` 字段以完全一致的口径暴露，供桌面端快连码/IP 直连探测复用 |
+| `codec_caps` | `h265:3840x2160@60,h264:1920x1080@60` | （可选，非空时写入 mDNS TXT 与 `GET /api/v1/bootstrap`）按具体视频编码格式拆分的「HDMI 输出 ∩ 硬件解码器」有效分辨率与帧率上限列表（格式 `<codec>:<width>x<height>@<fps>` 逗号分隔，如 `h265:1920x1080@60,h264:3840x2160@60`），避免单一 `max_res` 无法表达跨编码差异时向仅支持 1080p 的优先编码发出超能力码流 |
 | `pin` | `0` 或 `1` | 是否开启 4 位防误投 PIN 校验 |
 | `busy` | `0` 或 `1` | 当前是否已有设备在投屏 |
 | `preempt` | `last` 或 `lock` | 多人并发策略（后投抢占 / 先到先得锁定） |
@@ -175,7 +176,7 @@ sequenceDiagram
   - **12 位扩展场景（`> 306,000 bytes` / `256..4095` 分片）**：例如 `306,001 bytes` 拆分为 `frag_total = 256 (0x100)` 个分片：
     - 第 `0..255` 片：`frag_hi = 0x01`，`frag_idx_lo = 0x00..0xFF`，`frag_total_lo = 0x00`；
     - 若帧为 `512` 片（`0x200`），第 `256` 片（`frag_idx = 0x100`）编码为 `frag_hi = 0x12`，`frag_idx_lo = 0x00`，`frag_total_lo = 0x00`。
-- **选择性 NACK 包（`pkt_type = 0x03`）**：载荷为丢失的 `seq_num` 列表（每项 2 字节，最多 16 项）；发送端收到后从 256 包环形缓存中 1ms 内立即重发；若已滑出窗口则回复并触发 `FORCE_IDR`。
+- **选择性 NACK 包（`pkt_type = 0x03`）**：载荷为丢失的 `seq_num` 列表（每项 2 字节，最多 16 项）；发送端收到后从 2048 包环形缓存中 1ms 内立即重发；若已滑出窗口则回复并触发 `FORCE_IDR`。
 - **TCP 交错回退封装**：若 UDP 探测超时 500ms（或客户端主动指定 `force_tcp_fallback = true`），则直接在已建好的 TLS 1.3 TCP 9870 连接上以 `[0x24][channel: u8 (0=Ctrl, 1=Media)][len: u32 BE][payload]` 交错传输，保证严格防火墙下 100% 可用且媒体全程受 TLS 1.3 加密保护。
 
 ### 3.3 局域网安全模型与会议室部署建议
@@ -204,7 +205,7 @@ QuickScreen v1 面向局域网低延迟投屏场景，各通道的安全边界�
 
 | 方法与路径 | 鉴权 | 说明 |
 | :--- | :---: | :--- |
-| `GET /api/v1/bootstrap` | 公开 | 返回设备基本信息、版本号、是否需要管理员密码（`auth_required: bool`）及当前投屏活跃状态 |
+| `GET /api/v1/bootstrap` | 公开 | 返回设备基本信息、版本号、是否需要管理员密码（`auth_required: bool`）、当前投屏活跃状态以及与 mDNS TXT 完全一致的 `max_res` 与分编码能力 `codec_caps`（电视物理 HDMI 输出与 `MediaCodecList` HEVC/AVC 硬件解码能力交集，供桌面端直连探测复用） |
 | `POST /api/v1/auth/login` | 公开 | 提交 `{ "password": "..." }`，校验通过返回 24h Bearer Token（未设密码时免调） |
 | `GET /api/v1/config` | Token* | 获取完整 `QuickScreenConfig` 配置与已上传图片清单 |
 | `PATCH /api/v1/config` | Token* | 增量更新配置（公司名、字号、Logo 尺寸、房间名、布局、主题、安全项等），成功后自动向所有 WS 客户端与 TV UI 广播并按需刷新 mDNS 广播名 |
@@ -213,7 +214,7 @@ QuickScreen v1 面向局域网低延迟投屏场景，各通道的安全边界�
 | `POST /api/v1/media/wallpapers` | Token* | 上传一张或多张已由手机浏览器压缩的壁纸/海报（每张 `<= 8MB`，默认上限 20 张） |
 | `PUT /api/v1/media/wallpapers/order` | Token* | 更新壁纸轮播顺序 `{ "ids": ["wp-1", "wp-2"] }` |
 | `DELETE /api/v1/media/wallpapers/{id}` | Token* | 删除指定壁纸 |
-| `POST /api/v1/session/disconnect` | Token* | 强制断开当前正在投屏的设备（支持 AirPlay 与 QuickScreen Direct） |
+| `POST /api/v1/session/disconnect` | Token* | 强制断开当前正在投屏的设备（支持 AirPlay、QuickScreen Direct 与内置 DLNA） |
 | `GET /api/v1/backup/export` | Token* | 导出 `.qsbackup.zip`（包含 `config.json`、`logo.*` 与所有壁纸）用于多房间克隆 |
 | `POST /api/v1/backup/import?keep_room_name=true` | Token* | 上传 `.qsbackup.zip` 导入配置与图库；默认保留目标电视原有房间名防止撞名 |
 | `GET /api/v1/update/check` | Token* | 查询 GitHub Releases 最新版本信息（离线时返回 `offline: true`） |
@@ -242,7 +243,7 @@ QuickScreen v1 面向局域网低延迟投屏场景，各通道的安全边界�
     "config_version": 14,
     "cast_state": "CASTING_QSD",
     "active_caster": "Danny's MacBook Pro",
-    "active_mode": "extend", // "mirror" | "extend" | "app_window" | "airplay_mirror" | "airplay_video" | "airplay_audio"
+    "active_mode": "extend", // "mirror" | "extend" | "app_window" | "airplay_mirror" | "airplay_video" | "airplay_audio" | "dlna_video"
     "lan_ip": "192.168.1.88",
     "quick_code": "K7M-9P2"
   }

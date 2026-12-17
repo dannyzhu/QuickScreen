@@ -8,14 +8,20 @@ ANDROID_HOME="${ANDROID_HOME:-/opt/homebrew/share/android-commandlinetools}"
 export ANDROID_HOME
 export ANDROID_SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
 
+CURRENT_VER="1.0.0"
+if [[ -f "$REPO_ROOT/VERSION" ]]; then
+  CURRENT_VER="$(head -n 1 "$REPO_ROOT/VERSION" | tr -d '\r\n[:space:]')"
+  CURRENT_VER="${CURRENT_VER:-1.0.0}"
+fi
+
 AVD_NAME="QuickScreen_TV_1080p"
-APK_PATH="$REPO_ROOT/dist/QuickScreen-TV-1.0.0-debug.apk"
+APK_PATH="$REPO_ROOT/dist/QuickScreen-TV-${CURRENT_VER}-debug.apk"
 LOG_FILE="/tmp/quickscreen-tv-emulator.log"
 BOOT_TIMEOUT_SECONDS=180
 SKIP_INSTALL=0
 
 usage() {
-  cat <<'EOF'
+  cat <<EOF
 Usage: scripts/run-tv-emulator.sh [options]
 
 Starts the visible GUI Android 14 TV emulator (QuickScreen_TV_1080p) in a detached
@@ -24,8 +30,8 @@ APK, forwards ports 9980 (Web Admin/API) and 9870 (receiver), and launches Quick
 
 Options:
   --avd <name>       AVD name (default: QuickScreen_TV_1080p)
-  --apk <path>       APK path to install (default: dist/QuickScreen-TV-1.0.0-debug.apk)
-  --skip-install     Skip `adb install -r` and launch existing installation
+  --apk <path>       APK path to install (default: dist/QuickScreen-TV-${CURRENT_VER}-debug.apk)
+  --skip-install     Skip \`adb install -r\` and launch existing installation
   --timeout <sec>    Boot wait timeout in seconds (default: 180)
   -h, --help         Show this help
 EOF

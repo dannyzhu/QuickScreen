@@ -1,3 +1,4 @@
+import Observation
 import XCTest
 @testable import QuickScreenKit
 
@@ -327,5 +328,406 @@ final class DiscoveryAndFavoritesTests: XCTestCase {
         XCTAssertEqual(registry.devices.count, 2)
         registry.removeBonjourService(serviceKey: "bj._quickscreen._tcp.local.@en0")
         XCTAssertEqual(registry.devices.map(\.id), [manual.id])
+    }
+
+    func testDeviceResolutionSpecParsingNormalizationAndPresetCapping() throws {
+        let uhd = DeviceResolutionSpec.parse("3840x2160@60")
+        XCTAssertEqual(uhd.width, 3840)
+        XCTAssertEqual(uhd.height, 2160)
+        XCTAssertEqual(uhd.refreshRateHz, 60)
+        XCTAssertEqual(uhd.tierBadge, "4K")
+        XCTAssertEqual(uhd.dimensionsText, "3840×2160")
+        XCTAssertEqual(uhd.compactLabel, "4K · 3840×2160")
+        XCTAssertTrue(uhd.supports4K)
+
+        let qhd = DeviceResolutionSpec.parse(" 2560 × 1440 ")
+        XCTAssertEqual(qhd.width, 2560)
+        XCTAssertEqual(qhd.height, 1440)
+        XCTAssertEqual(qhd.refreshRateHz, 60)
+        XCTAssertEqual(qhd.tierBadge, "2K")
+        XCTAssertEqual(qhd.compactLabel, "2K · 2560×1440")
+        XCTAssertFalse(qhd.supports4K)
+
+        let hd720 = DeviceResolutionSpec.parse("1280 X 720 @ 30")
+        XCTAssertEqual(hd720.width, 1280)
+        XCTAssertEqual(hd720.height, 720)
+        XCTAssertEqual(hd720.refreshRateHz, 30)
+        XCTAssertEqual(hd720.tierBadge, "720p")
+        XCTAssertEqual(hd720.compactLabel, "720p · 1280×720")
+
+        // Portrait dimensions normalize to landscape
+        let portrait = DeviceResolutionSpec.parse("1080x1920@60")
+        XCTAssertEqual(portrait.width, 1920)
+        XCTAssertEqual(portrait.height, 1080)
+        XCTAssertEqual(portrait.tierBadge, "1080p")
+
+        // Non-standard resolution falls back to "\(height)p"
+        let custom = DeviceResolutionSpec.parse("960x540")
+        XCTAssertEqual(custom.tierBadge, "540p")
+        XCTAssertEqual(custom.dimensionsText, "960×540")
+
+        // Invalid / empty strings default safely to 1920x1080@60
+        for bad in ["", "   ", "not-a-res", "0x0@60", "-100x720"] {
+            let parsed = DeviceResolutionSpec.parse(bad)
+            XCTAssertEqual(parsed, DeviceResolutionSpec(width: 1920, height: 1080, refreshRateHz: 60))
+        }
+
+        // Manual endpoint defaults conservatively to 1080p
+        let endpoint = try QuickConnectResolver.resolve("192.168.1.99:9870")
+        let manual = DiscoveredDevice.manual(from: endpoint)
+        XCTAssertEqual(manual.maxResolution, "1920x1080@60")
+        XCTAssertFalse(manual.resolutionSpec.supports4K)
+
+        // Preset support & clamping
+        let tv1080 = DiscoveredDevice(id: "tv-1080", roomName: "1080p TV", host: "192.168.1.21", maxResolution: "1920x1080@60")
+        let tv4k = DiscoveredDevice(id: "tv-4k", roomName: "4K TV", host: "192.168.1.22", maxResolution: "3840x2160@60")
+
+        XCTAssertEqual(VirtualDisplayPreset.supportedPresets(for: tv1080), [.hd1080p60])
+        XCTAssertEqual(VirtualDisplayPreset.uhd4KHiDPI.clamped(to: tv1080), .hd1080p60)
+        XCTAssertEqual(VirtualDisplayPreset.supportedPresets(for: tv4k), VirtualDisplayPreset.allCases)
+        XCTAssertEqual(VirtualDisplayPreset.uhd4KHiDPI.clamped(to: tv4k), .uhd4KHiDPI)
+
+        XCTAssertEqual(MirrorResolutionPreset.supportedPresets(for: tv1080), [.hd1080p])
+        XCTAssertEqual(MirrorResolutionPreset.uhd4K.clamped(to: tv1080), .hd1080p)
+        XCTAssertEqual(MirrorResolutionPreset.supportedPresets(for: tv4k), MirrorResolutionPreset.allCases)
+        XCTAssertEqual(MirrorResolutionPreset.uhd4K.clamped(to: tv4k), .uhd4K)
+
+        XCTAssertTrue(StreamQualityTier.high.detailDescription(maxWidth: 1920, maxHeight: 1080).contains("1080p 约 16 Mbps"))
+        XCTAssertTrue(StreamQualityTier.ultra.detailDescription(maxWidth: 2560, maxHeight: 1440).contains("2K 约 35 Mbps"))
+        XCTAssertTrue(StreamQualityTier.high.detailDescription.contains("4K 约 36 Mbps"))
+    }
+
+    func testFavoriteDeviceRecordLegacyJSONDecodingAndMaxResolutionPersistence() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("quickscreen-legacy-fav-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        // Legacy favorites.json missing maxResolution field must decode without dropping favorites
+        let legacyJSON = """
+        {
+          "ids": ["qs-legacy-1"],
+          "records": {
+            "qs-legacy-1": {
+              "id": "qs-legacy-1",
+              "roomName": "旧版会议室",
+              "organizationName": "Legacy",
+              "host": "192.168.1.40",
+              "port": 9870,
+              "lastSeenAt": 0
+            }
+          }
+        }
+        """
+        let favURL = tempDir.appendingPathComponent("favorites.json")
+        try Data(legacyJSON.utf8).write(to: favURL)
+
+        let store = FavoritesStore(storageURL: favURL)
+        XCTAssertTrue(store.isFavorite(deviceID: "qs-legacy-1"))
+        let legacyRecord = try XCTUnwrap(store.record(forDeviceID: "qs-legacy-1"))
+        XCTAssertEqual(legacyRecord.maxResolution, "1920x1080@60")
+        XCTAssertEqual(legacyRecord.resolutionSpec.compactLabel, "1080p · 1920×1080")
+        XCTAssertEqual(legacyRecord.toDiscoveredDevice().maxResolution, "1920x1080@60")
+
+        // Updating metadata with a 4K device persists maxResolution across reload
+        let tv4K = DiscoveredDevice(
+            id: "qs-legacy-1",
+            roomName: "旧版会议室",
+            organizationName: "Legacy",
+            host: "192.168.1.40",
+            port: 9870,
+            maxResolution: "3840x2160@60"
+        )
+        store.updateMetadata(for: tv4K)
+
+        let reloaded = FavoritesStore(storageURL: favURL)
+        let updatedRecord = try XCTUnwrap(reloaded.record(forDeviceID: "qs-legacy-1"))
+        XCTAssertEqual(updatedRecord.maxResolution, "3840x2160@60")
+        XCTAssertEqual(updatedRecord.resolutionSpec.compactLabel, "4K · 3840×2160")
+        XCTAssertEqual(updatedRecord.toDiscoveredDevice().maxResolution, "3840x2160@60")
+    }
+
+    @MainActor
+    func testFindDeviceMatchingPrefersOnlineAndFallsBackToOfflineFavorite() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("quickscreen-find-match-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let favorites = FavoritesStore(storageURL: tempDir.appendingPathComponent("fav.json"))
+        let registry = DeviceDiscoveryRegistry(favorites: favorites)
+
+        let tv = DiscoveredDevice(
+            id: "qs-match-1",
+            roomName: "玉兰会议室",
+            host: "192.168.1.66",
+            port: 9870,
+            maxResolution: "1920x1080@60"
+        )
+        registry.upsert(tv)
+        registry.toggleFavorite(deviceID: tv.id)
+
+        // Online match returns the online device
+        let matchedOnline = registry.findDeviceMatching(host: "192.168.1.66", port: 9870)
+        XCTAssertEqual(matchedOnline?.id, "qs-match-1")
+        XCTAssertEqual(matchedOnline?.maxResolution, "1920x1080@60")
+
+        // When TV goes offline, findDeviceMatching falls back to offline favorite with persisted maxResolution
+        registry.remove(deviceID: tv.id)
+        XCTAssertTrue(registry.devices.isEmpty)
+        let matchedOffline = registry.findDeviceMatching(host: "192.168.1.66", port: 9870)
+        XCTAssertEqual(matchedOffline?.id, "qs-match-1")
+        XCTAssertEqual(matchedOffline?.roomName, "玉兰会议室")
+        XCTAssertEqual(matchedOffline?.maxResolution, "1920x1080@60")
+
+        // Unmatched host or port returns nil
+        XCTAssertNil(registry.findDeviceMatching(host: "192.168.1.66", port: 9871))
+        XCTAssertNil(registry.findDeviceMatching(host: "192.168.1.77", port: 9870))
+    }
+
+    @MainActor
+    func testManualDirectConnectDevicePersistsAcrossRestartWithoutStarring() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("quickscreen-manual-persist-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let favURL = tempDir.appendingPathComponent("favorites.json")
+        let store1 = FavoritesStore(storageURL: favURL)
+        let registry1 = DeviceDiscoveryRegistry(favorites: store1)
+
+        let endpoint = try QuickConnectResolver.resolve("192.168.8.88:9870")
+        let manual = DiscoveredDevice(
+            id: "qs-manual-88",
+            roomName: "808 梧桐会议室",
+            organizationName: "IP 直连",
+            host: endpoint.host,
+            port: endpoint.port,
+            maxResolution: "3840x2160@30"
+        )
+
+        registry1.upsertManualDevice(manual)
+        XCTAssertEqual(registry1.devices.count, 1)
+        XCTAssertFalse(store1.isFavorite(deviceID: manual.id))
+        XCTAssertTrue(store1.isManualDevice(deviceID: manual.id))
+
+        // Re-initialize without mDNS: manual device MUST survive restart
+        let store2 = FavoritesStore(storageURL: favURL)
+        let registry2 = DeviceDiscoveryRegistry(favorites: store2)
+        XCTAssertEqual(registry2.devices.count, 1)
+        XCTAssertEqual(registry2.devices.first?.id, "qs-manual-88")
+        XCTAssertEqual(registry2.devices.first?.roomName, "808 梧桐会议室")
+        XCTAssertEqual(registry2.devices.first?.host, "192.168.8.88")
+        XCTAssertEqual(registry2.devices.first?.port, 9870)
+        XCTAssertEqual(registry2.devices.first?.maxResolution, "3840x2160@30")
+        XCTAssertEqual(registry2.resolveLockedDevice(id: "qs-manual-88")?.host, "192.168.8.88")
+        XCTAssertTrue(registry2.offlineFavorites.isEmpty)
+    }
+
+    @MainActor
+    func testStarringThenUnstarringManualDevicePreservesManualHistoryAcrossRestarts() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("quickscreen-manual-unstar-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let favURL = tempDir.appendingPathComponent("favorites.json")
+        let store1 = FavoritesStore(storageURL: favURL)
+        let registry1 = DeviceDiscoveryRegistry(favorites: store1)
+
+        let manual = DiscoveredDevice(
+            id: "qs-manual-99",
+            roomName: "909 银杏厅",
+            organizationName: "快连码直连",
+            host: "10.0.0.99",
+            port: 9870,
+            maxResolution: "1920x1080@60"
+        )
+        registry1.upsertManualDevice(manual)
+
+        // Star then unstar the manual device
+        registry1.toggleFavorite(deviceID: manual.id)
+        XCTAssertTrue(registry1.isFavorite(manual.id))
+        registry1.toggleFavorite(deviceID: manual.id)
+        XCTAssertFalse(registry1.isFavorite(manual.id))
+        XCTAssertTrue(store1.isManualDevice(deviceID: manual.id))
+        XCTAssertEqual(registry1.devices.map(\.id), ["qs-manual-99"])
+
+        // Reload from disk -> manual device MUST still be preserved!
+        let store2 = FavoritesStore(storageURL: favURL)
+        let registry2 = DeviceDiscoveryRegistry(favorites: store2)
+        XCTAssertFalse(registry2.isFavorite("qs-manual-99"))
+        XCTAssertTrue(store2.isManualDevice(deviceID: "qs-manual-99"))
+        XCTAssertEqual(registry2.devices.map(\.id), ["qs-manual-99"])
+        XCTAssertEqual(registry2.devices.first?.host, "10.0.0.99")
+        XCTAssertEqual(registry2.devices.first?.roomName, "909 银杏厅")
+
+        // Bonjour discovery and subsequent removal must NOT drop a persisted manual device
+        registry2.upsertBonjourDevice(manual, serviceKey: "svc-99._quickscreen._tcp.local.@en0")
+        registry2.removeBonjourService(serviceKey: "svc-99._quickscreen._tcp.local.@en0")
+        XCTAssertEqual(registry2.devices.map(\.id), ["qs-manual-99"])
+    }
+
+    func testBootstrapProbeMetadataUsesMaxResAndNeverDerivesFromWallpaperDimensions() throws {
+        let endpoint = try QuickConnectResolver.resolve("192.168.1.55:9870")
+
+        // 1. 4K wallpaper with 1080p decode limit -> MUST honor max_res (1920x1080@60)
+        let box1080 = BootstrapProbeMetadata(
+            device_id: "tv-1080-box",
+            room_name: "1080p 电视盒",
+            max_res: "1920x1080@60",
+            max_wallpaper_width: 3840,
+            max_wallpaper_height: 2160
+        )
+        let resolved1080 = BootstrapProbeMetadata.resolveProbedDevice(from: box1080, endpoint: endpoint)
+        XCTAssertEqual(resolved1080.id, "tv-1080-box")
+        XCTAssertEqual(resolved1080.roomName, "1080p 电视盒")
+        XCTAssertEqual(resolved1080.maxResolution, "1920x1080@60")
+        XCTAssertFalse(resolved1080.resolutionSpec.supports4K)
+
+        // 2. 4K@30 max_res -> preserves 3840x2160@30
+        let box4K30 = BootstrapProbeMetadata(
+            device_id: "tv-4k30-box",
+            room_name: "4K30 会议电视",
+            max_res: "3840x2160@30",
+            max_wallpaper_width: 1920,
+            max_wallpaper_height: 1080
+        )
+        let resolved4K30 = BootstrapProbeMetadata.resolveProbedDevice(from: box4K30, endpoint: endpoint)
+        XCTAssertEqual(resolved4K30.maxResolution, "3840x2160@30")
+        XCTAssertEqual(resolved4K30.resolutionSpec.refreshRateHz, 30)
+        XCTAssertTrue(resolved4K30.resolutionSpec.supports4K)
+
+        // 3. Missing/empty max_res with 4K wallpaper -> defaults conservatively to 1920x1080@60 (NEVER wallpaper dims!)
+        let legacyWallpaperOnly = BootstrapProbeMetadata(
+            device_id: "tv-legacy",
+            room_name: "旧版电视",
+            max_res: nil,
+            max_wallpaper_width: 3840,
+            max_wallpaper_height: 2160
+        )
+        let resolvedLegacy = BootstrapProbeMetadata.resolveProbedDevice(from: legacyWallpaperOnly, endpoint: endpoint)
+        XCTAssertEqual(resolvedLegacy.maxResolution, "1920x1080@60")
+        XCTAssertFalse(resolvedLegacy.resolutionSpec.supports4K)
+    }
+
+    @MainActor
+    func testToggleFavoriteImmediatelyNotifiesObservationTrackingForSingleOnlineDevice() throws {
+        final class ChangeFlag: @unchecked Sendable {
+            var didFire = false
+        }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("quickscreen-fav-obs-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let tempURL = tempDir.appendingPathComponent("favorites.json")
+        let registry = DeviceDiscoveryRegistry(favorites: FavoritesStore(storageURL: tempURL))
+        let device = DiscoveredDevice(
+            id: "qs-single-tv",
+            roomName: "唯一会议室",
+            organizationName: "HQ",
+            host: "192.168.1.70",
+            port: 9870
+        )
+        registry.upsert(device)
+        XCTAssertFalse(registry.isFavorite(device.id))
+        XCTAssertTrue(registry.starredDeviceIDs.isEmpty)
+
+        let starChangeFlag = ChangeFlag()
+        withObservationTracking {
+            _ = registry.isFavorite(device.id)
+        } onChange: {
+            starChangeFlag.didFire = true
+        }
+        registry.toggleFavorite(deviceID: device.id)
+        XCTAssertTrue(starChangeFlag.didFire)
+        XCTAssertTrue(registry.isFavorite(device.id))
+        XCTAssertEqual(registry.starredDeviceIDs, [device.id])
+
+        let unstarChangeFlag = ChangeFlag()
+        withObservationTracking {
+            _ = registry.isFavorite(device.id)
+        } onChange: {
+            unstarChangeFlag.didFire = true
+        }
+        registry.toggleFavorite(deviceID: device.id)
+        XCTAssertTrue(unstarChangeFlag.didFire)
+        XCTAssertFalse(registry.isFavorite(device.id))
+        XCTAssertTrue(registry.starredDeviceIDs.isEmpty)
+    }
+
+    func testA4CodecCapabilitiesParsingFromBonjourBootstrapAndFavoritesPersistence() throws {
+        // 1. Bonjour TXT codec_caps parsing
+        let txt: [String: String] = [
+            "v": "1",
+            "id": "qs-a4-tv",
+            "room": "非对称解码电视",
+            "codecs": "h265,h264",
+            "max_res": "3840x2160@60",
+            "codec_caps": "h265:1920x1080@60,h264:3840x2160@60"
+        ]
+        let bonjourDevice = try DiscoveredDevice.fromBonjour(
+            instanceName: "非对称解码电视",
+            host: "192.168.1.90",
+            port: 9870,
+            txtRecord: txt
+        )
+        XCTAssertEqual(bonjourDevice.codecCapabilities, "h265:1920x1080@60,h264:3840x2160@60")
+        XCTAssertEqual(bonjourDevice.parsedCodecCapabilities[.h265], DeviceResolutionSpec(width: 1920, height: 1080, refreshRateHz: 60))
+        XCTAssertEqual(bonjourDevice.parsedCodecCapabilities[.h264], DeviceResolutionSpec(width: 3840, height: 2160, refreshRateHz: 60))
+        XCTAssertEqual(bonjourDevice.resolutionSpec, DeviceResolutionSpec(width: 3840, height: 2160, refreshRateHz: 60))
+        XCTAssertEqual(bonjourDevice.preferredCodecs(forWidth: 3840, height: 2160), [.h264, .h265])
+        XCTAssertEqual(bonjourDevice.preferredCodecs(forWidth: 1920, height: 1080), [.h265, .h264])
+
+        // 2. BootstrapProbeMetadata codec_caps parsing
+        let endpoint = try QuickConnectResolver.resolve("192.168.1.91:9870")
+        let probe = BootstrapProbeMetadata(
+            device_id: "qs-a4-probe",
+            room_name: "探测非对称电视",
+            max_res: "3840x2160@30",
+            codec_caps: "h265:3840x2160@30,h264:1920x1080@60"
+        )
+        let probed = BootstrapProbeMetadata.resolveProbedDevice(from: probe, endpoint: endpoint)
+        XCTAssertEqual(probed.codecCapabilities, "h265:3840x2160@30,h264:1920x1080@60")
+        XCTAssertEqual(probed.resolutionSpec(for: .h265), DeviceResolutionSpec(width: 3840, height: 2160, refreshRateHz: 30))
+        XCTAssertEqual(probed.resolutionSpec(for: .h264), DeviceResolutionSpec(width: 1920, height: 1080, refreshRateHz: 60))
+        XCTAssertEqual(probed.preferredCodecs(forWidth: 3840, height: 2160), [.h265, .h264])
+
+        // 3. FavoritesStore persistence & backward-compatible decoding of codecCapabilities
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("quickscreen-a4-fav-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let favURL = tempDir.appendingPathComponent("favorites.json")
+        let store1 = FavoritesStore(storageURL: favURL)
+        store1.upsertManualDevice(bonjourDevice)
+
+        let store2 = FavoritesStore(storageURL: favURL)
+        let reloadedRecord = try XCTUnwrap(store2.record(forDeviceID: bonjourDevice.id))
+        XCTAssertEqual(reloadedRecord.codecCapabilities, "h265:1920x1080@60,h264:3840x2160@60")
+        XCTAssertEqual(reloadedRecord.toDiscoveredDevice().preferredCodecs(forWidth: 3840, height: 2160), [.h264, .h265])
+
+        // Legacy DiscoveredDevice JSON without codecCapabilities decodes cleanly
+        let legacyDeviceJSON = """
+        {
+          "id": "qs-legacy-dev",
+          "roomName": "旧版设备",
+          "organizationName": "",
+          "host": "192.168.1.95",
+          "port": 9870,
+          "supportedCodecs": ["h265", "h264"],
+          "maxResolution": "1920x1080@60",
+          "requiresPin": false,
+          "isBusy": false,
+          "preemptionPolicy": "last",
+          "appVersion": "1.0.0"
+        }
+        """
+        let decodedLegacy = try JSONDecoder().decode(DiscoveredDevice.self, from: Data(legacyDeviceJSON.utf8))
+        XCTAssertEqual(decodedLegacy.codecCapabilities, "")
+        XCTAssertEqual(decodedLegacy.resolutionSpec, DeviceResolutionSpec(width: 1920, height: 1080, refreshRateHz: 60))
     }
 }

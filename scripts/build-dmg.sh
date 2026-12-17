@@ -6,7 +6,10 @@ CORE_DIR="$ROOT_DIR/core"
 MACOS_DIR="$ROOT_DIR/macos"
 DIST_DIR="$ROOT_DIR/dist"
 
-VERSION="${VERSION:-1.0.0}"
+BUMP_SCRIPT="$ROOT_DIR/scripts/bump-version.sh"
+
+EXPLICIT_VERSION="${VERSION:-}"
+NO_BUMP="${QUICKSCREEN_NO_BUMP:-0}"
 SIGN_IDENTITY="${SIGN_IDENTITY:-Developer ID Application: Hangzhou Wujie Tongshun Technology Co., Ltd (PS7PJY4CYN)}"
 NOTARY_PROFILE="${NOTARY_PROFILE:-}"
 DO_NOTARIZE=0
@@ -19,24 +22,30 @@ usage() {
 Usage: $0 [options]
 
 Options:
-  --version <ver>     Release version string (default: ${VERSION})
+  --version <ver>     Explicit release version string (sets VERSION instead of auto-bumping)
+  --no-bump           Reuse current VERSION without auto-incrementing (or set QUICKSCREEN_NO_BUMP=1)
   --notarize          Notarize and staple the DMG using NOTARY_PROFILE
   --strict-release    Fail immediately if Developer ID signing or notarization fails (no ad-hoc fallback)
-  --regen-icon        Force regeneration of macos/Resources/AppIcon.icns
+  --regen-icon        Force regeneration of macos/Resources/QuickScreenIcon.icns
   --skip-rust         Reuse existing universal core/target/release/libquickscreen_core.{a,dylib}
   -h, --help          Show this help
 
 Environment variables:
   SIGN_IDENTITY       Developer ID Application identity (default: Hangzhou Wujie Tongshun)
   NOTARY_PROFILE      Keychain profile name for xcrun notarytool (required with --notarize)
+  QUICKSCREEN_NO_BUMP Set to 1 to reuse current VERSION without incrementing
 EOF
 }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --version)
-      VERSION="$2"
+      EXPLICIT_VERSION="$2"
       shift 2
+      ;;
+    --no-bump)
+      NO_BUMP=1
+      shift
       ;;
     --notarize)
       DO_NOTARIZE=1
@@ -135,19 +144,30 @@ echo "libquickscreen_core.a archs: $CORE_ARCHS"
 [[ "$CORE_ARCHS" == *"arm64"* && "$CORE_ARCHS" == *"x86_64"* ]] || fail "libquickscreen_core.a is not Universal: $CORE_ARCHS"
 
 # ---------------------------------------------------------------------------
-# 2. Native macOS AppIcon.icns
+# 2. Native macOS QuickScreenIcon.icns
 # ---------------------------------------------------------------------------
-ICON_PATH="$MACOS_DIR/Resources/AppIcon.icns"
-if [[ "$REGEN_ICON" -eq 1 || ! -s "$ICON_PATH" ]]; then
-  log "Generating native macOS AppIcon.icns"
-  ICONSET_DIR="$WORK_DIR/AppIcon.iconset"
-  swift "$MACOS_DIR/Scripts/generate-app-icon.swift" "$ICONSET_DIR"
+ICON_PATH="$MACOS_DIR/Resources/QuickScreenIcon.icns"
+ARTWORK_PATH="$MACOS_DIR/Resources/AppIconArtwork.png"
+ICON_SCRIPT="$MACOS_DIR/Scripts/generate-app-icon.swift"
+if [[ "$REGEN_ICON" -eq 1 || ! -s "$ICON_PATH" || "$ARTWORK_PATH" -nt "$ICON_PATH" || "$ICON_SCRIPT" -nt "$ICON_PATH" ]]; then
+  log "Generating native macOS QuickScreenIcon.icns"
+  ICONSET_DIR="$WORK_DIR/QuickScreenIcon.iconset"
+  swift "$ICON_SCRIPT" "$ICONSET_DIR"
   iconutil -c icns "$ICONSET_DIR" -o "$ICON_PATH"
 fi
 
 # ---------------------------------------------------------------------------
-# 3. Generate Xcode Project & Build Universal Release QuickScreen.app
+# 3. Resolve Version, Generate Xcode Project & Build Universal Release QuickScreen.app
 # ---------------------------------------------------------------------------
+if [[ -n "$EXPLICIT_VERSION" ]]; then
+  VERSION="$("$BUMP_SCRIPT" --set "$EXPLICIT_VERSION")"
+elif [[ "$NO_BUMP" == "1" ]]; then
+  VERSION="$("$BUMP_SCRIPT" --current)"
+else
+  VERSION="$("$BUMP_SCRIPT")"
+fi
+log "Build version: ${VERSION}"
+
 log "Generating Xcode project and building Universal Release QuickScreen.app"
 pushd "$MACOS_DIR" >/dev/null
 export MACOSX_DEPLOYMENT_TARGET="14.2"
@@ -167,12 +187,14 @@ popd >/dev/null
 
 BUILT_APP="$DERIVED_DATA/Build/Products/Release/QuickScreen.app"
 [[ -d "$BUILT_APP" ]] || fail "Built app not found at $BUILT_APP"
+touch "$BUILT_APP"
 
 STAGE_DIR="$WORK_DIR/stage"
 mkdir -p "$STAGE_DIR"
 APP_PATH="$STAGE_DIR/QuickScreen.app"
 ditto "$BUILT_APP" "$APP_PATH"
 xattr -cr "$APP_PATH"
+touch "$APP_PATH"
 
 APP_ARCHS="$(lipo -archs "$APP_PATH/Contents/MacOS/QuickScreen")"
 echo "QuickScreen.app archs: $APP_ARCHS"

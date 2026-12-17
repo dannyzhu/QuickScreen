@@ -194,6 +194,66 @@ final class ScreenCaptureAndEncoderTests: XCTestCase {
         XCTAssertTrue(cfg.showsCursor)
         XCTAssertEqual(cfg.queueDepth, 3)
         XCTAssertEqual(cfg.minimumFrameInterval, CMTime(value: 1, timescale: 60))
+        XCTAssertEqual(cfg.captureResolution, .best)
+    }
+
+    func testVideoToolboxRecommendedBitrateTiersFor4K2KAnd1080p() {
+        XCTAssertEqual(VideoToolboxEncoder.recommendedBitrateKbps(width: 3840, height: 2160, fps: 60, codec: .h265), 36_000)
+        XCTAssertEqual(VideoToolboxEncoder.recommendedBitrateKbps(width: 3840, height: 2160, fps: 60, codec: .h264), 42_000)
+
+        XCTAssertEqual(VideoToolboxEncoder.recommendedBitrateKbps(width: 2560, height: 1440, fps: 60, codec: .h265), 24_000)
+        XCTAssertEqual(VideoToolboxEncoder.recommendedBitrateKbps(width: 2560, height: 1440, fps: 60, codec: .h264), 28_000)
+
+        XCTAssertEqual(VideoToolboxEncoder.recommendedBitrateKbps(width: 1920, height: 1080, fps: 60, codec: .h265), 16_000)
+        XCTAssertEqual(VideoToolboxEncoder.recommendedBitrateKbps(width: 1920, height: 1080, fps: 60, codec: .h264), 20_000)
+    }
+
+    func testStreamQualityTierBitrateAndEncoderQualityScaling() throws {
+        // Encoder quality levels
+        XCTAssertEqual(StreamQualityTier.smooth.encoderQuality, 0.68, accuracy: 0.0001)
+        XCTAssertEqual(StreamQualityTier.high.encoderQuality, 0.82, accuracy: 0.0001)
+        XCTAssertEqual(StreamQualityTier.ultra.encoderQuality, 0.92, accuracy: 0.0001)
+
+        // 4K H.265 scaling: smooth (0.60x = 21600), high (1.00x = 36000), ultra (1.45x = 52200)
+        XCTAssertEqual(StreamQualityTier.recommendedBitrateKbps(width: 3840, height: 2160, codec: .h265, qualityTier: .smooth), 21_600)
+        XCTAssertEqual(StreamQualityTier.recommendedBitrateKbps(width: 3840, height: 2160, codec: .h265, qualityTier: .high), 36_000)
+        XCTAssertEqual(StreamQualityTier.recommendedBitrateKbps(width: 3840, height: 2160, codec: .h265, qualityTier: .ultra), 52_200)
+
+        // 4K H.264 scaling via VideoToolboxEncoder delegation
+        XCTAssertEqual(VideoToolboxEncoder.recommendedBitrateKbps(width: 3840, height: 2160, fps: 60, codec: .h264, qualityTier: .smooth), 25_200)
+        XCTAssertEqual(VideoToolboxEncoder.recommendedBitrateKbps(width: 3840, height: 2160, fps: 60, codec: .h264, qualityTier: .high), 42_000)
+        XCTAssertEqual(VideoToolboxEncoder.recommendedBitrateKbps(width: 3840, height: 2160, fps: 60, codec: .h264, qualityTier: .ultra), 60_900)
+
+        // 2K & 1080p H.265 scaling
+        XCTAssertEqual(VideoToolboxEncoder.recommendedBitrateKbps(width: 2560, height: 1440, fps: 60, codec: .h265, qualityTier: .smooth), 14_400)
+        XCTAssertEqual(VideoToolboxEncoder.recommendedBitrateKbps(width: 2560, height: 1440, fps: 60, codec: .h265, qualityTier: .ultra), 34_800)
+        XCTAssertEqual(VideoToolboxEncoder.recommendedBitrateKbps(width: 1920, height: 1080, fps: 60, codec: .h265, qualityTier: .smooth), 9_600)
+        XCTAssertEqual(VideoToolboxEncoder.recommendedBitrateKbps(width: 1920, height: 1080, fps: 60, codec: .h265, qualityTier: .ultra), 23_200)
+
+        // Live hot-switching updateQuality on an active VideoToolboxEncoder session
+        let collector = FrameCollector()
+        let encoder = try VideoToolboxEncoder(
+            width: 640,
+            height: 360,
+            fps: 60,
+            codec: .h265,
+            bitrateKbps: 9_600,
+            quality: StreamQualityTier.smooth.encoderQuality
+        ) { frame in
+            collector.append(frame)
+        }
+
+        let pb1 = try makeTestNV12PixelBuffer(width: 640, height: 360, lumaFill: 80)
+        let pb2 = try makeTestNV12PixelBuffer(width: 640, height: 360, lumaFill: 160)
+        try encoder.encode(pixelBuffer: pb1, ptsMs: 0)
+        encoder.updateQuality(bitrateKbps: 23_200, quality: StreamQualityTier.ultra.encoderQuality)
+        encoder.requestKeyFrame()
+        try encoder.encode(pixelBuffer: pb2, ptsMs: 16)
+        encoder.flush()
+        encoder.invalidate()
+
+        let keyFrames = collector.allFrames.filter(\.isKeyFrame)
+        XCTAssertEqual(keyFrames.count, 2, "Live quality hot-switch + requestKeyFrame must produce a clean second IDR without recreating session")
     }
 
     func testStreamConfigurationPreservesAspectRatioToggleAndDefault() {

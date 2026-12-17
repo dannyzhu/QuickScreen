@@ -35,12 +35,28 @@ public final class VideoToolboxEncoder: @unchecked Sendable {
     private var frameCounter: UInt32 = 0
     private var isInvalidated = false
 
+    public static func recommendedBitrateKbps(
+        width: Int,
+        height: Int,
+        fps: Int = 60,
+        codec: VideoCodec = .h265,
+        qualityTier: StreamQualityTier = .high
+    ) -> Int {
+        StreamQualityTier.recommendedBitrateKbps(
+            width: width,
+            height: height,
+            codec: codec,
+            qualityTier: qualityTier
+        )
+    }
+
     public init(
         width: Int,
         height: Int,
         fps: Int = 60,
         codec: VideoCodec = .h265,
-        bitrateKbps: Int = 16_000,
+        bitrateKbps: Int = 0,
+        quality: Float = StreamQualityTier.high.encoderQuality,
         onFrame: @escaping @Sendable (EncodedVideoFrame) -> Void
     ) throws {
         let safeWidth = max(64, (width / 2) * 2)
@@ -49,6 +65,10 @@ public final class VideoToolboxEncoder: @unchecked Sendable {
         self.encodedHeight = safeHeight
         self.codec = codec
         self.onFrame = onFrame
+
+        let effectiveBitrateKbps = bitrateKbps > 0
+            ? bitrateKbps
+            : Self.recommendedBitrateKbps(width: safeWidth, height: safeHeight, fps: fps, codec: codec)
 
         let codecType: CMVideoCodecType = (codec == .h265) ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264
         var createdSession: VTCompressionSession?
@@ -78,7 +98,12 @@ public final class VideoToolboxEncoder: @unchecked Sendable {
         VTSessionSetProperty(vtSession, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
         VTSessionSetProperty(vtSession, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: fps))
         VTSessionSetProperty(vtSession, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: fps * 2))
-        VTSessionSetProperty(vtSession, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: bitrateKbps * 1000))
+        Self.applyBitrateProperties(kbps: effectiveBitrateKbps, to: vtSession)
+        let clampedQuality = max(0.2, min(1.0, quality))
+        VTSessionSetProperty(vtSession, key: kVTCompressionPropertyKey_Quality, value: NSNumber(value: clampedQuality))
+        VTSessionSetProperty(vtSession, key: kVTCompressionPropertyKey_ColorPrimaries, value: kCVImageBufferColorPrimaries_ITU_R_709_2)
+        VTSessionSetProperty(vtSession, key: kVTCompressionPropertyKey_TransferFunction, value: kCVImageBufferTransferFunction_ITU_R_709_2)
+        VTSessionSetProperty(vtSession, key: kVTCompressionPropertyKey_YCbCrMatrix, value: kCVImageBufferYCbCrMatrix_ITU_R_709_2)
 
         if codec == .h265 {
             VTSessionSetProperty(vtSession, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_HEVC_Main_AutoLevel)
@@ -101,7 +126,29 @@ public final class VideoToolboxEncoder: @unchecked Sendable {
         let vtSession = session
         lock.unlock()
         guard let vtSession else { return }
-        VTSessionSetProperty(vtSession, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: max(500, kbps) * 1000))
+        Self.applyBitrateProperties(kbps: max(500, kbps), to: vtSession)
+    }
+
+    public func updateQuality(bitrateKbps: Int, quality: Float) {
+        lock.lock()
+        let vtSession = session
+        lock.unlock()
+        guard let vtSession else { return }
+        Self.applyBitrateProperties(kbps: max(500, bitrateKbps), to: vtSession)
+        let clampedQuality = max(0.2, min(1.0, quality))
+        VTSessionSetProperty(vtSession, key: kVTCompressionPropertyKey_Quality, value: NSNumber(value: clampedQuality))
+    }
+
+    private static func applyBitrateProperties(kbps: Int, to vtSession: VTCompressionSession) {
+        let clampedKbps = max(500, kbps)
+        let bitsPerSec = clampedKbps * 1000
+        let bytesPerSec = Double(bitsPerSec) / 8.0
+        VTSessionSetProperty(vtSession, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: bitsPerSec))
+        let dataRateLimits: [NSNumber] = [
+            NSNumber(value: Int((bytesPerSec * 1.5).rounded())),
+            NSNumber(value: 1.0)
+        ]
+        VTSessionSetProperty(vtSession, key: kVTCompressionPropertyKey_DataRateLimits, value: dataRateLimits as CFArray)
     }
 
     public func encode(pixelBuffer: CVPixelBuffer, ptsMs: UInt32) throws {

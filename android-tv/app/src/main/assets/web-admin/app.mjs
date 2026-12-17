@@ -755,6 +755,7 @@ function applyConfigToUi(cfg, { preserveFocused = false } = {}) {
   setSegmentActive('theme-segment', 'theme', cfg.display.card_theme);
   setInputValueIfNotFocused('select-fit-mode', cfg.wallpapers.fit_mode, preserveFocused);
   setInputValueIfNotFocused('input-interval-sec', cfg.wallpapers.interval_sec, preserveFocused);
+  setCheckboxIfNotFocused('toggle-wallpaper-motion', cfg.wallpapers.dynamic_motion !== false, preserveFocused);
   renderWallpapers(cfg.wallpapers.items || []);
 
   // Security
@@ -1133,6 +1134,9 @@ function bindEvents() {
   );
   $('input-interval-sec').addEventListener('change', () =>
     patchConfig({ wallpapers: { interval_sec: Number($('input-interval-sec').value) } })
+  );
+  $('toggle-wallpaper-motion').addEventListener('change', () =>
+    patchConfig({ wallpapers: { dynamic_motion: $('toggle-wallpaper-motion').checked } })
   );
 
   // Wallpapers per-file upload progress (preserves unsaved form state on failure)

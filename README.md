@@ -1,105 +1,128 @@
 # QuickScreen
 
-**QuickScreen** is an open-source, pure-LAN cross-platform screen casting and zero-driver wireless extended display suite for **Android TV / TV Boxes**, **macOS 14.2+**, **iOS / iPadOS (native AirPlay)**, and **Windows (Phase 2)**.
+**QuickScreen** 是一款**开源、免费、纯局域网运行**的跨平台无线投屏与无线扩展副屏软件，专为大屏办公、会议室演示、商业迎宾展示与家庭客厅影音打造。
 
-- **Pure-LAN Autonomous Architecture**: Zero mandatory cloud servers. Designed equally for enterprise meeting rooms, hotel/showroom signage, and home living-room wireless displays.
-- **Dual-Engine Android TV Receiver**: Runs vendored native AirPlay (`UxPlay` C core + `libplist` + `OpenSSL` JNI: screen mirroring, `Media3 ExoPlayer` HLS/MP4 video casting, RAOP audio, `_airplay._tcp`/`_raop._tcp` mDNS) alongside `QuickScreen Direct` (Rust TLS 1.3 + UDP/TCP protocol core) under a single `CastSessionCoordinator` hardware-decoder arbiter.
-- **Zero-Driver macOS 14.2+ Wireless Extended Display**: Native Swift 6 app using `CGVirtualDisplay` (`1080p60` default, `4K60`, and `4K HiDPI Retina`), `ScreenCaptureKit` + zero-B-frame `VideoToolbox` hardware encoding with separated `CSD`/IDR frames, macOS 14.2+ `CATapDescription` process audio tap with shared A/V session clock and automatic local-speaker muting, and **15-second monotonic Wi-Fi drop virtual display keep-alive**.
-- **QR-Code Mobile Web Admin**: Embedded Ktor CIO HTTP + WebSocket server on the TV serving a responsive H5 SPA (same-origin guard, WS `AUTH` handshake + immediate session revocation on password change, multi-tab live sync, `>= 44×44px` touch targets, 30Hz preview sliders, Canvas image compression, safe `.qsbackup.zip` cloning, and binary-AXML-validated LAN APK updates).
-- **Cross-VLAN Connectivity**: mDNS discovery (`_quickscreen._tcp.local.`) paired with a reversible 6-character Crockford Base32 **Quick-Connect Code** (e.g. `192.168.1.88:9870` ↔ `000-5CC`), direct `IP[:Port]` fallback, TLS 1.3 TOFU control channel (`9870`), and HMAC-authenticated UDP (`9871`) → TCP (`9870`) channel-1 media fallback.
+- **零广告、零水印**：启动无开屏广告，投屏全程画面纯净无任何角标或水印。
+- **无需注册、断外网可用**：完全运行在本地局域网内，不绑定云端账号、不上传任何内容，隔离外网的企业内网同样开箱即用。
+- **多端覆盖**：支持 **Android 电视 / 电视盒子**作为接收大屏，**macOS 电脑**一键镜像、扩展副屏或共享单个应用窗口，**iPhone / iPad 与访客苹果电脑**免装软件直接投屏，**Windows 客户端**正在规划中。
 
 ---
 
-## Verification & Delivery Status
+## 核心功能
 
-Per [docs/05-v1-pre-device-review.md](docs/05-v1-pre-device-review.md) §2.1, QuickScreen distinguishes **automated + live emulator verification** from **pending physical hardware acceptance**:
+### 1. 电脑端三种投屏模式（投屏中途无缝切换）
 
-| Verification Scope | Status | Evidence |
+连接电视后，可根据需要随时在三种模式之间平滑切换，无需断开重连：
+
+- **镜像屏幕**
+  - 实时同步电脑画面，外接多台显示器时可自由选择要投屏的屏幕。
+  - 提供两种**均不拉伸变形**的画面比例选项：
+    - **保持原屏比例**：电脑屏幕分辨率保持不变，电视端按原比例居中完整显示。
+    - **适配电视 16:9**：电脑屏幕临时切换为 16:9 比例，电视端实现 **100% 满屏无黑边**，文字与图形同样零变形；断开投屏或切换回原比例后自动恢复电脑原有设置。
+- **作为扩展副屏**
+  - 无需插线、无需安装任何额外驱动，直接把电视变成电脑的第二块独立显示器，轻松实现「电脑看备注/资料、电视展示演示内容」或大屏多窗口办公。
+  - 提供 **`1080p`**、**`4K`** 以及办公文字更清晰锐利的 **`4K 高清缩放`** 规格可选，并自动记住副屏摆放在主屏的左侧还是右侧。
+  - 遇到 Wi-Fi 短暂波动时，**15 秒内**自动保持副屏连接状态并快速恢复，打开在电视上的窗口不会突然弹回电脑主屏打乱排版。
+- **共享单个应用窗口（会议隐私保护）**
+  - 像线上视频会议共享窗口一样，直接从可视化窗口缩略图列表中只选一个窗口投上大屏（例如 PPT、浏览器、文档或演示稿）。
+  - 投屏期间**仅传输该应用自身的声音到电视**，电脑上的微信弹窗、邮件通知以及其他软件提示音绝不会出现在大屏画面或电视扬声器中，放心演示不「社死」。
+
+### 2. iPhone / iPad / 访客电脑免装软件直接投
+
+无需下载任何 App，只要连接在同一个局域网下，即可直接使用苹果设备系统自带功能投向大屏：
+
+- **屏幕镜像**：打开系统「控制中心」点击「屏幕镜像」，选择对应房间名称即可同步展示照片、文档或演示画面。
+- **视频 App 投屏**：在手机视频 App 或网页播放器中点击投屏按钮，电视即可独立流畅播放；**手机息屏锁屏后电视仍能继续播放**，还可用电视遥控器暂停、快进或退回待机。
+- **音乐投播**：将手机音乐直接投送到电视音响播放，大屏自动展示正在播放的曲目与封面信息。
+
+### 3. 高颜值待机大屏与手机扫码即配
+
+不投屏时，电视就是一块干净体面的企业形象屏、迎宾展示屏或客厅电子相框：
+
+- **三套待机模板与多图轮播**：内置 **「经典左右分栏」**、**「全屏沉浸壁纸」**、**「会议室投屏指引」** 三套精致排版模板，支持上传多张企业宣传海报、活动照片或家庭相册自动轮播切换。
+- **手机扫码即配，大屏实时预览**：无需在电视上用遥控器艰难打字，手机扫描电视左下角二维码即可在浏览器打开管理页面，所有调整**实时呈现在电视大屏上**：
+  - 上传或随时更换公司 Logo（上传后立即刷新显示），自由修改公司名称、会议室名称、欢迎语与访客 Wi-Fi 提示。
+  - 分别调节公司 Logo、公司名、时钟、日期与房间名的显示大小。
+  - 自由调节右侧信息卡片的**宽度、上下左右边距、背景透明度**，以及整体内容**居左或居中对齐**。
+  - 自由调节左下角**二维码大小**（支持缩至很小的紧凑尺寸不抢镜），支持切换 **「二维码 + 文字说明」** 或 **「仅显示二维码」**，也可以**一键隐藏二维码**让待机画面更加纯粹。
+- **5 秒多房间克隆**：配好第一台电视后，在手机网页端导出一份配置备份文件，扫码导入其他会议室或客房的电视，即可一键同步全部公司 Logo、海报壁纸与排版样式，同时**自动保留每间房各自的房间名称**，批量部署省时省力。
+
+### 4. 便捷声音切换、跨网段直连与会议管理
+
+- **一键声音切换，告别回声**：投屏时可一键选择 **「声音通过电视播放」**，系统会自动静音电脑本地扬声器防止会议室回声，断开投屏后立即自动恢复电脑发声；也可按需选择 **「电脑与电视同时发声」**。
+- **跨网段直连与收藏**：在大型办公网络中如果自动列表搜不到目标电视，直接输入电视屏幕上显示的 **6 位快连码** 或 **IP 地址** 即可直连；经常使用的会议室或客厅电视支持**星标收藏**，下次一键找到。
+- **灵活的会议室安全与秩序管理**：
+  - 支持开启 **4 位防误投验证码**，避免路过同事误投到正在开会的房间。
+  - 支持设置 **网页管理密码**，防止他人随意修改大屏海报与配置；重要操作或忘记密码时，支持通过**电视遥控器现场授权/重置**，管理安心可控。
+  - 提供 **「后投直接接管」**（下一位演讲人发起投屏自动切换，无需上一位手动断开）与 **「先到先得锁定」**（演示期间拒绝他人打断）两种多人使用秩序，按场景自由选择。
+
+---
+
+## 应用场景
+
+### 企业会议室与办公空间
+
+- 彻底告别找转接头、拔插投屏线的烦恼，员工与访客进会议室即可快速上屏。
+- 讲 PPT 或演示方案时，用 **「共享单个应用窗口」** 牢牢守住隐私，不用担心聊天弹窗和提示音外泄；也可以开启 **「作为扩展副屏」** 在笔记本看演讲备注、在大屏展示正式页面。
+- 管理员用手机扫码统一布置企业 Logo、品牌海报、会议室名称与投屏指引，再通过**配置克隆**几分钟内完成整层楼会议室部署，配合 4 位验证码与网页密码兼顾效率与规范。
+
+### 酒店客房、展厅与门店迎宾大屏
+
+- 使用 **「全屏沉浸壁纸」** 与多图轮播打造无广告的迎宾画面，展示品牌视觉、活动海报、欢迎语、时间与 Wi-Fi 信息，支持开机自启、长时间稳定展示。
+- 住客与来宾无需下载任何陌生软件，掏出 iPhone / iPad 就能直接把视频、照片或音乐投到大屏观看。
+- 支持把左下角二维码调至小巧紧凑或一键隐藏，保持商业大屏整体的高级观感。
+
+### 家庭客厅与居家办公
+
+- 居家办公时，不用拉长线就能把客厅 4K 电视变成 Mac 的无线大副屏，开启 **`4K 高清缩放`** 看文档、写代码或看图表清晰锐利，还能记住桌面左右摆放习惯。
+- 休闲追剧或家庭聚会时，iPhone / iPad 直接投送电影与音乐，平时待机轮播家庭旅行照片，让客厅电视变成安静无广告的电子相框。
+
+---
+
+## 使用方式（四步快速上手）
+
+### 第一步：电视端安装与待机
+
+1. 在 Android 电视或电视盒子上安装并打开 **QuickScreen**，确保电视已接入局域网（Wi-Fi 或有线网络均可）。
+2. 启动后电视自动进入待机大屏，右侧展示品牌、时间与房间信息，左下角显示配置二维码。
+3. 需要调整电视本机设置时，按下电视遥控器的 **确认键（OK）** 或 **菜单键（Menu）** 即可呼出侧边设置抽屉，支持开启 **开机自启**、查看连接信息、临时显示二维码、断开当前投屏或重置网页管理密码。
+
+### 第二步：手机扫码配置大屏
+
+1. 将手机连入与电视相同的局域网，使用手机相机或微信扫描电视左下角二维码，直接在浏览器中打开配置页面（无需安装 App）。
+2. 在网页中上传公司 Logo 与待机海报，修改公司名和会议室名，选择喜欢的待机模板，拖动滑块实时预览并微调字号、卡片宽度、边距、透明度、对齐方式及二维码显示样式。
+3. 如需开启 4 位防误投验证码、设置管理密码、选择多人投屏秩序，或把当前配置克隆到其他房间，均可在同一网页中一键完成。
+
+### 第三步：macOS 电脑投屏
+
+1. 在 Mac 上打开 **QuickScreen**，无论是通过**主窗口**还是点击屏幕**顶部菜单栏图标**都可以完成全部操作。
+2. 在设备列表中点击目标电视，确认投屏模式（**镜像屏幕** / **作为扩展副屏** / **共享单个应用窗口**）后，点击明确的连接按钮即可开始投屏。
+   - 若因跨网段未自动搜到电视，直接输入电视屏幕上的 **6 位快连码** 或 **IP 地址** 连接即可。
+   - 常用电视可点击星标收藏，方便下次快速连接。
+3. 投屏过程中，可随时在客户端里无缝切换三种模式、调整镜像比例（原屏比例 / 适配 16:9）、切换副屏清晰度或控制声音由电视还是电脑播放。
+
+### 第四步：iPhone / iPad 直接投屏
+
+1. 确保 iPhone / iPad 与电视处于同一局域网下，无需安装任何软件。
+2. **镜像整个屏幕**：下拉打开「控制中心」→ 点击「屏幕镜像」→ 选择电视上显示的房间名称。
+3. **投屏视频或音乐**：在支持的视频或音乐 App 中点击投屏图标，选择对应房间名称即可；投送视频时手机锁屏也不会中断大屏播放。
+
+---
+
+## 支持设备与更多文档
+
+### 支持设备与系统要求
+
+| 设备端 | 最低系统要求 | 说明 |
 | :--- | :--- | :--- |
-| **本机自动化与模拟器端到端已验证** (Automated & Live Emulator E2E) | **PASSED** | `core/`: `cargo fmt --check`, `cargo clippy -D warnings`, **41** Rust tests (TLS 1.3 TOFU, HMAC UDP auth, `306,000B`/`306,001B` 12-bit keyframes, race-free handle registry).<br>`android-tv/`: **39** Gradle unit tests (`:tv-core` 27, `:tv-web` 7, `:app` 5), **10** `web-admin` Node tests, `:app:lintDebug` (0 errors, 0 `LeanbackUsesWifi`), headless Chrome live Ktor E2E (clear broadcast override, 2-tab sync `< 1s`, immediate WS close on password change, `>= 44×44px` touch targets at `390px`).<br>`macos/`: **73** Swift tests (incl. all 4 `testReview*` regression tests), Universal `x86_64+arm64` Developer ID signed `dist/QuickScreen-macOS-1.0.0.dmg` (`hdiutil verify` + `codesign --verify --deep --strict`).<br>**Live Android 14 TV Emulator (`emulator-5554`)**: `UxPlay` `_airplay._tcp`/`_raop._tcp` live on `:5000`, `QuickScreenCoreJNI` TLS 1.3 live on `:9870`, macOS VideoToolbox H.264 `CSD`+IDR + 48kHz PCM16 cast → `CASTING_QSD` + `LowLatencySurfaceDecoder` (`1280×720`) + `LowLatencyAudioSink` → `POST /api/v1/session/disconnect` → `IDLE` in `< 1s` (`55ms`) + TOFU reconnect. |
-| **待实体硬件验收** (Physical Hardware Acceptance) | **PENDING** | Physical ARM64/32-bit Android TVs & boxes, physical Apple Silicon / Intel Macs, and physical iPhone/iPad AirPlay acceptance remain pending prior to meeting-room pilot / public release: glass-to-glass latency (`P50 <= 25ms`, `P95 <= 35ms`), 2h A/V drift, 24h 1GB box RSS (`<= 120MB`), real iPhone mirroring/HLS/RAOP & cross-engine preemption, 3m QR scan & IR/BT remote UX, release-keystore TV APK signing & OTA upgrade, and clean-Mac notarized DMG install. Tracked in **[docs/review-v1/device-checklist.md](docs/review-v1/device-checklist.md)**. |
+| **Android 电视 / 电视盒子** | Android 7.0（API 24）及以上（兼容 Amazon Fire TV / Fire OS 6+） | 作为无线投屏接收端与待机展示大屏 |
+| **macOS 电脑** | macOS 14.2 及以上 | 支持镜像屏幕、免驱扩展副屏与单应用窗口隐私共享 |
+| **iPhone / iPad** | iOS 14 / iPadOS 14 及以上 | 免安装 App，使用系统自带屏幕镜像与音视频投屏 |
+| **Windows 电脑** | Windows 10 / Windows 11 | **规划中**（后续版本提供） |
 
----
+### 更多文档与开源协议
 
-## Architecture & Repository Layout
-
-```text
-quickscreen/
-├── core/               # Rust cross-platform protocol core (quickscreen-core, MIT OR Apache-2.0)
-│   ├── crates/quickscreen-core/
-│   └── include/quickscreen_core.h   # C-ABI header for Swift & Android JNI
-├── android-tv/         # Android TV / TV Box app + Ktor Web Admin + H5 SPA (GPL-3.0-or-later)
-│   ├── tv-core/        # Config schema, Quick-Connect Code, CastSessionCoordinator, .qsbackup.zip, APK validator
-│   ├── tv-web/         # Embedded Ktor CIO HTTP & WebSocket server
-│   ├── web-admin/      # Responsive Mobile Web Admin H5 SPA + Node tests
-│   └── app/            # Jetpack Compose TV UI, MediaCodec, AudioTrack, ExoPlayer, CMake/JNI
-├── macos/              # Native macOS 14.2+ Swift 6 client (MIT OR Apache-2.0)
-│   ├── Sources/QuickScreenKit/      # QuickConnectResolver, Bonjour registry, CastController (15s grace)
-│   ├── Sources/QuickScreenSystem/   # CGVirtualDisplay, ScreenCaptureKit+VideoToolbox, CATapDescription
-│   ├── Sources/CoreBridge/          # Swift <-> Rust quickscreen-core FFI + wire protocol
-│   └── Sources/QuickScreenApp/      # Main Window (760x520pt) + MenuBarExtra Popover
-├── docs/               # Full product, architecture, protocol/API, and roadmap specs
-├── prototype/          # Interactive standalone HTML multi-device design prototype
-└── scripts/
-    ├── verify-phase1.sh             # Full Phase 1 build, test, and cross-platform E2E audit script
-    └── e2e-interop.sh               # Live localhost socket/FFI/JNI cross-platform interop checks
-```
-
-### Default Network Ports
-
-| Service | Protocol / Port | Notes |
-| :--- | :--- | :--- |
-| `QuickScreen Direct` Control & TCP Media Fallback | TCP `9870` | Unified `[0x24][channel:u8][len:u32 BE][payload]` framing |
-| `QuickScreen Direct` Low-Latency Media | UDP `9871` | 16-byte Big-Endian `0xA1` header, `<= 1200B` MTU, NACK + `FORCE_IDR` |
-| Android TV Embedded Mobile Web Admin | HTTP/WS `9980` | QR-code scan SPA + `/api/v1/*` + `/ws/v1/events` |
-| Service Discovery | mDNS `_quickscreen._tcp.local.` | Dynamic room-name re-advertisement synced with AirPlay |
-
----
-
-## Dual-Layer Open-Source Licensing
-
-To remain fully compliant with `UxPlay`'s GPLv3 license on Android TV while keeping the shared protocol core and desktop clients permissively licensed:
-
-| Directory | License | License File(s) |
-| :--- | :--- | :--- |
-| `core/` (`quickscreen-core`) | `MIT OR Apache-2.0` | [LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE) |
-| `macos/` | `MIT OR Apache-2.0` | [LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE) |
-| `windows/` (Phase 2) | `MIT OR Apache-2.0` | [LICENSE-MIT](LICENSE-MIT), [LICENSE-APACHE](LICENSE-APACHE) |
-| `android-tv/` | `GPL-3.0-or-later` | [android-tv/LICENSE-GPL3](android-tv/LICENSE-GPL3) |
-
----
-
-## Quick Verification & Build Commands
-
-Run the complete Phase 1 verification suite (Rust core, Android TV JVM/Ktor + Web Admin SPA, macOS SwiftPM + Xcode, and live cross-platform E2E interoperability):
-
-```bash
-./scripts/verify-phase1.sh
-```
-
-Or run individual platform suites:
-
-```bash
-# 1. Rust shared core (unit + integration + FFI tests & release staticlib/dylib)
-cd core && cargo test --workspace && cargo build --workspace --release
-
-# 2. Android TV core, Ktor CIO Web/WebSocket server & Web Admin SPA
-cd android-tv && ./gradlew test
-cd android-tv/web-admin && npm test
-# (Set ANDROID_HOME or android-tv/local.properties to include the :app Android TV APK module)
-
-# 3. macOS Swift 6 app (links directly against core/target/release/libquickscreen_core.a)
-cd macos && swift test && swift build
-cd macos && xcodebuild -project QuickScreen.xcodeproj -scheme QuickScreen -configuration Debug -destination "platform=macOS" CODE_SIGNING_ALLOWED=NO build
-```
-
----
-
-## Documentation
-
-- **[docs/PRD.md](docs/PRD.md)** — **Formal Chinese Product Requirements Document (PRD v1.1)**: complete requirements (`FR-TV` / `FR-WEB` / `FR-MAC` / `FR-WIN` / `FR-IOS`), acceptance criteria, UX typography & app-window privacy isolation specs, exception matrix, NFRs, and milestone delivery status
-- [docs/README.md](docs/README.md) — Platform matrix, license boundaries, and all 21 Architecture Decision Records (ADRs)
-- [docs/01-product-and-ux-spec.md](docs/01-product-and-ux-spec.md) — Product & UX specification
-- [docs/02-system-architecture.md](docs/02-system-architecture.md) — Three-platform system architecture
-- [docs/03-protocol-and-api-spec.md](docs/03-protocol-and-api-spec.md) — Wire protocol, 6-char Quick-Connect Code algorithm, Web/WebSocket API & JSON Schema v1
-- [docs/04-roadmap-and-build-plan.md](docs/04-roadmap-and-build-plan.md) — Monorepo build pipeline & milestone roadmap
+- [产品需求文档 (PRD)](docs/PRD.md) — 完整产品规格与功能说明
+- [系统架构与技术方案](docs/02-system-architecture.md) — 面向开发者的架构设计文档
+- [文档总览](docs/README.md) — 项目全部文档与设计记录索引
+- **开源协议**：桌面端与核心部分采用 [LICENSE-MIT](LICENSE-MIT) / [LICENSE-APACHE](LICENSE-APACHE) 双许可，Android 电视端采用 [android-tv/LICENSE-GPL3](android-tv/LICENSE-GPL3) 许可。

@@ -196,6 +196,7 @@ raop_rtp_mirror_thread(void *arg)
     bool logger_debug_data = (logger_get_level(raop_rtp_mirror->logger) >= LOGGER_DEBUG_DATA);
     bool h265_video = false;
     video_codec_t codec = VIDEO_CODEC_UNKNOWN;
+    unsigned short last_width_source = 0, last_height_source = 0;
     const char h264[] = "h264";
     const char h265[] = "h265";
     bool unsupported_codec = false;
@@ -263,6 +264,9 @@ raop_rtp_mirror_thread(void *arg)
                            "raop_rtp_mirror could not set stream socket timeout %d %s", sock_err, SOCKET_ERROR_STRING(sock_err));
                 break;
             }
+
+            int rcvbuf = 2 * 1024 * 1024;
+            setsockopt(stream_fd, SOL_SOCKET, SO_RCVBUF, CAST &rcvbuf, sizeof(rcvbuf));
 
             int option = 1;
             if (setsockopt(stream_fd, SOL_SOCKET, SO_KEEPALIVE, CAST &option, sizeof(option)) < 0) {
@@ -537,9 +541,12 @@ raop_rtp_mirror_thread(void *arg)
                     nalu_size += nc_len;
                 }
                 if (nalu_size != payload_size) valid_data = false;
-                if(!valid_data) {
-                    logger_log(raop_rtp_mirror->logger, LOGGER_DEBUG, "nalu marked as invalid");
-                    payload_out[0] = 1; /* mark video data as invalid h264 (failed decryption) */
+                if (!valid_data) {
+                    logger_log(raop_rtp_mirror->logger, LOGGER_WARNING,
+                               "raop_rtp_mirror: dropping invalid video NALU packet (size=%d)", payload_size);
+                    free(payload_out);
+                    sps_pps_len = 0;
+                    break;
                 }
 
 		
@@ -633,11 +640,15 @@ raop_rtp_mirror_thread(void *arg)
                 }
                 if (!memcmp(payload + 4, hvc1, 4)) {
                     /* hvc1 HECV detected */
+                    unsigned short src_w = (unsigned short) width_source;
+                    unsigned short src_h = (unsigned short) height_source;
                     if (codec == VIDEO_CODEC_UNKNOWN) {
                         codec = VIDEO_CODEC_H265;
                         h265_video = true;
+                        last_width_source = src_w;
+                        last_height_source = src_h;
                         if (raop_rtp_mirror->callbacks.video_set_codec_and_size(raop_rtp_mirror->callbacks.cls, codec,
-                                                                                (unsigned short) width_source, (unsigned short) height_source,
+                                                                                src_w, src_h,
                                                                                 (unsigned short) x_offset, (unsigned short) y_offset,
                                                                                 (unsigned short) width, (unsigned short) height)  < 0) {
                             logger_log(raop_rtp_mirror->logger, LOGGER_ERR, "failed to set video codec as H265 ");
@@ -650,6 +661,18 @@ raop_rtp_mirror_thread(void *arg)
                         /* drop connection */
                         conn_reset = true;
                         break;
+                    } else if (src_w != last_width_source || src_h != last_height_source) {
+                        last_width_source = src_w;
+                        last_height_source = src_h;
+                        if (raop_rtp_mirror->callbacks.video_set_codec_and_size(raop_rtp_mirror->callbacks.cls, codec,
+                                                                                src_w, src_h,
+                                                                                (unsigned short) x_offset, (unsigned short) y_offset,
+                                                                                (unsigned short) width, (unsigned short) height)  < 0) {
+                            logger_log(raop_rtp_mirror->logger, LOGGER_ERR, "failed to update H265 video size ");
+                            /* drop connection */
+                            conn_reset = true;
+                            break;
+                        }
                     }
                     unsigned char vps_start_code[] = { 0xa0, 0x00, 0x01, 0x00 };
                     unsigned char sps_start_code[] = { 0xa1, 0x00, 0x01, 0x00 };
@@ -745,11 +768,15 @@ raop_rtp_mirror_thread(void *arg)
 			   
                     memcpy(ptr, pps, pps_size);
                 } else {
+                    unsigned short src_w = (unsigned short) width_source;
+                    unsigned short src_h = (unsigned short) height_source;
                     if (codec == VIDEO_CODEC_UNKNOWN) {
                         codec = VIDEO_CODEC_H264;
                         h265_video = false;
+                        last_width_source = src_w;
+                        last_height_source = src_h;
                         if (raop_rtp_mirror->callbacks.video_set_codec_and_size(raop_rtp_mirror->callbacks.cls, codec,
-                                                                                (unsigned short) width_source, (unsigned short) height_source,
+                                                                                src_w, src_h,
                                                                                 (unsigned short) x_offset, (unsigned short) y_offset,
                                                                                 (unsigned short) width, (unsigned short) height)  < 0) {
                             logger_log(raop_rtp_mirror->logger, LOGGER_ERR, "failed to set video codec as H264 ");
@@ -762,6 +789,18 @@ raop_rtp_mirror_thread(void *arg)
                         /* drop connection */
                         conn_reset = true;
                         break;
+                    } else if (src_w != last_width_source || src_h != last_height_source) {
+                        last_width_source = src_w;
+                        last_height_source = src_h;
+                        if (raop_rtp_mirror->callbacks.video_set_codec_and_size(raop_rtp_mirror->callbacks.cls, codec,
+                                                                                src_w, src_h,
+                                                                                (unsigned short) x_offset, (unsigned short) y_offset,
+                                                                                (unsigned short) width, (unsigned short) height)  < 0) {
+                            logger_log(raop_rtp_mirror->logger, LOGGER_ERR, "failed to update H264 video size ");
+                            /* drop connection */
+                            conn_reset = true;
+                            break;
+                        }
                     }
                     /* sizes come from the client: both NALs must lie inside the payload */
                     if (payload_size < 11) {

@@ -12,8 +12,12 @@ public final class AppContainer {
     public let certStore: TrustedDeviceCertStore
     public let sessionClock: SessionMediaClock
     public let castController: CastController
+    public let intentCoordinator: ConnectIntentCoordinator
 
-    public var selectedDeviceID: String?
+    public var selectedDeviceID: String? {
+        get { intentCoordinator.selectedDeviceID }
+        set { intentCoordinator.selectedDeviceID = newValue }
+    }
     public var showQuickConnectSheet: Bool = false
     public var showWindowPickerSheet: Bool = false
     public var autoStartCastAfterWindowSelection: Bool = false
@@ -36,8 +40,8 @@ public final class AppContainer {
         let certs = TrustedDeviceCertStore()
         self.sessionClock = clock
         self.certStore = certs
-        self.discovery = DeviceDiscoveryRegistry()
-        self.castController = CastController(
+        let discoveryRegistry = DeviceDiscoveryRegistry()
+        let controller = CastController(
             virtualDisplay: VirtualDisplayManager(),
             screenCapturer: ScreenCaptureEngine(sessionClock: clock),
             audioCapturer: SystemAudioTapEngine(sessionClock: clock),
@@ -46,6 +50,15 @@ public final class AppContainer {
             physicalDisplaysProvider: { PhysicalDisplayEnumerator.activeDisplays() },
             shareableWindowsProvider: { await ShareableWindowEnumerator.activeWindows() },
             sessionClock: clock
+        )
+        self.discovery = discoveryRegistry
+        self.castController = controller
+        self.intentCoordinator = ConnectIntentCoordinator(
+            discovery: discoveryRegistry,
+            castController: controller,
+            probeBootstrap: { endpoint in
+                await Self.fetchBootstrapMetadata(for: endpoint)
+            }
         )
         self.menuBarOnlyMode = UserDefaults.standard.bool(forKey: "QuickScreen.menuBarOnlyMode")
 
@@ -69,6 +82,9 @@ public final class AppContainer {
         switchActiveSession: Bool = false
     ) {
         uiAlertMessage = nil
+        if autoStartCast {
+            intentCoordinator.advanceIntent()
+        }
         autoStartCastAfterWindowSelection = autoStartCast
         windowPickerSwitchActiveSession = switchActiveSession
         windowPickerLockedDeviceID = targetDeviceID ?? selectedDeviceID
@@ -78,21 +94,52 @@ public final class AppContainer {
         }
     }
 
+    public func connect(to device: DiscoveredDevice) async {
+        uiAlertMessage = nil
+        await intentCoordinator.connect(to: device)
+    }
+
+    public func disconnect() async {
+        await intentCoordinator.disconnect()
+    }
+
     public func connectUsingQuickCodeOrAddress(_ input: String) async {
         uiAlertMessage = nil
         do {
-            let endpoint = try QuickConnectResolver.resolve(input)
-            let device = DiscoveredDevice.manual(from: endpoint)
-            discovery.upsertManualDevice(device)
-            selectedDeviceID = device.id
-            if castController.selectedMode == .appWindow && castController.selectedWindow == nil {
-                openWindowPicker(autoStartCast: true, targetDeviceID: device.id)
-            } else {
-                await castController.connect(to: device)
+            _ = try await intentCoordinator.connectUsingQuickCodeOrAddress(input) { [weak self] device in
+                self?.openWindowPicker(autoStartCast: true, targetDeviceID: device.id)
             }
         } catch {
             uiAlertMessage = error.localizedDescription
         }
+    }
+
+    private static func fetchBootstrapMetadata(for endpoint: ResolvedEndpoint) async -> BootstrapProbeMetadata? {
+        guard let url = URL(string: "http://\(endpoint.host):9980/api/v1/bootstrap") else {
+            return nil
+        }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.connectionProxyDictionary = [:]
+        config.timeoutIntervalForRequest = 0.7
+        config.timeoutIntervalForResource = 0.7
+        config.waitsForConnectivity = false
+
+        let session = URLSession(configuration: config)
+        defer { session.invalidateAndCancel() }
+
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 0.7
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+
+        guard let (data, response) = try? await session.data(for: request),
+              let http = response as? HTTPURLResponse,
+              (200...299).contains(http.statusCode),
+              let parsed = try? JSONDecoder().decode(BootstrapProbeMetadata.self, from: data) else {
+            return nil
+        }
+
+        return parsed
     }
 
     public func refreshPermissions() {
@@ -118,7 +165,7 @@ public final class AppContainer {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                await self?.castController.handleSystemSleepOrScreenLock()
+                await self?.intentCoordinator.handleSystemSleepOrScreenLock()
             }
         }
         workspaceObservers.append(sleepObs)
@@ -129,7 +176,7 @@ public final class AppContainer {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                await self?.castController.handleSystemSleepOrScreenLock()
+                await self?.intentCoordinator.handleSystemSleepOrScreenLock()
             }
         }
         workspaceObservers.append(screenSleepObs)
@@ -140,7 +187,7 @@ public final class AppContainer {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                await self?.castController.handleSystemSleepOrScreenLock()
+                await self?.intentCoordinator.handleSystemSleepOrScreenLock()
             }
         }
     }

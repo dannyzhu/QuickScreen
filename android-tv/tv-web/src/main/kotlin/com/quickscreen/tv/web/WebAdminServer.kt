@@ -229,6 +229,8 @@ class WebAdminServer(
                             quickCode = QuickConnectCode.encodeOrNull(lanIp, activeControlPort),
                             maxWallpaperWidth = maxWallpaperWidthProvider(),
                             maxWallpaperHeight = maxWallpaperHeightProvider(),
+                            maxRes = coordinator.maxResolution(),
+                            codecCaps = coordinator.codecCapabilities(),
                             managedPairingRequired = managedRequired,
                             pairingAuthorized = pairingAuthorized,
                             pairingSession = pairingSession?.toDto(),
@@ -1072,6 +1074,7 @@ class WebAdminServer(
             cfg.wallpapers.copy(
                 fitMode = w.fitMode ?: cfg.wallpapers.fitMode,
                 intervalSec = w.intervalSec ?: cfg.wallpapers.intervalSec,
+                dynamicMotion = w.dynamicMotion ?: cfg.wallpapers.dynamicMotion,
             )
         } ?: cfg.wallpapers
 

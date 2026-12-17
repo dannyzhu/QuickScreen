@@ -73,6 +73,8 @@ data class BootstrapResponse(
     @SerialName("quick_code") val quickCode: String? = null,
     @SerialName("max_wallpaper_width") val maxWallpaperWidth: Int = 3840,
     @SerialName("max_wallpaper_height") val maxWallpaperHeight: Int = 2160,
+    @SerialName("max_res") val maxRes: String = "1920x1080@60",
+    @SerialName("codec_caps") val codecCaps: String = "",
     @SerialName("managed_pairing_required") val managedPairingRequired: Boolean = false,
     @SerialName("pairing_authorized") val pairingAuthorized: Boolean = true,
     @SerialName("pairing_session") val pairingSession: PairingSessionDto? = null,
@@ -148,6 +150,7 @@ data class DisplayPatch(
 data class WallpapersPatch(
     @SerialName("fit_mode") val fitMode: String? = null,
     @SerialName("interval_sec") val intervalSec: Int? = null,
+    @SerialName("dynamic_motion") val dynamicMotion: Boolean? = null,
 )
 
 @Serializable

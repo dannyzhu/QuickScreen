@@ -1,5 +1,13 @@
 package com.quickscreen.tv.ui
 
+import android.graphics.BitmapFactory
+import android.media.ExifInterface
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -13,6 +21,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -27,10 +36,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -39,12 +51,17 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import coil.size.Precision
 import com.quickscreen.tv.coordinator.CastState
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.FileInputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.cos
 
 internal data class StandbyShiftOffsets(
     val wallpaper: PixelShiftOffset = PixelShiftOffset(),
@@ -61,6 +78,239 @@ internal fun resolveStandbyShiftOffsets(
 
 internal fun buildMediaFileCacheKey(file: File): String =
     "${file.absolutePath}:${file.lastModified()}:${file.length()}"
+
+internal enum class WallpaperMotionAxis {
+    STATIC,
+    PAN_VERTICAL,
+    PAN_HORIZONTAL,
+    ZOOM_BREATHE,
+}
+
+internal data class WallpaperMotionFrame(
+    val axis: WallpaperMotionAxis,
+    val surfaceWidthPx: Float,
+    val surfaceHeightPx: Float,
+    val scale: Float,
+    val translationXPx: Float,
+    val translationYPx: Float,
+)
+
+internal data class ImageQuadBounds(
+    val left: Float,
+    val top: Float,
+    val right: Float,
+    val bottom: Float,
+)
+
+internal fun computeContainRenderedImageBounds(
+    viewportWidthPx: Float,
+    viewportHeightPx: Float,
+    imageWidthPx: Int,
+    imageHeightPx: Int,
+    frame: WallpaperMotionFrame,
+): ImageQuadBounds {
+    val safeW = viewportWidthPx.coerceAtLeast(0f)
+    val safeH = viewportHeightPx.coerceAtLeast(0f)
+    if (safeW <= 0f || safeH <= 0f || imageWidthPx <= 0 || imageHeightPx <= 0) {
+        return ImageQuadBounds(0f, 0f, safeW, safeH)
+    }
+    val fitScale = minOf(safeW / imageWidthPx.toFloat(), safeH / imageHeightPx.toFloat())
+    val fittedW = imageWidthPx * fitScale
+    val fittedH = imageHeightPx * fitScale
+    val scaledW = fittedW * frame.scale
+    val scaledH = fittedH * frame.scale
+    val centerX = safeW / 2f + frame.translationXPx
+    val centerY = safeH / 2f + frame.translationYPx
+    return ImageQuadBounds(
+        left = centerX - scaledW / 2f,
+        top = centerY - scaledH / 2f,
+        right = centerX + scaledW / 2f,
+        bottom = centerY + scaledH / 2f,
+    )
+}
+
+internal fun classifyWallpaperMotionAxis(
+    dynamicMotionEnabled: Boolean,
+    viewportWidthPx: Float,
+    viewportHeightPx: Float,
+    imageWidthPx: Int,
+    imageHeightPx: Int,
+    aspectTolerance: Float = 0.06f,
+): WallpaperMotionAxis {
+    if (!dynamicMotionEnabled) return WallpaperMotionAxis.STATIC
+    if (viewportWidthPx <= 0f || viewportHeightPx <= 0f || imageWidthPx <= 0 || imageHeightPx <= 0) {
+        return WallpaperMotionAxis.ZOOM_BREATHE
+    }
+    val viewportAspect = viewportWidthPx / viewportHeightPx
+    val imageAspect = imageWidthPx.toFloat() / imageHeightPx.toFloat()
+    val ratio = imageAspect / viewportAspect
+    return when {
+        ratio < 1f - aspectTolerance -> WallpaperMotionAxis.PAN_VERTICAL
+        ratio > 1f + aspectTolerance -> WallpaperMotionAxis.PAN_HORIZONTAL
+        else -> WallpaperMotionAxis.ZOOM_BREATHE
+    }
+}
+
+internal fun computeWallpaperMotionFrame(
+    dynamicMotionEnabled: Boolean,
+    fitMode: String,
+    viewportWidthPx: Float,
+    viewportHeightPx: Float,
+    imageWidthPx: Int,
+    imageHeightPx: Int,
+    phase: Float,
+    invertDirection: Boolean = false,
+    aspectTolerance: Float = 0.06f,
+): WallpaperMotionFrame {
+    val axis = classifyWallpaperMotionAxis(
+        dynamicMotionEnabled = dynamicMotionEnabled,
+        viewportWidthPx = viewportWidthPx,
+        viewportHeightPx = viewportHeightPx,
+        imageWidthPx = imageWidthPx,
+        imageHeightPx = imageHeightPx,
+        aspectTolerance = aspectTolerance,
+    )
+    val p = phase.coerceIn(0f, 1f)
+    val ep = if (invertDirection) 1f - p else p
+    val signedWave = (-cos(Math.PI * ep)).toFloat()
+    val zoomProgress = (0.5 * (1.0 - cos(Math.PI * ep))).toFloat()
+
+    val isContain = fitMode == "contain"
+    val safeViewportW = viewportWidthPx.coerceAtLeast(0f)
+    val safeViewportH = viewportHeightPx.coerceAtLeast(0f)
+    val surfaceW: Float
+    val surfaceH: Float
+    if (!isContain && imageWidthPx > 0 && imageHeightPx > 0 && safeViewportW > 0f && safeViewportH > 0f) {
+        val coverScale = maxOf(safeViewportW / imageWidthPx.toFloat(), safeViewportH / imageHeightPx.toFloat())
+        surfaceW = imageWidthPx * coverScale
+        surfaceH = imageHeightPx * coverScale
+    } else {
+        surfaceW = safeViewportW
+        surfaceH = safeViewportH
+    }
+
+    val scale: Float
+    val tx: Float
+    val ty: Float
+    if (isContain) {
+        if (
+            imageWidthPx <= 0 ||
+            imageHeightPx <= 0 ||
+            safeViewportW <= 0f ||
+            safeViewportH <= 0f ||
+            axis == WallpaperMotionAxis.STATIC
+        ) {
+            scale = 1f
+            tx = 0f
+            ty = 0f
+        } else {
+            val fitScale = minOf(safeViewportW / imageWidthPx.toFloat(), safeViewportH / imageHeightPx.toFloat())
+            val fittedW = imageWidthPx * fitScale
+            val fittedH = imageHeightPx * fitScale
+            when (axis) {
+                WallpaperMotionAxis.PAN_VERTICAL -> {
+                    scale = 0.94f
+                    val maxSafeTy = maxOf(0f, (safeViewportH - fittedH * scale) / 2f)
+                    tx = 0f
+                    ty = signedWave * (maxSafeTy * 0.92f)
+                }
+                WallpaperMotionAxis.PAN_HORIZONTAL -> {
+                    scale = 0.94f
+                    val maxSafeTx = maxOf(0f, (safeViewportW - fittedW * scale) / 2f)
+                    tx = signedWave * (maxSafeTx * 0.92f)
+                    ty = 0f
+                }
+                WallpaperMotionAxis.ZOOM_BREATHE -> {
+                    scale = 1.00f - 0.06f * zoomProgress
+                    tx = 0f
+                    ty = 0f
+                }
+                WallpaperMotionAxis.STATIC -> {
+                    scale = 1f
+                    tx = 0f
+                    ty = 0f
+                }
+            }
+        }
+    } else {
+        when (axis) {
+            WallpaperMotionAxis.STATIC -> {
+                scale = 1f
+                tx = 0f
+                ty = 0f
+            }
+            WallpaperMotionAxis.PAN_VERTICAL -> {
+                scale = 1.04f
+                val maxSafeTy = maxOf(0f, (surfaceH * scale - safeViewportH) / 2f)
+                val ampTy = minOf(maxSafeTy * 0.94f, safeViewportH * 0.42f)
+                tx = 0f
+                ty = signedWave * ampTy
+            }
+            WallpaperMotionAxis.PAN_HORIZONTAL -> {
+                scale = 1.04f
+                val maxSafeTx = maxOf(0f, (surfaceW * scale - safeViewportW) / 2f)
+                val ampTx = minOf(maxSafeTx * 0.94f, safeViewportW * 0.42f)
+                tx = signedWave * ampTx
+                ty = 0f
+            }
+            WallpaperMotionAxis.ZOOM_BREATHE -> {
+                scale = 1.00f + 0.12f * zoomProgress
+                tx = 0f
+                ty = 0f
+            }
+        }
+    }
+
+    return WallpaperMotionFrame(
+        axis = axis,
+        surfaceWidthPx = surfaceW,
+        surfaceHeightPx = surfaceH,
+        scale = scale,
+        translationXPx = tx,
+        translationYPx = ty,
+    )
+}
+
+internal fun isJpegHeader(file: File): Boolean = runCatching {
+    FileInputStream(file).use { input ->
+        input.read() == 0xFF && input.read() == 0xD8 && input.read() == 0xFF
+    }
+}.getOrDefault(false)
+
+private fun decodeRawImageBounds(file: File): Pair<Int, Int>? {
+    val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeFile(file.absolutePath, opts)
+    val rawW = opts.outWidth
+    val rawH = opts.outHeight
+    return if (rawW > 0 && rawH > 0) rawW to rawH else null
+}
+
+internal fun decodeOrientedImageBounds(
+    file: File,
+    boundsReader: (File) -> Pair<Int, Int>? = ::decodeRawImageBounds,
+    exifOrientationReader: (File) -> Int = { f ->
+        ExifInterface(f.absolutePath).getAttributeInt(
+            ExifInterface.TAG_ORIENTATION,
+            ExifInterface.ORIENTATION_NORMAL,
+        )
+    },
+): Pair<Int, Int>? = runCatching {
+    val (rawW, rawH) = boundsReader(file) ?: return@runCatching null
+    if (rawW <= 0 || rawH <= 0) return@runCatching null
+    val orientation = if (isJpegHeader(file)) {
+        runCatching { exifOrientationReader(file) }.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+    } else {
+        ExifInterface.ORIENTATION_NORMAL
+    }
+    when (orientation) {
+        ExifInterface.ORIENTATION_ROTATE_90,
+        ExifInterface.ORIENTATION_ROTATE_270,
+        ExifInterface.ORIENTATION_TRANSPOSE,
+        ExifInterface.ORIENTATION_TRANSVERSE,
+        -> rawH to rawW
+        else -> rawW to rawH
+    }
+}.getOrNull()
 
 @Composable
 fun StandbyScreen(
@@ -134,6 +384,7 @@ fun StandbyScreen(
                     wallpaperFile = currentWallpaper?.file,
                     fitMode = cfg.wallpapers.fitMode,
                     mediaDir = mediaDir,
+                    dynamicMotion = cfg.wallpapers.dynamicMotion,
                     modifier = Modifier.fillMaxSize(),
                 )
                 Box(
@@ -238,6 +489,7 @@ fun StandbyScreen(
                             wallpaperFile = currentWallpaper?.file,
                             fitMode = cfg.wallpapers.fitMode,
                             mediaDir = mediaDir,
+                            dynamicMotion = cfg.wallpapers.dynamicMotion,
                             modifier = Modifier
                                 .weight(leftFraction)
                                 .fillMaxHeight()
@@ -344,7 +596,7 @@ private fun BrandInfoPanel(
         val rawTimeH = style.timeFontSizeSp * 1.25f + if (cfg.display.showDate) style.dateFontSizeSp * 1.5f else 0f
         val rawRoomH = style.roomFontSizeSp * if (narrowPanel) 2.5f else 1.45f
         val rawNoticeH = if (cfg.display.welcomeNotice.isNotBlank()) 44f else 0f
-        val reservedFooterH = 136f // 2-line connect code/IP + PIN + version + breathing room
+        val reservedFooterH = 158f // 2-line connect code/IP + PIN + display/network + version + breathing room
         val estimatedTotal = rawLogoH + rawTitleH + rawTimeH + rawRoomH + rawNoticeH + reservedFooterH
 
         val compactFactor = if (estimatedTotal > availH - 36f) {
@@ -621,7 +873,23 @@ private fun BrandInfoPanel(
 
             Spacer(modifier = Modifier.weight(1f))
 
-            // 6. Subtle Software Version & real engine readiness summary pinned to bottom
+            // 6. Subtle Display/Network & Software Version summary pinned to bottom
+            Text(
+                text = uiState.displayAndNetworkSummary,
+                color = secondaryText.copy(alpha = 0.86f),
+                style = TextStyle(
+                    fontSize = 12.sp,
+                    lineHeight = 16.sp,
+                    fontWeight = FontWeight.Medium,
+                    fontFeatureSettings = "tnum",
+                    textAlign = textAlign,
+                ),
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 3.dp),
+            )
             val engineTag = buildString {
                 append("QuickScreen v${uiState.appVersion}")
                 if (uiState.airplayAvailability.listening) append(" · AirPlay")
@@ -646,38 +914,144 @@ private fun WallpaperSurface(
     wallpaperFile: String?,
     fitMode: String,
     mediaDir: File,
+    dynamicMotion: Boolean = true,
     modifier: Modifier = Modifier,
 ) {
-    val scale = if (fitMode == "contain") ContentScale.Fit else ContentScale.Crop
+    val contentScale = if (fitMode == "contain") ContentScale.Fit else ContentScale.Crop
     val localFile = wallpaperFile
         ?.takeUnless { it.startsWith("builtin://") }
         ?.let { File(mediaDir, it.removePrefix("media/")) }
         ?.takeIf { it.isFile }
 
-    if (localFile != null) {
-        val context = LocalContext.current
-        val wpCacheKey = buildMediaFileCacheKey(localFile)
-        val wpRequest = remember(context, wpCacheKey) {
-            ImageRequest.Builder(context)
-                .data(localFile)
-                .memoryCacheKey(wpCacheKey)
-                .diskCacheKey(wpCacheKey)
-                .build()
-        }
-        AsyncImage(
-            model = wpRequest,
-            contentDescription = "待机壁纸",
-            contentScale = scale,
-            modifier = modifier.background(Color.Black),
+    val motionPhaseState = if (dynamicMotion) {
+        val infiniteTransition = rememberInfiniteTransition(label = "wallpaperMotion")
+        infiniteTransition.animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 18_000, easing = LinearEasing),
+                repeatMode = RepeatMode.Reverse,
+            ),
+            label = "wallpaperMotionPhase",
         )
     } else {
-        Box(
-            modifier = modifier.background(
-                Brush.linearGradient(
-                    listOf(Color(0xFF1E3A8A), Color(0xFF0F172A), Color(0xFF312E81)),
-                ),
-            ),
-        )
+        null
+    }
+
+    val invertDirection = ((wallpaperFile?.hashCode() ?: 0) and 1) != 0
+
+    BoxWithConstraints(
+        modifier = modifier
+            .clipToBounds()
+            .background(Color.Black),
+        contentAlignment = Alignment.Center,
+    ) {
+        val density = LocalDensity.current
+        val viewportWidthPx = with(density) { maxWidth.toPx() }
+        val viewportHeightPx = with(density) { maxHeight.toPx() }
+
+        if (localFile != null) {
+            val context = LocalContext.current
+            val wpCacheKey = buildMediaFileCacheKey(localFile)
+            var headerBounds by remember(wpCacheKey) { mutableStateOf<Pair<Int, Int>?>(null) }
+            LaunchedEffect(wpCacheKey) {
+                headerBounds = withContext(Dispatchers.IO) { decodeOrientedImageBounds(localFile) }
+            }
+            var loadedBounds by remember(wpCacheKey) { mutableStateOf<Pair<Int, Int>?>(null) }
+            val imageBounds = headerBounds ?: loadedBounds
+            val imgW = imageBounds?.first ?: 0
+            val imgH = imageBounds?.second ?: 0
+
+            val baseFrame = computeWallpaperMotionFrame(
+                dynamicMotionEnabled = dynamicMotion,
+                fitMode = fitMode,
+                viewportWidthPx = viewportWidthPx,
+                viewportHeightPx = viewportHeightPx,
+                imageWidthPx = imgW,
+                imageHeightPx = imgH,
+                phase = 0f,
+            )
+            val surfaceModifier = if (baseFrame.surfaceWidthPx > 0f && baseFrame.surfaceHeightPx > 0f) {
+                val surfaceWidthDp = with(density) { baseFrame.surfaceWidthPx.toDp() }
+                val surfaceHeightDp = with(density) { baseFrame.surfaceHeightPx.toDp() }
+                Modifier.requiredSize(surfaceWidthDp, surfaceHeightDp)
+            } else {
+                Modifier.fillMaxSize()
+            }
+
+            val wpRequest = remember(context, wpCacheKey) {
+                ImageRequest.Builder(context)
+                    .data(localFile)
+                    .size(2560, 2560)
+                    .precision(Precision.INEXACT)
+                    .memoryCacheKey(wpCacheKey)
+                    .diskCacheKey(wpCacheKey)
+                    .build()
+            }
+            AsyncImage(
+                model = wpRequest,
+                contentDescription = "待机壁纸",
+                contentScale = contentScale,
+                onSuccess = { state ->
+                    if (headerBounds == null) {
+                        val drawable = state.result.drawable
+                        if (drawable.intrinsicWidth > 0 && drawable.intrinsicHeight > 0) {
+                            loadedBounds = drawable.intrinsicWidth to drawable.intrinsicHeight
+                        }
+                    }
+                },
+                modifier = surfaceModifier.graphicsLayer {
+                    val phase = motionPhaseState?.value ?: 0f
+                    val frame = computeWallpaperMotionFrame(
+                        dynamicMotionEnabled = dynamicMotion,
+                        fitMode = fitMode,
+                        viewportWidthPx = viewportWidthPx,
+                        viewportHeightPx = viewportHeightPx,
+                        imageWidthPx = imgW,
+                        imageHeightPx = imgH,
+                        phase = phase,
+                        invertDirection = invertDirection,
+                    )
+                    scaleX = frame.scale
+                    scaleY = frame.scale
+                    translationX = frame.translationXPx
+                    translationY = frame.translationYPx
+                },
+            )
+        } else {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        if (dynamicMotion) {
+                            val phase = motionPhaseState?.value ?: 0f
+                            val frame = computeWallpaperMotionFrame(
+                                dynamicMotionEnabled = true,
+                                fitMode = fitMode,
+                                viewportWidthPx = viewportWidthPx,
+                                viewportHeightPx = viewportHeightPx,
+                                imageWidthPx = 0,
+                                imageHeightPx = 0,
+                                phase = phase,
+                            )
+                            scaleX = frame.scale
+                            scaleY = frame.scale
+                            translationX = frame.translationXPx
+                            translationY = frame.translationYPx
+                        } else {
+                            scaleX = 1f
+                            scaleY = 1f
+                            translationX = 0f
+                            translationY = 0f
+                        }
+                    }
+                    .background(
+                        Brush.linearGradient(
+                            listOf(Color(0xFF1E3A8A), Color(0xFF0F172A), Color(0xFF312E81)),
+                        ),
+                    ),
+            )
+        }
     }
 }
 

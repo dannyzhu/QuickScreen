@@ -41,6 +41,7 @@ class QuickScreenConfigRepositoryTest {
         assertEquals(78, loaded.display.panelBgOpacityPct)
         assertEquals(84, loaded.display.qrSizeDp)
         assertTrue(loaded.display.qrShowText)
+        assertTrue(loaded.wallpapers.dynamicMotion)
         assertEquals("last_wins", loaded.security.preemptionPolicy)
         assertEquals(9980, loaded.system.webPort)
         assertEquals(9870, loaded.system.controlPort)
@@ -64,6 +65,7 @@ class QuickScreenConfigRepositoryTest {
         assertEquals(78, root["display"]!!.jsonObject["panel_bg_opacity_pct"]!!.jsonPrimitive.int)
         assertEquals(84, root["display"]!!.jsonObject["qr_size_dp"]!!.jsonPrimitive.int)
         assertTrue(root["display"]!!.jsonObject["qr_show_text"]!!.jsonPrimitive.boolean)
+        assertTrue(root["wallpapers"]!!.jsonObject["dynamic_motion"]!!.jsonPrimitive.boolean)
     }
 
     @Test
@@ -374,5 +376,40 @@ class QuickScreenConfigRepositoryTest {
         val inRange = DisplayConfig(qrSizeDp = 120, qrShowText = false).clamped()
         assertEquals(120, inRange.qrSizeDp)
         assertFalse(inRange.qrShowText)
+    }
+
+    @Test
+    fun `defaults dynamic_motion to true for legacy config and persists false cleanly`(@TempDir tempDir: Path) {
+        val configPath = tempDir.resolve("legacy-wallpaper-motion.json")
+        Files.writeString(
+            configPath,
+            """
+            {
+              "schema_version": 1,
+              "device_id": "qs-legacymotion",
+              "wallpapers": {
+                "fit_mode": "cover",
+                "interval_sec": 15,
+                "items": []
+              }
+            }
+            """.trimIndent(),
+        )
+
+        val repo = QuickScreenConfigRepository(configPath)
+        val legacyLoaded = repo.loadOrCreate()
+        assertTrue(legacyLoaded.wallpapers.dynamicMotion)
+
+        val disabled = repo.update { cfg ->
+            cfg.copy(wallpapers = cfg.wallpapers.copy(dynamicMotion = false))
+        }
+        assertFalse(disabled.wallpapers.dynamicMotion)
+
+        val rawJson = Files.readString(configPath)
+        val root = Json.parseToJsonElement(rawJson).jsonObject
+        assertFalse(root["wallpapers"]!!.jsonObject["dynamic_motion"]!!.jsonPrimitive.boolean)
+
+        val reloaded = QuickScreenConfigRepository(configPath).loadOrCreate()
+        assertFalse(reloaded.wallpapers.dynamicMotion)
     }
 }

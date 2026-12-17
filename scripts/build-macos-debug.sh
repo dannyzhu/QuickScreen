@@ -6,8 +6,12 @@ CORE_DIR="$ROOT_DIR/core"
 MACOS_DIR="$ROOT_DIR/macos"
 DIST_DIR="$ROOT_DIR/dist"
 
-VERSION="${VERSION:-1.0.0}"
+BUMP_SCRIPT="$ROOT_DIR/scripts/bump-version.sh"
+
+EXPLICIT_VERSION="${VERSION:-}"
+NO_BUMP="${QUICKSCREEN_NO_BUMP:-0}"
 SIGN_IDENTITY="${SIGN_IDENTITY:-Apple Development: huazhi zhu (5GSZFRQNJ7)}"
+REGEN_ICON=0
 OPEN_AFTER_BUILD=0
 
 usage() {
@@ -15,23 +19,34 @@ usage() {
 Usage: $0 [options]
 
 Build a fast, locally runnable arm64 macOS Debug QuickScreen.app (with debug
-symbols and get-task-allow entitlement) and package dist/debug/QuickScreen-macOS-${VERSION}-debug.dmg.
+symbols and get-task-allow entitlement) and package dist/debug/QuickScreen-macOS-<VERSION>-debug.dmg.
 
 Options:
-  --version <ver>     Version string for debug DMG filename (default: ${VERSION})
+  --version <ver>     Explicit version string (sets VERSION instead of auto-bumping)
+  --no-bump           Reuse current VERSION without auto-incrementing (or set QUICKSCREEN_NO_BUMP=1)
+  --regen-icon        Force regeneration of macos/Resources/QuickScreenIcon.icns
   --open              Launch dist/debug/QuickScreen.app after building and verifying
   -h, --help          Show this help
 
 Environment variables:
   SIGN_IDENTITY       Code signing identity (default: "${SIGN_IDENTITY}"; falls back to ad-hoc "-")
+  QUICKSCREEN_NO_BUMP Set to 1 to reuse current VERSION without incrementing
 EOF
 }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --version)
-      VERSION="$2"
+      EXPLICIT_VERSION="$2"
       shift 2
+      ;;
+    --no-bump)
+      NO_BUMP=1
+      shift
+      ;;
+    --regen-icon)
+      REGEN_ICON=1
+      shift
       ;;
     --open)
       OPEN_AFTER_BUILD=1
@@ -73,15 +88,36 @@ XCODEPROJ="$MACOS_DIR/QuickScreen.xcodeproj"
 
 [[ -f "$CORE_LIB" ]] || fail "Missing Rust static library at $CORE_LIB. Build core first."
 [[ -f "$ENTITLEMENTS" ]] || fail "Missing debug entitlements at $ENTITLEMENTS."
-if [[ ! -d "$XCODEPROJ" ]]; then
-  command -v xcodegen >/dev/null 2>&1 || fail "Missing $XCODEPROJ and xcodegen is not installed."
-  log "Generating QuickScreen.xcodeproj via xcodegen"
-  (cd "$MACOS_DIR" && xcodegen generate)
-fi
 
 CORE_ARCHS="$(lipo -archs "$CORE_LIB")"
 echo "Reusing $CORE_LIB (archs: $CORE_ARCHS)"
 [[ "$CORE_ARCHS" == *"arm64"* ]] || fail "libquickscreen_core.a does not contain arm64 slice: $CORE_ARCHS"
+
+if [[ -n "$EXPLICIT_VERSION" ]]; then
+  VERSION="$("$BUMP_SCRIPT" --set "$EXPLICIT_VERSION")"
+elif [[ "$NO_BUMP" == "1" ]]; then
+  VERSION="$("$BUMP_SCRIPT" --current)"
+else
+  VERSION="$("$BUMP_SCRIPT")"
+fi
+log "Build version: ${VERSION}"
+
+ICON_PATH="$MACOS_DIR/Resources/QuickScreenIcon.icns"
+ARTWORK_PATH="$MACOS_DIR/Resources/AppIconArtwork.png"
+ICON_SCRIPT="$MACOS_DIR/Scripts/generate-app-icon.swift"
+if [[ "$REGEN_ICON" -eq 1 || ! -s "$ICON_PATH" || "$ARTWORK_PATH" -nt "$ICON_PATH" || "$ICON_SCRIPT" -nt "$ICON_PATH" ]]; then
+  log "Generating native macOS QuickScreenIcon.icns"
+  ICONSET_DIR="$WORK_DIR/QuickScreenIcon.iconset"
+  swift "$ICON_SCRIPT" "$ICONSET_DIR"
+  iconutil -c icns "$ICONSET_DIR" -o "$ICON_PATH"
+fi
+
+if command -v xcodegen >/dev/null 2>&1; then
+  log "Generating QuickScreen.xcodeproj via xcodegen"
+  (cd "$MACOS_DIR" && xcodegen generate)
+elif [[ ! -d "$XCODEPROJ" ]]; then
+  fail "Missing $XCODEPROJ and xcodegen is not installed."
+fi
 
 # ---------------------------------------------------------------------------
 # 2. Build Debug QuickScreen.app (native arm64, debug symbols preserved)
@@ -110,6 +146,8 @@ mkdir -p "$BUILD_DIR"
 
 BUILT_APP="$DERIVED_DATA/Build/Products/Debug/QuickScreen.app"
 [[ -d "$BUILT_APP" ]] || fail "Built Debug app not found at $BUILT_APP"
+rm -f "$BUILT_APP/Contents/Resources/AppIcon.icns"
+touch "$BUILT_APP"
 
 # ---------------------------------------------------------------------------
 # 3. Copy built .app via ditto and clear xattrs
@@ -119,6 +157,7 @@ mkdir -p "$DEBUG_OUT_DIR"
 rm -rf "$DEBUG_APP"
 ditto "$BUILT_APP" "$DEBUG_APP"
 xattr -cr "$DEBUG_APP"
+touch "$DEBUG_APP"
 
 APP_BIN="$DEBUG_APP/Contents/MacOS/QuickScreen"
 APP_ARCHS="$(lipo -archs "$APP_BIN")"
@@ -171,7 +210,13 @@ log "Copying signed Debug app to $DIST_APP"
 rm -rf "$DIST_APP"
 ditto "$DEBUG_APP" "$DIST_APP"
 xattr -cr "$DIST_APP"
+touch "$DIST_APP"
 codesign --verify --deep --strict --verbose=2 "$DIST_APP"
+
+LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+if [[ -x "$LSREGISTER" ]]; then
+  "$LSREGISTER" -f "$DIST_APP" || true
+fi
 
 DMG_NAME="QuickScreen-macOS-${VERSION}-debug.dmg"
 DMG_PATH="$DIST_DEBUG_DIR/$DMG_NAME"

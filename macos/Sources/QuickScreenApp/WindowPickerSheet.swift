@@ -345,9 +345,9 @@ struct WindowPickerSheet: View {
                     // Strict target lock: resolve ONLY the locked device ID (or offline favorite matching it),
                     // NEVER silently connect to another TV if the chosen TV went offline!
                     if let target = container.discovery.resolveLockedDevice(id: lockedDeviceID) {
-                        await castController.connect(to: target)
+                        await container.connect(to: target)
                     } else if let fav = container.discovery.offlineFavorites.first(where: { $0.id == lockedDeviceID }) {
-                        await castController.connect(to: fav.toDiscoveredDevice())
+                        await container.connect(to: fav.toDiscoveredDevice())
                     } else {
                         container.uiAlertMessage = "原目标电视已离线，已取消窗口投屏，请重新选择目标电视。"
                     }

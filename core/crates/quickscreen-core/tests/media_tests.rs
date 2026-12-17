@@ -1,7 +1,7 @@
 use quickscreen_core::media::{
     make_nack_packet, make_probe_packet, parse_nack_packet, FrameAssembler, MediaFlags,
     MediaHeader, MediaPacketizer, PacketType, MAX_MEDIA_PAYLOAD_BYTES, MEDIA_HEADER_LEN,
-    MEDIA_MAGIC_VER,
+    MEDIA_MAGIC_VER, RETRANSMIT_BUFFER_CAPACITY,
 };
 
 #[test]
@@ -87,10 +87,11 @@ fn builds_and_parses_nack_and_probe_packets() {
 }
 
 #[test]
-fn retains_256_packets_for_nack_retransmit_and_flags_force_idr_on_eviction() {
+fn retains_2048_packets_for_nack_retransmit_and_flags_force_idr_on_eviction() {
     let mut packetizer = MediaPacketizer::new();
     let mut sent = Vec::new();
-    for frame_id in 0..260u32 {
+    let total = RETRANSMIT_BUFFER_CAPACITY + 4;
+    for frame_id in 0..total as u32 {
         let pkts = packetizer
             .packetize_video(
                 frame_id,
@@ -103,16 +104,18 @@ fn retains_256_packets_for_nack_retransmit_and_flags_force_idr_on_eviction() {
         sent.extend(pkts);
     }
 
-    // Sequence numbers 0..=3 were evicted (260 - 256 = 4), while 4..=259 are still cached.
+    // Sequence numbers 0..=3 were evicted (total - RETRANSMIT_BUFFER_CAPACITY = 4),
+    // while 4..=(total - 1) are still cached.
+    let last_seq = (total - 1) as u16;
     assert!(packetizer.get_retransmit(0).is_none());
     assert!(packetizer.get_retransmit(3).is_none());
     assert_eq!(packetizer.get_retransmit(4).unwrap(), sent[4].as_slice());
     assert_eq!(
-        packetizer.get_retransmit(259).unwrap(),
-        sent[259].as_slice()
+        packetizer.get_retransmit(last_seq).unwrap(),
+        sent[last_seq as usize].as_slice()
     );
 
-    let ok_resp = packetizer.handle_nack(&[4, 100, 259]);
+    let ok_resp = packetizer.handle_nack(&[4, 100, last_seq]);
     assert!(!ok_resp.force_idr);
     assert_eq!(ok_resp.packets.len(), 3);
     assert_eq!(ok_resp.packets[1], sent[100]);
@@ -173,9 +176,10 @@ fn requests_force_idr_on_unrecoverable_sequence_gap() {
     let out0 = assembler.push_packet(&f0[0]).unwrap();
     assert!(out0.frame.is_some());
 
-    // Simulate massive drop of 300 packets (exceeds 256-packet sender retransmit window)
+    // Simulate massive drop exceeding sender retransmit window
+    let drop_count = (RETRANSMIT_BUFFER_CAPACITY + 44) as u32;
     let mut last_pkts = Vec::new();
-    for frame_id in 1..=300u32 {
+    for frame_id in 1..=drop_count {
         last_pkts = packetizer
             .packetize_video(frame_id, frame_id * 16, false, false, &[0xBB; 200])
             .unwrap();
@@ -183,6 +187,33 @@ fn requests_force_idr_on_unrecoverable_sequence_gap() {
 
     let out_after_gap = assembler.push_packet(&last_pkts[0]).unwrap();
     assert!(out_after_gap.request_force_idr);
+}
+
+#[test]
+fn retains_full_500_fragment_4k_keyframe_for_nack_without_eviction() {
+    let mut packetizer = MediaPacketizer::new();
+    let payload: Vec<u8> = (0..600_000).map(|i| ((i * 29 + 7) % 251) as u8).collect();
+    let packets = packetizer
+        .packetize_video(1, 33, true, false, &payload)
+        .expect("600,000B 4K keyframe should packetize");
+    assert_eq!(packets.len(), 500);
+
+    assert_eq!(packetizer.get_retransmit(0).unwrap(), packets[0].as_slice());
+    assert_eq!(
+        packetizer.get_retransmit(10).unwrap(),
+        packets[10].as_slice()
+    );
+    assert_eq!(
+        packetizer.get_retransmit(499).unwrap(),
+        packets[499].as_slice()
+    );
+
+    let resp = packetizer.handle_nack(&[0, 10, 499]);
+    assert!(!resp.force_idr);
+    assert_eq!(resp.packets.len(), 3);
+    assert_eq!(resp.packets[0], packets[0]);
+    assert_eq!(resp.packets[1], packets[10]);
+    assert_eq!(resp.packets[2], packets[499]);
 }
 
 #[test]

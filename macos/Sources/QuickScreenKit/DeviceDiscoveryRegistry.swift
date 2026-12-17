@@ -7,6 +7,7 @@ import Observation
 public final class DeviceDiscoveryRegistry {
     public private(set) var devices: [DiscoveredDevice] = []
     public private(set) var offlineFavorites: [FavoriteDeviceRecord] = []
+    public private(set) var starredDeviceIDs: Set<String> = []
     public private(set) var isScanning: Bool = false
 
     private let favorites: FavoritesStore
@@ -18,11 +19,14 @@ public final class DeviceDiscoveryRegistry {
 
     public init(favorites: FavoritesStore = FavoritesStore()) {
         self.favorites = favorites
+        for record in favorites.manualRecords {
+            deviceMap[record.id] = record.toDiscoveredDevice()
+        }
         rebuildSortedList()
     }
 
     public func isFavorite(_ deviceID: String) -> Bool {
-        favorites.isFavorite(deviceID: deviceID)
+        starredDeviceIDs.contains(deviceID)
     }
 
     public func toggleFavorite(deviceID: String) {
@@ -38,6 +42,19 @@ public final class DeviceDiscoveryRegistry {
         return deviceMap[id]
     }
 
+    /// Finds an already-known device matching the given host and port.
+    /// Prefers currently online devices, falling back to persisted offline favorites.
+    public func findDeviceMatching(host: String, port: UInt16) -> DiscoveredDevice? {
+        let normalizedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let online = devices.first(where: { $0.host == normalizedHost && $0.port == port }) {
+            return online
+        }
+        if let offline = offlineFavorites.first(where: { $0.host == normalizedHost && $0.port == port }) {
+            return offline.toDiscoveredDevice()
+        }
+        return nil
+    }
+
     public func upsert(_ device: DiscoveredDevice) {
         deviceMap[device.id] = device
         favorites.updateMetadata(for: device)
@@ -45,6 +62,7 @@ public final class DeviceDiscoveryRegistry {
     }
 
     public func upsertManualDevice(_ device: DiscoveredDevice) {
+        favorites.upsertManualDevice(device)
         upsert(device)
     }
 
@@ -60,7 +78,13 @@ public final class DeviceDiscoveryRegistry {
         // Only remove the device if no other active Bonjour service key still points to it
         let stillReferenced = serviceKeyToDeviceID.values.contains(deviceID)
         if !stillReferenced {
-            deviceMap.removeValue(forKey: deviceID)
+            if favorites.isManualDevice(deviceID: deviceID) {
+                if let manualRecord = favorites.record(forDeviceID: deviceID) {
+                    deviceMap[deviceID] = manualRecord.toDiscoveredDevice()
+                }
+            } else {
+                deviceMap.removeValue(forKey: deviceID)
+            }
             rebuildSortedList()
         }
     }
@@ -68,6 +92,7 @@ public final class DeviceDiscoveryRegistry {
     public func remove(deviceID: String) {
         deviceMap.removeValue(forKey: deviceID)
         serviceKeyToDeviceID = serviceKeyToDeviceID.filter { $0.value != deviceID }
+        favorites.removeManualDevice(deviceID: deviceID)
         rebuildSortedList()
     }
 
@@ -120,7 +145,8 @@ public final class DeviceDiscoveryRegistry {
                     if serviceKeyToDeviceID[key] != nil {
                         removeBonjourService(serviceKey: key)
                     } else if case let .bonjour(record) = result.metadata,
-                              let txtID = record.dictionary["id"], !txtID.isEmpty {
+                              let txtID = record.dictionary["id"], !txtID.isEmpty,
+                              !favorites.isManualDevice(deviceID: txtID) {
                         remove(deviceID: txtID)
                     }
                 }
@@ -190,6 +216,7 @@ public final class DeviceDiscoveryRegistry {
 
     private func rebuildSortedList() {
         let favs = favorites.starredDeviceIDs
+        starredDeviceIDs = favs
         devices = deviceMap.values.sorted { lhs, rhs in
             let lhsFav = favs.contains(lhs.id)
             let rhsFav = favs.contains(rhs.id)

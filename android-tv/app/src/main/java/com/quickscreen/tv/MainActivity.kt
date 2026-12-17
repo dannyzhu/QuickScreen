@@ -3,12 +3,20 @@ package com.quickscreen.tv
 import android.content.Context
 import android.content.Intent
 import android.graphics.BitmapFactory
+import android.hardware.display.DisplayManager
 import android.media.MediaFormat
 import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
+import android.util.Log
 import android.view.KeyEvent
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
@@ -19,6 +27,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -26,15 +35,21 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
 import com.quickscreen.tv.airplay.AirPlayVideoPlayerScreen
+import com.quickscreen.tv.airplay.HlsRemoteCommand
 import com.quickscreen.tv.config.QuickConnectCode
 import com.quickscreen.tv.coordinator.CastState
+import com.quickscreen.tv.dlna.DlnaRemoteCommand
+import com.quickscreen.tv.media.DisplayModeCandidate
+import com.quickscreen.tv.media.selectBestHdmiDisplayMode
 import com.quickscreen.tv.service.ActiveRuntime
 import com.quickscreen.tv.service.QuickScreenForegroundService
+import com.quickscreen.tv.ui.AutoStartOverlayPermissionOverlay
 import com.quickscreen.tv.ui.CastVideoSurfaceScreen
 import com.quickscreen.tv.ui.ManagedPairingApprovalOverlay
 import com.quickscreen.tv.ui.QuickScreenUiState
@@ -46,19 +61,42 @@ import com.quickscreen.tv.ui.computeRightRegionLuminance
 import com.quickscreen.tv.web.GitHubReleaseUpdateChecker
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.merge
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import kotlin.math.roundToInt
+
+internal fun shouldPromptOverlayPermissionForAutoStart(
+    sdkInt: Int,
+    previousAutoStart: Boolean,
+    nextAutoStart: Boolean,
+    canDrawOverlays: Boolean,
+    alreadyPromptedInCurrentEnableCycle: Boolean,
+): Boolean {
+    if (sdkInt < Build.VERSION_CODES.Q) return false
+    if (canDrawOverlays) return false
+    if (alreadyPromptedInCurrentEnableCycle) return false
+    return !previousAutoStart && nextAutoStart
+}
 
 class MainActivity : ComponentActivity() {
 
     private val drawerOpenState = mutableStateOf(false)
+    private val displayModeRefreshTick = mutableLongStateOf(0L)
+    private val showOverlayPermissionGuideState = mutableStateOf(false)
+    private val canDrawOverlaysState = mutableStateOf(true)
+    private val pendingOverlayToastState = mutableStateOf<String?>(null)
+    private var awaitingOverlayPermissionReturn: Boolean = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        canDrawOverlaysState.value = isOverlayPermissionGranted()
         startReceiverService()
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         applyImmersiveFullscreen()
+        applyPreferredHdmiDisplayMode()
 
         setContent {
             val scope = rememberCoroutineScope()
@@ -76,6 +114,7 @@ class MainActivity : ComponentActivity() {
                     if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
                         svc.coordinator.updateAppForeground(true)
                     }
+                    svc.refreshDisplayResolution()
                 }
 
                 val cfg by svc.configRepository.configFlow.collectAsState()
@@ -90,6 +129,14 @@ class MainActivity : ComponentActivity() {
                 var osdToast by remember { mutableStateOf<String?>(null) }
                 var shiftTick by remember { mutableLongStateOf(0L) }
                 var lanIp by remember { mutableStateOf(QuickScreenForegroundService.detectLanIpv4()) }
+                var networkInfo by remember {
+                    mutableStateOf(
+                        QuickScreenForegroundService.detectNetworkConnectionInfo(this@MainActivity, lanIp),
+                    )
+                }
+                var activeDisplaySpec by remember(svc) {
+                    mutableStateOf(detectActiveDisplaySpec(svc))
+                }
                 var activeWallpaperFile by remember { mutableStateOf<String?>(cfg.wallpapers.items.firstOrNull()?.file) }
                 var sampledLuminance by remember { mutableStateOf(0.2f) }
 
@@ -106,6 +153,46 @@ class MainActivity : ComponentActivity() {
                     if (!osdToast.isNullOrBlank()) {
                         delay(3_500L)
                         osdToast = null
+                    }
+                }
+
+                // Surface activity-level overlay permission status toasts inside Compose OSD
+                LaunchedEffect(pendingOverlayToastState.value) {
+                    val toast = pendingOverlayToastState.value
+                    if (!toast.isNullOrBlank()) {
+                        osdToast = toast
+                        pendingOverlayToastState.value = null
+                    }
+                }
+
+                // FR-TV-15: Guide Android 10+ users to grant overlay permission on first auto-start enable
+                val bootPrefs = remember { getSharedPreferences(BOOT_PREFS_NAME, Context.MODE_PRIVATE) }
+                var lastObservedAutoStart by remember { mutableStateOf<Boolean?>(null) }
+                LaunchedEffect(cfg.system.autoStartOnBoot) {
+                    val prev = lastObservedAutoStart
+                    val next = cfg.system.autoStartOnBoot
+                    lastObservedAutoStart = next
+                    if (!next) {
+                        bootPrefs.edit().putBoolean(KEY_OVERLAY_PROMPTED_FOR_AUTOSTART, false).apply()
+                        showOverlayPermissionGuideState.value = false
+                        return@LaunchedEffect
+                    }
+                    if (prev != null) {
+                        val granted = isOverlayPermissionGranted()
+                        canDrawOverlaysState.value = granted
+                        val alreadyPrompted = bootPrefs.getBoolean(KEY_OVERLAY_PROMPTED_FOR_AUTOSTART, false)
+                        if (
+                            shouldPromptOverlayPermissionForAutoStart(
+                                sdkInt = Build.VERSION.SDK_INT,
+                                previousAutoStart = prev,
+                                nextAutoStart = next,
+                                canDrawOverlays = granted,
+                                alreadyPromptedInCurrentEnableCycle = alreadyPrompted,
+                            )
+                        ) {
+                            bootPrefs.edit().putBoolean(KEY_OVERLAY_PROMPTED_FOR_AUTOSTART, true).apply()
+                            showOverlayPermissionGuideState.value = true
+                        }
                     }
                 }
 
@@ -149,18 +236,31 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                // Instant (<1s) LAN reactivity via ConnectivityManager.NetworkCallback
+                // Instant (<1s) LAN & Wi-Fi reactivity via ConnectivityManager.NetworkCallback
                 DisposableEffect(Unit) {
                     val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
                     val callback = object : ConnectivityManager.NetworkCallback() {
-                        private fun refreshIp() {
+                        private fun refreshNetwork() {
                             val nextIp = QuickScreenForegroundService.detectLanIpv4()
-                            runOnUiThread { lanIp = nextIp }
+                            val nextInfo = QuickScreenForegroundService.detectNetworkConnectionInfo(
+                                this@MainActivity,
+                                nextIp,
+                            )
+                            runOnUiThread {
+                                lanIp = nextIp
+                                networkInfo = nextInfo
+                            }
                         }
 
-                        override fun onAvailable(network: Network) = refreshIp()
-                        override fun onLost(network: Network) = refreshIp()
-                        override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) = refreshIp()
+                        override fun onAvailable(network: Network) = refreshNetwork()
+                        override fun onLost(network: Network) = refreshNetwork()
+                        override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) =
+                            refreshNetwork()
+
+                        override fun onCapabilitiesChanged(
+                            network: Network,
+                            networkCapabilities: NetworkCapabilities,
+                        ) = refreshNetwork()
                     }
                     if (cm != null) {
                         runCatching {
@@ -174,10 +274,44 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                // 5-second fallback poll in case an interface IP changes silently
-                LaunchedEffect(Unit) {
+                // Instant reactivity to physical HDMI resolution / refresh-rate changes
+                DisposableEffect(svc) {
+                    val dm = getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+                    val refreshDisplay = {
+                        val nextSpec = detectActiveDisplaySpec(svc)
+                        runOnUiThread { activeDisplaySpec = nextSpec }
+                    }
+                    val listener = object : DisplayManager.DisplayListener {
+                        override fun onDisplayAdded(displayId: Int) = refreshDisplay()
+                        override fun onDisplayRemoved(displayId: Int) = refreshDisplay()
+                        override fun onDisplayChanged(displayId: Int) = refreshDisplay()
+                    }
+                    if (dm != null) {
+                        runCatching {
+                            dm.registerDisplayListener(listener, Handler(Looper.getMainLooper()))
+                        }
+                    }
+                    onDispose {
+                        if (dm != null) {
+                            runCatching { dm.unregisterDisplayListener(listener) }
+                        }
+                    }
+                }
+
+                LaunchedEffect(svc, displayModeRefreshTick.longValue) {
+                    activeDisplaySpec = detectActiveDisplaySpec(svc)
+                }
+
+                // 5-second fallback poll in case an interface IP, Wi-Fi info, or HDMI mode changes silently
+                LaunchedEffect(svc) {
                     while (true) {
-                        lanIp = QuickScreenForegroundService.detectLanIpv4()
+                        val nextIp = QuickScreenForegroundService.detectLanIpv4()
+                        lanIp = nextIp
+                        networkInfo = QuickScreenForegroundService.detectNetworkConnectionInfo(
+                            this@MainActivity,
+                            nextIp,
+                        )
+                        activeDisplaySpec = detectActiveDisplaySpec(svc)
                         delay(5_000L)
                     }
                 }
@@ -192,7 +326,11 @@ class MainActivity : ComponentActivity() {
                     val msg = when (session.state) {
                         CastState.CASTING_QSD -> "已连接 · ${session.activeCaster ?: "设备"} ($modeLabel)"
                         CastState.CASTING_AP_MIRROR -> "AirPlay 镜像 · ${session.activeCaster ?: "Apple 设备"}"
-                        CastState.CASTING_AP_VIDEO -> "AirPlay 视频直投 · ${session.activeCaster ?: "Apple 设备"}"
+                        CastState.CASTING_AP_VIDEO -> if (session.activeMode == "dlna_video") {
+                            "DLNA 视频投屏 · ${session.activeCaster ?: "移动设备"}"
+                        } else {
+                            "AirPlay 视频直投 · ${session.activeCaster ?: "Apple 设备"}"
+                        }
                         else -> null
                     }
                     if (msg != null) {
@@ -221,6 +359,10 @@ class MainActivity : ComponentActivity() {
                     directCertSha256 = svc.coreBridge.certSha256,
                     pendingPairingRequests = pendingPairingRequests,
                     approvedPairingSessions = approvedPairingSessions,
+                    displayWidth = activeDisplaySpec.first,
+                    displayHeight = activeDisplaySpec.second,
+                    displayRefreshHz = activeDisplaySpec.third,
+                    networkInfo = networkInfo,
                 )
 
                 val negotiatedMime = when {
@@ -229,6 +371,7 @@ class MainActivity : ComponentActivity() {
                     session.videoCodec.equals("h265", ignoreCase = true) ||
                         session.videoCodec.equals("hevc", ignoreCase = true) -> MediaFormat.MIMETYPE_VIDEO_HEVC
                     session.state == CastState.CASTING_QSD -> MediaFormat.MIMETYPE_VIDEO_HEVC
+                    session.state == CastState.CASTING_AP_MIRROR -> svc.uxPlayBridge.activeVideoMime
                     else -> MediaFormat.MIMETYPE_VIDEO_AVC
                 }
                 val streamWidth = session.videoWidth.takeIf { it > 0 } ?: decoderVideoSize.first
@@ -236,17 +379,33 @@ class MainActivity : ComponentActivity() {
 
                 // Dynamically reconfigure decoder if negotiated codec or resolution changes mid-session
                 LaunchedEffect(session.state, negotiatedMime, streamWidth, streamHeight) {
-                    if (session.state == CastState.CASTING_QSD || session.state == CastState.CASTING_AP_MIRROR) {
-                        svc.videoDecoder.updateStreamFormat(negotiatedMime, streamWidth, streamHeight)
+                    when (session.state) {
+                        CastState.CASTING_QSD -> {
+                            svc.videoDecoder.updateStreamFormat(negotiatedMime, streamWidth, streamHeight)
+                        }
+                        CastState.CASTING_AP_MIRROR -> {
+                            svc.videoDecoder.notifyStreamGeometryHint(negotiatedMime, streamWidth, streamHeight)
+                        }
+                        else -> Unit
                     }
                 }
 
                 Box(modifier = Modifier.fillMaxSize()) {
                     when (session.state) {
                         CastState.CASTING_QSD, CastState.CASTING_AP_MIRROR, CastState.RECONNECT_GRACE -> {
+                            val surfaceVideoWidth = if (session.state == CastState.CASTING_AP_MIRROR && !session.hasFirstFrame) {
+                                session.videoWidth.takeIf { it > 0 } ?: decoderVideoSize.first
+                            } else {
+                                decoderVideoSize.first.takeIf { it > 0 } ?: streamWidth
+                            }
+                            val surfaceVideoHeight = if (session.state == CastState.CASTING_AP_MIRROR && !session.hasFirstFrame) {
+                                session.videoHeight.takeIf { it > 0 } ?: decoderVideoSize.second
+                            } else {
+                                decoderVideoSize.second.takeIf { it > 0 } ?: streamHeight
+                            }
                             CastVideoSurfaceScreen(
-                                videoWidth = decoderVideoSize.first.takeIf { it > 0 } ?: streamWidth,
-                                videoHeight = decoderVideoSize.second.takeIf { it > 0 } ?: streamHeight,
+                                videoWidth = surfaceVideoWidth,
+                                videoHeight = surfaceVideoHeight,
                                 isGracePeriod = session.state == CastState.RECONNECT_GRACE,
                                 graceRemainingSec = session.graceRemainingSec,
                                 hasFirstFrame = session.hasFirstFrame,
@@ -256,6 +415,8 @@ class MainActivity : ComponentActivity() {
                                         session.state == CastState.RECONNECT_GRACE
                                     ) {
                                         svc.coreBridge.requestKeyframe()
+                                    } else if (session.state == CastState.CASTING_AP_MIRROR) {
+                                        svc.videoDecoder.requestAirPlayMirrorRecovery()
                                     }
                                     osdToast = "已请求关键帧重试"
                                 },
@@ -280,15 +441,77 @@ class MainActivity : ComponentActivity() {
                         }
 
                         CastState.CASTING_AP_VIDEO -> {
-                            AirPlayVideoPlayerScreen(
-                                mediaUrl = session.activeMediaUrl.orEmpty(),
-                                startPositionMs = (session.activeMediaStartPositionSec * 1_000.0).toLong().coerceAtLeast(0L),
-                                remoteCommands = svc.uxPlayBridge.hlsCommands,
-                                onPlaybackStateReport = { playing, posMs, durMs ->
-                                    svc.uxPlayBridge.reportHlsPlayback(playing, posMs, durMs)
-                                },
-                                onExit = { svc.coordinator.forceDisconnect() },
-                            )
+                            val mergedVideoCommands = remember(svc) {
+                                merge(
+                                    svc.uxPlayBridge.hlsCommands,
+                                    svc.dlnaServer.remoteCommands.map { cmd ->
+                                        when (cmd) {
+                                            is DlnaRemoteCommand.Scrub -> HlsRemoteCommand.Scrub(
+                                                positionMs = cmd.positionMs,
+                                                sessionId = cmd.sessionId,
+                                                sourceMode = "dlna_video",
+                                            )
+                                            is DlnaRemoteCommand.SetRate -> HlsRemoteCommand.SetRate(
+                                                rate = cmd.rate,
+                                                sessionId = cmd.sessionId,
+                                                sourceMode = "dlna_video",
+                                            )
+                                            is DlnaRemoteCommand.SetVolume -> HlsRemoteCommand.SetVolume(
+                                                volumePercent = cmd.volumePercent,
+                                                sessionId = cmd.sessionId,
+                                                sourceMode = "dlna_video",
+                                            )
+                                            is DlnaRemoteCommand.SetMuted -> HlsRemoteCommand.SetMuted(
+                                                muted = cmd.muted,
+                                                sessionId = cmd.sessionId,
+                                                sourceMode = "dlna_video",
+                                            )
+                                            is DlnaRemoteCommand.Stop -> HlsRemoteCommand.Stop(
+                                                sessionId = cmd.sessionId,
+                                                sourceMode = "dlna_video",
+                                            )
+                                        }
+                                    },
+                                )
+                            }
+                            val boundSessionId = session.sessionId.orEmpty()
+                            val boundMediaGen = session.mediaGeneration
+                            val boundMode = session.activeMode.orEmpty()
+                            key(boundSessionId, boundMediaGen, session.activeMediaUrl) {
+                                AirPlayVideoPlayerScreen(
+                                    mediaUrl = session.activeMediaUrl.orEmpty(),
+                                    activeSessionId = boundSessionId,
+                                    activeMode = boundMode,
+                                    startPositionMs = (session.activeMediaStartPositionSec * 1_000.0).toLong().coerceAtLeast(0L),
+                                    remoteCommands = mergedVideoCommands,
+                                    onPlaybackStateReport = { playing, posMs, durMs ->
+                                        if (boundMode == "dlna_video") {
+                                            svc.dlnaServer.reportPlaybackState(playing, posMs, durMs)
+                                        } else {
+                                            svc.uxPlayBridge.reportHlsPlayback(playing, posMs, durMs)
+                                        }
+                                    },
+                                    onExit = { reason, errorToast ->
+                                        if (!errorToast.isNullOrBlank()) {
+                                            osdToast = errorToast
+                                        }
+                                        if (boundSessionId.isNotBlank()) {
+                                            val ended = svc.coordinator.endSession(
+                                                sessionId = boundSessionId,
+                                                reason = reason,
+                                                expectedMediaGeneration = boundMediaGen,
+                                            )
+                                            if (ended) {
+                                                if (boundMode == "dlna_video") {
+                                                    svc.dlnaServer.onSessionStoppedExternally()
+                                                } else {
+                                                    svc.uxPlayBridge.disconnectCurrent(reason)
+                                                }
+                                            }
+                                        }
+                                    },
+                                )
+                            }
                         }
 
                         CastState.IDLE, CastState.PIN_CHALLENGE, CastState.CASTING_AP_AUDIO -> {
@@ -344,6 +567,12 @@ class MainActivity : ComponentActivity() {
                                 it.copy(system = it.system.copy(oledPixelShift = enabled))
                             }
                         },
+                        onToggleWallpaperMotion = { enabled ->
+                            svc.configRepository.update {
+                                it.copy(wallpapers = it.wallpapers.copy(dynamicMotion = enabled))
+                            }
+                            osdToast = if (enabled) "已开启背景图片灵动动效" else "已关闭背景图片灵动动效"
+                        },
                         onCheckUpdate = {
                             osdToast = "正在检查 GitHub 新版本…"
                             scope.launch {
@@ -358,7 +587,27 @@ class MainActivity : ComponentActivity() {
                                 }
                             }
                         },
+                        overlayPermissionMissing = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                            cfg.system.autoStartOnBoot &&
+                            !canDrawOverlaysState.value,
+                        onOpenOverlayPermissionGuide = {
+                            showOverlayPermissionGuideState.value = true
+                        },
                         modifier = Modifier.align(Alignment.CenterEnd),
+                    )
+
+                    AutoStartOverlayPermissionOverlay(
+                        visible = showOverlayPermissionGuideState.value,
+                        onOpenSettings = {
+                            showOverlayPermissionGuideState.value = false
+                            if (!launchOverlayPermissionSettings()) {
+                                osdToast = "当前电视系统不支持跳转悬浮窗设置，请在系统设置中手动授予悬浮窗权限"
+                            }
+                        },
+                        onLater = {
+                            showOverlayPermissionGuideState.value = false
+                            osdToast = "未授予悬浮窗权限，Android 10+ 开机可能无法自动拉起大屏"
+                        },
                     )
 
                     ManagedPairingApprovalOverlay(
@@ -379,6 +628,19 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        val granted = isOverlayPermissionGranted()
+        canDrawOverlaysState.value = granted
+        if (awaitingOverlayPermissionReturn) {
+            awaitingOverlayPermissionReturn = false
+            showOverlayPermissionGuideState.value = false
+            pendingOverlayToastState.value = if (granted) {
+                "悬浮窗权限已开启，开机自动启动将自动拉起大屏"
+            } else {
+                "仍未授予悬浮窗权限，Android 10+ 开机可能无法自动拉起大屏"
+            }
+        }
+        applyPreferredHdmiDisplayMode()
+        ActiveRuntime.service?.refreshDisplayResolution()
         ActiveRuntime.service?.coordinator?.updateAppForeground(true)
     }
 
@@ -398,6 +660,13 @@ class MainActivity : ComponentActivity() {
             return true
         }
 
+        // BACK dismisses the auto-start overlay permission modal cleanly
+        if (keyCode == KeyEvent.KEYCODE_BACK && showOverlayPermissionGuideState.value) {
+            showOverlayPermissionGuideState.value = false
+            pendingOverlayToastState.value = "未授予悬浮窗权限，Android 10+ 开机可能无法自动拉起大屏"
+            return true
+        }
+
         // KEYCODE_MENU always toggles the remote operations drawer, even during active video casting (S6)
         if (keyCode == KeyEvent.KEYCODE_MENU) {
             drawerOpenState.value = !drawerOpenState.value
@@ -411,7 +680,11 @@ class MainActivity : ComponentActivity() {
         }
 
         // OK / DPAD_CENTER opens the drawer when idle or playing background RAOP audio
-        if (pendingPairing == null && (state == CastState.IDLE || state == CastState.CASTING_AP_AUDIO)) {
+        if (
+            pendingPairing == null &&
+            !showOverlayPermissionGuideState.value &&
+            (state == CastState.IDLE || state == CastState.CASTING_AP_AUDIO)
+        ) {
             if (keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER) {
                 drawerOpenState.value = !drawerOpenState.value
                 return true
@@ -427,6 +700,49 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun detectActiveDisplaySpec(fallbackService: QuickScreenForegroundService?): Triple<Int, Int, Int> {
+        val disp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            display
+        } else {
+            @Suppress("DEPRECATION")
+            windowManager.defaultDisplay
+        }
+        val mode = runCatching { disp?.mode }.getOrNull()
+        if (mode != null && mode.physicalWidth > 0 && mode.physicalHeight > 0) {
+            val w = maxOf(mode.physicalWidth, mode.physicalHeight)
+            val h = minOf(mode.physicalWidth, mode.physicalHeight)
+            val hz = mode.refreshRate.roundToInt().coerceIn(24, 120)
+            return Triple(w, h, hz)
+        }
+        return fallbackService?.currentDisplaySpec() ?: Triple(1920, 1080, 60)
+    }
+
+    private fun applyPreferredHdmiDisplayMode() {
+        if (ActiveRuntime.service?.coordinator?.state?.value?.isBusy == true) {
+            return
+        }
+        val disp = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            display
+        } else {
+            @Suppress("DEPRECATION")
+            windowManager.defaultDisplay
+        }
+        val candidates = disp?.supportedModes.orEmpty().map {
+            DisplayModeCandidate(it.modeId, it.physicalWidth, it.physicalHeight, it.refreshRate)
+        }
+        val best = selectBestHdmiDisplayMode(candidates) ?: return
+        if (window.attributes.preferredDisplayModeId != best.modeId) {
+            window.attributes = window.attributes.apply {
+                preferredDisplayModeId = best.modeId
+            }
+            Log.i(
+                "QuickScreenDisplay",
+                "Requested preferred HDMI modeId=${best.modeId} (${best.width}x${best.height}@${best.refreshRate}Hz)",
+            )
+        }
+        displayModeRefreshTick.longValue += 1L
+    }
+
     private fun applyImmersiveFullscreen() {
         WindowCompat.setDecorFitsSystemWindows(window, false)
         WindowInsetsControllerCompat(window, window.decorView).apply {
@@ -435,8 +751,36 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun isOverlayPermissionGranted(): Boolean =
+        runCatching { Settings.canDrawOverlays(this) }.getOrDefault(false)
+
+    private fun launchOverlayPermissionSettings(): Boolean {
+        val packageUri = Uri.parse("package:$packageName")
+        val candidates = listOf(
+            Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, packageUri),
+            Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION),
+            Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, packageUri),
+        )
+        for (intent in candidates) {
+            val launched = runCatching {
+                startActivity(intent)
+                true
+            }.getOrDefault(false)
+            if (launched) {
+                awaitingOverlayPermissionReturn = true
+                return true
+            }
+        }
+        return false
+    }
+
     private fun startReceiverService() {
         val intent = Intent(this, QuickScreenForegroundService::class.java)
-        startForegroundService(intent)
+        ContextCompat.startForegroundService(this, intent)
+    }
+
+    companion object {
+        private const val BOOT_PREFS_NAME = "quickscreen_boot_prefs"
+        private const val KEY_OVERLAY_PROMPTED_FOR_AUTOSTART = "overlay_prompted_for_autostart"
     }
 }

@@ -6,8 +6,22 @@ public final class QuickScreenAppDelegate: NSObject, NSApplicationDelegate, NSWi
     public weak var container: AppContainer?
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
+        applyBundledApplicationIcon()
         container?.applyActivationPolicy()
         attachCloseInterceptionToMainWindow()
+    }
+
+    public func applyBundledApplicationIcon() {
+        let configured = (Bundle.main.object(forInfoDictionaryKey: "CFBundleIconFile") as? String) ?? "QuickScreenIcon"
+        let baseName = (configured as NSString).deletingPathExtension
+        for name in [baseName, "QuickScreenIcon", "AppIcon"] where !name.isEmpty {
+            if let iconURL = Bundle.main.url(forResource: name, withExtension: "icns"),
+               let iconImage = NSImage(contentsOf: iconURL) {
+                NSApp.applicationIconImage = iconImage
+                NSApp.dockTile.display()
+                return
+            }
+        }
     }
 
     public func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -48,7 +62,7 @@ public final class QuickScreenAppDelegate: NSObject, NSApplicationDelegate, NSWi
                 replyOnce()
             }
 
-            await controller.disconnect()
+            await container?.disconnect()
             watchdog.cancel()
             replyOnce()
         }

@@ -6,7 +6,20 @@ public struct FavoriteDeviceRecord: Sendable, Equatable, Identifiable, Hashable,
     public var organizationName: String
     public var host: String
     public var port: UInt16
+    public var maxResolution: String
+    public var codecCapabilities: String
     public var lastSeenAt: Date
+
+    private enum CodingKeys: String, CodingKey {
+        case id
+        case roomName
+        case organizationName
+        case host
+        case port
+        case maxResolution
+        case codecCapabilities
+        case lastSeenAt
+    }
 
     public init(
         id: String,
@@ -14,6 +27,8 @@ public struct FavoriteDeviceRecord: Sendable, Equatable, Identifiable, Hashable,
         organizationName: String = "",
         host: String,
         port: UInt16 = QuickScreenDefaults.controlPort,
+        maxResolution: String = "1920x1080@60",
+        codecCapabilities: String = "",
         lastSeenAt: Date = Date()
     ) {
         self.id = id
@@ -21,7 +36,25 @@ public struct FavoriteDeviceRecord: Sendable, Equatable, Identifiable, Hashable,
         self.organizationName = organizationName
         self.host = host
         self.port = port
+        self.maxResolution = maxResolution
+        self.codecCapabilities = codecCapabilities
         self.lastSeenAt = lastSeenAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(String.self, forKey: .id)
+        self.roomName = try container.decode(String.self, forKey: .roomName)
+        self.organizationName = try container.decodeIfPresent(String.self, forKey: .organizationName) ?? ""
+        self.host = try container.decode(String.self, forKey: .host)
+        self.port = try container.decode(UInt16.self, forKey: .port)
+        self.maxResolution = try container.decodeIfPresent(String.self, forKey: .maxResolution) ?? "1920x1080@60"
+        self.codecCapabilities = try container.decodeIfPresent(String.self, forKey: .codecCapabilities) ?? ""
+        self.lastSeenAt = try container.decodeIfPresent(Date.self, forKey: .lastSeenAt) ?? Date()
+    }
+
+    public var resolutionSpec: DeviceResolutionSpec {
+        toDiscoveredDevice().resolutionSpec
     }
 
     public func toDiscoveredDevice() -> DiscoveredDevice {
@@ -30,7 +63,9 @@ public struct FavoriteDeviceRecord: Sendable, Equatable, Identifiable, Hashable,
             roomName: roomName,
             organizationName: organizationName,
             host: host,
-            port: port
+            port: port,
+            maxResolution: maxResolution,
+            codecCapabilities: codecCapabilities
         )
     }
 }
@@ -39,11 +74,13 @@ public final class FavoritesStore: @unchecked Sendable {
     private struct PersistedPayload: Codable {
         var ids: [String]
         var records: [String: FavoriteDeviceRecord]
+        var manualIDs: [String]?
     }
 
     private let lock = NSLock()
     private let storageURL: URL
     private var favorites: Set<String>
+    private var manualDevices: Set<String>
     private var records: [String: FavoriteDeviceRecord]
 
     public init(storageURL: URL? = nil) {
@@ -58,6 +95,7 @@ public final class FavoritesStore: @unchecked Sendable {
         }
         let loaded = Self.load(from: self.storageURL)
         self.favorites = loaded.ids
+        self.manualDevices = loaded.manualIDs
         self.records = loaded.records
     }
 
@@ -72,6 +110,13 @@ public final class FavoritesStore: @unchecked Sendable {
         }
     }
 
+    public var manualRecords: [FavoriteDeviceRecord] {
+        lock.withLock {
+            manualDevices.compactMap { records[$0] }
+                .sorted { $0.roomName.localizedStandardCompare($1.roomName) == .orderedAscending }
+        }
+    }
+
     public func record(forDeviceID deviceID: String) -> FavoriteDeviceRecord? {
         lock.withLock { records[deviceID] }
     }
@@ -80,10 +125,47 @@ public final class FavoritesStore: @unchecked Sendable {
         lock.withLock { favorites.contains(deviceID) }
     }
 
+    public func isManualDevice(deviceID: String) -> Bool {
+        lock.withLock { manualDevices.contains(deviceID) }
+    }
+
+    public func upsertManualDevice(_ device: DiscoveredDevice) {
+        let (payload, url) = lock.withLock { () -> (PersistedPayload, URL) in
+            manualDevices.insert(device.id)
+            records[device.id] = FavoriteDeviceRecord(
+                id: device.id,
+                roomName: device.roomName,
+                organizationName: device.organizationName,
+                host: device.host,
+                port: device.port,
+                maxResolution: device.maxResolution,
+                codecCapabilities: device.codecCapabilities,
+                lastSeenAt: Date()
+            )
+            return (makePayloadLocked(), storageURL)
+        }
+        Self.save(payload, to: url)
+    }
+
+    public func removeManualDevice(deviceID: String) {
+        let (shouldSave, payload, url) = lock.withLock { () -> (Bool, PersistedPayload, URL) in
+            guard manualDevices.remove(deviceID) != nil else {
+                return (false, PersistedPayload(ids: [], records: [:], manualIDs: nil), storageURL)
+            }
+            if !favorites.contains(deviceID) {
+                records.removeValue(forKey: deviceID)
+            }
+            return (true, makePayloadLocked(), storageURL)
+        }
+        if shouldSave {
+            Self.save(payload, to: url)
+        }
+    }
+
     public func updateMetadata(for device: DiscoveredDevice) {
         let (shouldSave, payload, url) = lock.withLock { () -> (Bool, PersistedPayload, URL) in
-            guard favorites.contains(device.id) else {
-                return (false, PersistedPayload(ids: [], records: [:]), storageURL)
+            guard favorites.contains(device.id) || manualDevices.contains(device.id) else {
+                return (false, PersistedPayload(ids: [], records: [:], manualIDs: nil), storageURL)
             }
             records[device.id] = FavoriteDeviceRecord(
                 id: device.id,
@@ -91,9 +173,11 @@ public final class FavoritesStore: @unchecked Sendable {
                 organizationName: device.organizationName,
                 host: device.host,
                 port: device.port,
+                maxResolution: device.maxResolution,
+                codecCapabilities: device.codecCapabilities,
                 lastSeenAt: Date()
             )
-            return (true, PersistedPayload(ids: Array(favorites).sorted(), records: records), storageURL)
+            return (true, makePayloadLocked(), storageURL)
         }
         if shouldSave {
             Self.save(payload, to: url)
@@ -106,7 +190,9 @@ public final class FavoritesStore: @unchecked Sendable {
             let starred: Bool
             if favorites.contains(deviceID) {
                 favorites.remove(deviceID)
-                records.removeValue(forKey: deviceID)
+                if !manualDevices.contains(deviceID) {
+                    records.removeValue(forKey: deviceID)
+                }
                 starred = false
             } else {
                 favorites.insert(deviceID)
@@ -117,30 +203,40 @@ public final class FavoritesStore: @unchecked Sendable {
                         organizationName: device.organizationName,
                         host: device.host,
                         port: device.port,
+                        maxResolution: device.maxResolution,
+                        codecCapabilities: device.codecCapabilities,
                         lastSeenAt: Date()
                     )
                 }
                 starred = true
             }
-            return (starred, PersistedPayload(ids: Array(favorites).sorted(), records: records), storageURL)
+            return (starred, makePayloadLocked(), storageURL)
         }
 
         Self.save(payload, to: url)
         return nowStarred
     }
 
-    private static func load(from url: URL) -> (ids: Set<String>, records: [String: FavoriteDeviceRecord]) {
+    private func makePayloadLocked() -> PersistedPayload {
+        PersistedPayload(
+            ids: Array(favorites).sorted(),
+            records: records,
+            manualIDs: Array(manualDevices).sorted()
+        )
+    }
+
+    private static func load(from url: URL) -> (ids: Set<String>, manualIDs: Set<String>, records: [String: FavoriteDeviceRecord]) {
         guard let data = try? Data(contentsOf: url) else {
-            return ([], [:])
+            return ([], [], [:])
         }
         if let payload = try? JSONDecoder().decode(PersistedPayload.self, from: data) {
-            return (Set(payload.ids), payload.records)
+            return (Set(payload.ids), Set(payload.manualIDs ?? []), payload.records)
         }
         // Backward compatibility with v1.0 array-of-IDs format
         if let legacyIDs = try? JSONDecoder().decode([String].self, from: data) {
-            return (Set(legacyIDs), [:])
+            return (Set(legacyIDs), [], [:])
         }
-        return ([], [:])
+        return ([], [], [:])
     }
 
     private static func save(_ payload: PersistedPayload, to url: URL) {

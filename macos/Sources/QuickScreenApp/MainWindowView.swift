@@ -8,6 +8,28 @@ struct MainWindowView: View {
 
     private var castController: CastController { container.castController }
     private var discovery: DeviceDiscoveryRegistry { container.discovery }
+    private var appVersionText: String {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0.0"
+    }
+
+    private var effectiveCapabilityDevice: DiscoveredDevice? {
+        if let active = castController.activeTargetDevice {
+            return discovery.resolveLockedDevice(id: active.id) ?? active
+        }
+        if !container.isSelectedDeviceOffline {
+            return container.selectedDevice
+                ?? (container.selectedDeviceID == nil && discovery.devices.count == 1 ? discovery.devices.first : nil)
+        }
+        return nil
+    }
+
+    private var allowedExtendPresets: [VirtualDisplayPreset] {
+        VirtualDisplayPreset.supportedPresets(for: effectiveCapabilityDevice)
+    }
+
+    private var allowedMirrorPresets: [MirrorResolutionPreset] {
+        MirrorResolutionPreset.supportedPresets(for: effectiveCapabilityDevice)
+    }
 
     var body: some View {
         HStack(spacing: 0) {
@@ -19,7 +41,7 @@ struct MainWindowView: View {
             controlPanelPane
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .frame(width: 760, height: 520)
+        .frame(width: 760, height: 600)
         .sheet(isPresented: $container.showQuickConnectSheet) {
             QuickConnectSheet(container: container)
         }
@@ -42,7 +64,11 @@ struct MainWindowView: View {
         .onAppear {
             container.refreshPermissions()
             castController.refreshPhysicalDisplays()
+            castController.clampPresets(for: effectiveCapabilityDevice)
             Task { await castController.refreshShareableWindows() }
+        }
+        .onChange(of: effectiveCapabilityDevice) { _, newDevice in
+            castController.clampPresets(for: newDevice)
         }
     }
 
@@ -129,6 +155,7 @@ struct MainWindowView: View {
                                 onSelect: {
                                     container.uiAlertMessage = nil
                                     container.selectedDeviceID = device.id
+                                    castController.clampPresets(for: device)
                                 },
                                 onToggleFavorite: { discovery.toggleFavorite(deviceID: device.id) }
                             )
@@ -149,11 +176,12 @@ struct MainWindowView: View {
                                     onRetry: {
                                         container.uiAlertMessage = nil
                                         let retryDevice = fav.toDiscoveredDevice()
+                                        castController.clampPresets(for: retryDevice)
                                         if castController.selectedMode == .appWindow && castController.selectedWindow == nil {
                                             container.selectedDeviceID = fav.id
                                             container.openWindowPicker(autoStartCast: true, targetDeviceID: fav.id)
                                         } else {
-                                            Task { await castController.connect(to: retryDevice) }
+                                            Task { await container.connect(to: retryDevice) }
                                         }
                                     },
                                     onUnfavorite: { discovery.toggleFavorite(deviceID: fav.id) }
@@ -201,7 +229,7 @@ struct MainWindowView: View {
     // MARK: - Right Cast Control Panel
 
     private var controlPanelPane: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        VStack(alignment: .leading, spacing: 14) {
             statusHeaderBanner
 
             GroupBox("投屏模式") {
@@ -221,11 +249,23 @@ struct MainWindowView: View {
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                             Picker("分辨率", selection: presetBinding) {
-                                ForEach(VirtualDisplayPreset.allCases) { preset in
+                                ForEach(allowedExtendPresets) { preset in
                                     Text(preset.displayTitle).tag(preset)
                                 }
                             }
                             .labelsHidden()
+                            .disabled(allowedExtendPresets.count <= 1)
+                            if let spec = effectiveCapabilityDevice?.resolutionSpec, allowedExtendPresets.count <= 1 {
+                                Text("当前电视最高支持 \(spec.dimensionsText)，已自动限制清晰度上限以避免浪费带宽。")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            } else {
+                                Text("4K HiDPI 以 2× Retina 渲染并输出 4K 画面，文字锐利、字号适中；4K 原生 1:1 视野最大但界面偏小。")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
                         }
                     case .mirror:
                         VStack(alignment: .leading, spacing: 8) {
@@ -236,11 +276,11 @@ struct MainWindowView: View {
                                 Picker("源显示器", selection: mirrorDisplayBinding) {
                                     if castController.isSelectedMirrorDisplayMissing,
                                        let missingID = castController.selectedMirrorDisplayID {
-                                        Text("已断开的显示器 (ID \(missingID))")
+                                        Text("已断开的显示器 (ID \(String(missingID)))")
                                             .tag(Optional(missingID))
                                     }
                                     ForEach(castController.physicalDisplays) { disp in
-                                        Text("\(disp.name) (\(disp.width)×\(disp.height))")
+                                        Text("\(disp.name) (\(String(disp.width))×\(String(disp.height)))")
                                             .tag(Optional(disp.id))
                                     }
                                 }
@@ -257,9 +297,66 @@ struct MainWindowView: View {
                                 }
                             }
                             .pickerStyle(.segmented)
+                            if allowedMirrorPresets.count > 1 {
+                                Picker("镜像清晰度", selection: mirrorResolutionBinding) {
+                                    ForEach(allowedMirrorPresets) { preset in
+                                        Text(preset.displayTitle).tag(preset)
+                                    }
+                                }
+                                .pickerStyle(.segmented)
+                            } else if let spec = effectiveCapabilityDevice?.resolutionSpec {
+                                Text("清晰度上限：\(spec.compactLabel)（已匹配目标电视分辨率，避免浪费带宽）")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Text(
+                                castController.mirrorAspectMode == .fit16x9
+                                    ? "电脑屏幕将临时切换为 16:9（上下留黑边），画面零拉伸，断开或切回后自动恢复。"
+                                    : "电脑屏幕保持原分辨率不变，电视端等比居中显示（左右留窄黑边），画面零拉伸。"
+                            )
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                         }
                     case .appWindow:
-                        appWindowSummarySection
+                        VStack(alignment: .leading, spacing: 8) {
+                            appWindowSummarySection
+                            if allowedMirrorPresets.count > 1 {
+                                Picker("窗口清晰度", selection: windowResolutionBinding) {
+                                    ForEach(allowedMirrorPresets) { preset in
+                                        Text(preset.displayTitle).tag(preset)
+                                    }
+                                }
+                                .pickerStyle(.segmented)
+                            } else if let spec = effectiveCapabilityDevice?.resolutionSpec {
+                                Text("清晰度上限：\(spec.compactLabel)（已匹配目标电视分辨率，避免浪费带宽）")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
+                    }
+
+                    Divider()
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Picker("画质档位", selection: qualityTierBinding) {
+                            ForEach(StreamQualityTier.allCases) { tier in
+                                Text(tier.displayTitle).tag(tier)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        let qualitySpec = effectiveCapabilityDevice?.resolutionSpec
+                        Text(
+                            castController.qualityTier.detailDescription(
+                                maxWidth: qualitySpec?.width ?? 3840,
+                                maxHeight: qualitySpec?.height ?? 2160
+                            )
+                        )
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
                 .padding(.vertical, 4)
@@ -286,7 +383,13 @@ struct MainWindowView: View {
                     .lineLimit(3)
             }
 
-            Spacer()
+            Spacer(minLength: 4)
+
+            HStack {
+                Spacer(minLength: 0)
+                primaryActionButton
+                Spacer(minLength: 0)
+            }
 
             HStack {
                 Toggle("纯菜单栏模式（隐藏 Dock）", isOn: $container.menuBarOnlyMode)
@@ -295,7 +398,9 @@ struct MainWindowView: View {
 
                 Spacer()
 
-                primaryActionButton
+                Text("v\(appVersionText)")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.tertiary)
             }
         }
         .padding(20)
@@ -325,7 +430,7 @@ struct MainWindowView: View {
                     .font(.headline)
                 Spacer()
                 Button("取消") {
-                    Task { await castController.disconnect() }
+                    Task { await container.disconnect() }
                 }
                 .controlSize(.small)
             }
@@ -345,7 +450,7 @@ struct MainWindowView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("正在投屏 · \(session.device.roomName)")
                         .font(.headline)
-                    Text("\(session.mode.displayTitle)\(session.windowAppName.map { " · \($0)" } ?? "") · \(session.width)×\(session.height) · 编码 \(Int(castController.telemetry.fps)) fps · RTT \(castController.telemetry.formattedRttText) · \(castController.telemetry.transport.uppercased())")
+                    Text("\(session.mode.displayTitle)\(session.windowAppName.map { " · \($0)" } ?? "") · \(String(session.width))×\(String(session.height)) · 编码 \(String(Int(castController.telemetry.fps))) fps · RTT \(castController.telemetry.formattedRttText) · \(castController.telemetry.transport.uppercased())")
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
                 }
@@ -424,7 +529,7 @@ struct MainWindowView: View {
         } else {
             statusText = "空闲就绪"
         }
-        return "\(target.host):\(target.port) · \(statusText)"
+        return "\(target.resolutionSpec.compactLabel) · \(target.host):\(String(target.port)) · \(statusText)"
     }
 
     private var isTargetLockedBusy: Bool {
@@ -458,10 +563,15 @@ struct MainWindowView: View {
     private var primaryActionButton: some View {
         if castController.isCasting {
             Button(role: .destructive) {
-                Task { await castController.disconnect() }
+                Task { await container.disconnect() }
             } label: {
                 Label("断开连接", systemImage: "stop.circle.fill")
-                    .frame(minWidth: 120)
+                    .font(.system(size: 15, weight: .semibold))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                    .padding(.vertical, 5)
+                    .padding(.horizontal, 16)
+                    .frame(minWidth: 270, maxWidth: 330)
             }
             .buttonStyle(.borderedProminent)
             .tint(.red)
@@ -473,14 +583,19 @@ struct MainWindowView: View {
                     if castController.selectedMode == .appWindow && castController.selectedWindow == nil {
                         container.openWindowPicker(autoStartCast: true, targetDeviceID: target.id)
                     } else {
-                        Task { await castController.connect(to: target) }
+                        Task { await container.connect(to: target) }
                     }
                 } else if !container.isSelectedDeviceOffline {
                     container.showQuickConnectSheet = true
                 }
             } label: {
                 Label(primaryButtonTitle, systemImage: isTargetLockedBusy ? "lock.fill" : "play.display")
-                    .frame(minWidth: 150)
+                    .font(.system(size: 15, weight: .semibold))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
+                    .padding(.vertical, 5)
+                    .padding(.horizontal, 16)
+                    .frame(minWidth: 270, maxWidth: 330)
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.large)
@@ -508,7 +623,7 @@ struct MainWindowView: View {
                         Text(win.appName.isEmpty ? "应用窗口" : win.appName)
                             .font(.subheadline.weight(.semibold))
                             .lineLimit(1)
-                        Text("\(win.width)×\(win.height)")
+                        Text("\(String(win.width))×\(String(win.height))")
                             .font(.caption2.monospacedDigit())
                             .foregroundStyle(.secondary)
                     }
@@ -658,8 +773,11 @@ struct MainWindowView: View {
 
     private var presetBinding: Binding<VirtualDisplayPreset> {
         Binding(
-            get: { castController.selectedPreset },
-            set: { preset in Task { await castController.updateExtendPreset(to: preset) } }
+            get: { castController.selectedPreset.clamped(to: effectiveCapabilityDevice) },
+            set: { preset in
+                let clamped = preset.clamped(to: effectiveCapabilityDevice)
+                Task { await castController.updateExtendPreset(to: clamped) }
+            }
         )
     }
 
@@ -678,6 +796,33 @@ struct MainWindowView: View {
         Binding(
             get: { castController.mirrorAspectMode },
             set: { ratio in Task { await castController.updateMirrorAspectMode(to: ratio) } }
+        )
+    }
+
+    private var mirrorResolutionBinding: Binding<MirrorResolutionPreset> {
+        Binding(
+            get: { castController.mirrorResolutionPreset.clamped(to: effectiveCapabilityDevice) },
+            set: { preset in
+                let clamped = preset.clamped(to: effectiveCapabilityDevice)
+                Task { await castController.updateMirrorResolutionPreset(to: clamped) }
+            }
+        )
+    }
+
+    private var windowResolutionBinding: Binding<MirrorResolutionPreset> {
+        Binding(
+            get: { castController.windowResolutionPreset.clamped(to: effectiveCapabilityDevice) },
+            set: { preset in
+                let clamped = preset.clamped(to: effectiveCapabilityDevice)
+                Task { await castController.updateWindowResolutionPreset(to: clamped) }
+            }
+        )
+    }
+
+    private var qualityTierBinding: Binding<StreamQualityTier> {
+        Binding(
+            get: { castController.qualityTier },
+            set: { tier in castController.updateQualityTier(to: tier) }
         )
     }
 
@@ -705,70 +850,87 @@ private struct DeviceCardRow: View {
     let onToggleFavorite: () -> Void
 
     var body: some View {
-        Button(action: onSelect) {
-            HStack(spacing: 10) {
-                Image(systemName: isActiveTarget ? "tv.inset.filled" : "tv")
-                    .font(.title3)
-                    .foregroundStyle(isActiveTarget ? .green : .blue)
-                    .frame(width: 28)
+        HStack(spacing: 10) {
+            Image(systemName: isActiveTarget ? "tv.inset.filled" : "tv")
+                .font(.title3)
+                .foregroundStyle(isActiveTarget ? .green : .blue)
+                .frame(width: 28)
 
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 6) {
-                        Text(device.roomName)
-                            .font(.subheadline.weight(.semibold))
-                            .lineLimit(1)
-                        if device.requiresPin {
-                            Image(systemName: "lock.fill")
-                                .font(.caption2)
-                                .foregroundStyle(.orange)
-                        }
-                    }
-                    HStack(spacing: 6) {
-                        if !device.organizationName.isEmpty {
-                            Text(device.organizationName)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        if let code = device.quickConnectCode {
-                            Text(code)
-                                .font(.caption2.monospaced())
-                                .padding(.horizontal, 4)
-                                .padding(.vertical, 1)
-                                .background(Color.secondary.opacity(0.15), in: RoundedRectangle(cornerRadius: 4))
-                        }
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(device.roomName)
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                    if device.requiresPin {
+                        Image(systemName: "lock.fill")
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
                     }
                 }
-
-                Spacer()
-
-                VStack(alignment: .trailing, spacing: 4) {
-                    Button(action: onToggleFavorite) {
-                        Image(systemName: isFavorite ? "star.fill" : "star")
-                            .foregroundStyle(isFavorite ? .yellow : .secondary)
+                HStack(spacing: 6) {
+                    Text(device.resolutionSpec.compactLabel)
+                        .font(.caption2.weight(.medium).monospacedDigit())
+                        .foregroundStyle(device.resolutionSpec.supports4K ? .blue : .secondary)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(
+                            device.resolutionSpec.supports4K ? Color.blue.opacity(0.12) : Color.secondary.opacity(0.14),
+                            in: RoundedRectangle(cornerRadius: 4)
+                        )
+                        .fixedSize()
+                    if let code = device.quickConnectCode {
+                        Text(code)
+                            .font(.caption2.monospaced())
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 1)
+                            .background(Color.secondary.opacity(0.15), in: RoundedRectangle(cornerRadius: 4))
+                            .fixedSize()
                     }
-                    .buttonStyle(.plain)
-
-                    HStack(spacing: 4) {
-                        Circle()
-                            .fill(device.isBusy ? (device.preemptionPolicy == .firstLocked ? Color.red : Color.orange) : Color.green)
-                            .frame(width: 6, height: 6)
-                        Text(statusLabel)
-                            .font(.caption2.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
+                }
+                if !device.organizationName.isEmpty {
+                    Text(device.organizationName)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
             }
-            .padding(10)
-            .background(
-                RoundedRectangle(cornerRadius: 10)
-                    .fill(isSelected ? Color.accentColor.opacity(0.14) : Color(nsColor: .controlBackgroundColor))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 10)
-                    .strokeBorder(isSelected ? Color.accentColor : Color.secondary.opacity(0.15), lineWidth: isSelected ? 1.5 : 1)
-            )
+
+            Spacer()
+
+            VStack(alignment: .trailing, spacing: 4) {
+                Button(action: onToggleFavorite) {
+                    Image(systemName: isFavorite ? "star.fill" : "star")
+                        .foregroundStyle(isFavorite ? .yellow : .secondary)
+                        .frame(width: 28, height: 28)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .frame(width: 28, height: 28)
+                .contentShape(Rectangle())
+                .help(isFavorite ? "取消收藏" : "收藏此电视")
+
+                HStack(spacing: 4) {
+                    Circle()
+                        .fill(device.isBusy ? (device.preemptionPolicy == .firstLocked ? Color.red : Color.orange) : Color.green)
+                        .frame(width: 6, height: 6)
+                    Text(statusLabel)
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
+            }
         }
-        .buttonStyle(.plain)
+        .padding(10)
+        .background(
+            RoundedRectangle(cornerRadius: 10)
+                .fill(isSelected ? Color.accentColor.opacity(0.14) : Color(nsColor: .controlBackgroundColor))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(isSelected ? Color.accentColor : Color.secondary.opacity(0.15), lineWidth: isSelected ? 1.5 : 1)
+        )
+        .contentShape(Rectangle())
+        .onTapGesture(perform: onSelect)
+        .accessibilityAddTraits(.isButton)
     }
 
     private var statusLabel: String {
@@ -785,43 +947,48 @@ private struct OfflineFavoriteRow: View {
     let onUnfavorite: () -> Void
 
     var body: some View {
-        Button(action: onRetry) {
-            HStack(spacing: 10) {
-                Image(systemName: "tv.slash")
-                    .font(.title3)
+        HStack(spacing: 10) {
+            Image(systemName: "tv.slash")
+                .font(.title3)
+                .foregroundStyle(.secondary)
+                .frame(width: 28)
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text(record.roomName)
+                    .font(.subheadline.weight(.medium))
                     .foregroundStyle(.secondary)
-                    .frame(width: 28)
-
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(record.roomName)
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                    Text("\(record.host):\(record.port) · 上次可用，点击重试")
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
-                        .lineLimit(1)
-                }
-
-                Spacer()
-
-                Button(action: onUnfavorite) {
-                    Image(systemName: "star.fill")
-                        .foregroundStyle(.yellow.opacity(0.7))
-                }
-                .buttonStyle(.plain)
+                    .lineLimit(1)
+                Text("\(record.resolutionSpec.compactLabel) · \(record.host):\(String(record.port)) · 上次可用，点击重试")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
             }
-            .padding(10)
-            .background(
-                RoundedRectangle(cornerRadius: 10)
-                    .fill(Color(nsColor: .controlBackgroundColor).opacity(0.6))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 10)
-                    .strokeBorder(Color.secondary.opacity(0.12), lineWidth: 1)
-            )
+
+            Spacer()
+
+            Button(action: onUnfavorite) {
+                Image(systemName: "star.fill")
+                    .foregroundStyle(.yellow.opacity(0.7))
+                    .frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .frame(width: 28, height: 28)
+            .contentShape(Rectangle())
+            .help("取消收藏")
         }
-        .buttonStyle(.plain)
+        .padding(10)
+        .background(
+            RoundedRectangle(cornerRadius: 10)
+                .fill(Color(nsColor: .controlBackgroundColor).opacity(0.6))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(Color.secondary.opacity(0.12), lineWidth: 1)
+        )
+        .contentShape(Rectangle())
+        .onTapGesture(perform: onRetry)
+        .accessibilityAddTraits(.isButton)
     }
 }
 
@@ -847,7 +1014,7 @@ private struct QuickConnectSheet: View {
                 .font(.system(.body, design: .monospaced))
 
             if let ep = previewEndpoint {
-                Label("解析目标：\(ep.host):\(ep.port)", systemImage: "checkmark.circle.fill")
+                Label("解析目标：\(ep.host):\(String(ep.port))", systemImage: "checkmark.circle.fill")
                     .font(.caption)
                     .foregroundStyle(.green)
             } else if !inputText.trimmingCharacters(in: .whitespaces).isEmpty {
@@ -955,7 +1122,7 @@ private struct CertVerificationSheet: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("电视 TLS 证书指纹已变更")
                         .font(.headline)
-                    Text("\(pending.device.roomName)（\(pending.device.host):\(pending.device.port)）")
+                    Text("\(pending.device.roomName)（\(pending.device.host):\(String(pending.device.port))）")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

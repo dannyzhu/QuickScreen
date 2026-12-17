@@ -1,226 +1,312 @@
 # 02. 三端系统架构与核心技术实现方案 (System Architecture)
 
-本文档定义 QuickScreen 的总体分层架构、跨平台 Rust 共享协议核心 (`quickscreen-core`) 以及 **Android TV、macOS、Windows** 三端的核心底层实现机制。
+本文档定义 QuickScreen v1 已落地的总体分层架构、跨平台 Rust 共享协议核心 (`quickscreen-core`) 以及 **Android TV、macOS** 原生端的核心底层实现机制，并保留 **Windows（Phase 2）** 客户端技术方案。
 
 ---
 
 ## 1. 系统总体分层架构
 
-QuickScreen 采用 **「Rust 跨平台协议核心 + 各端原生系统能力与 UI」** 的混合架构：
-- **协议一致性**：三端共用同一份 Rust 源码实现局域网发现、6 位快连码解析、TLS 控制信令、低延迟 UDP 音视频流封包与丢包重传，彻底避免三端协议漂移。
-- **平台极致体验**：虚拟副屏、低延迟硬件编解码、无驱音频截获、电视遥控器焦点等强平台耦合能力全部采用原生 API 实现。
+QuickScreen 采用 **「Rust 跨平台协议核心 + 稳定 C-ABI / 原生绑定 + 各端原生系统能力与 UI」** 的混合架构：
+- **协议一致性**：三端共用同一份 Rust 源码实现局域网发现、6 位快连码解析、TLS 1.3 控制信令、低延迟 UDP 音视频分片重组与 TCP 通道交错回退，彻底避免三端协议漂移。
+- **跨语言零漂移桥接**：`quickscreen-core` 对外暴露稳定 C-ABI（`core/include/quickscreen_core.h`）配合线程安全 `HandleRegistry` 句柄注册表——macOS `CoreBridge` 通过 Swift C FFI 调用，Android TV 通过 `quickscreen_core_jni.cpp` NDK JNI 调用，Windows（Phase 2）直接链接 Rust crate。
+- **平台极致体验**：虚拟显示器、硬件镜像、低延迟硬编/硬解、零驱动进程级音频截获、嵌入式 Ktor Web 控制台与遥控器焦点均采用原生系统 API 实现。
 
 ```mermaid
 flowchart TB
     subgraph Senders["发送端 (Clients)"]
         ios["iOS / iPadOS / 访客 Mac (原生 AirPlay)"]
+        dlnaClient["国内视频 App (爱奇艺 / 腾讯视频 / B站 / 优酷 · 原生 DLNA)"]
         mac["macOS 客户端 (Swift 6 + SwiftUI/AppKit)"]
-        win["Windows 客户端 (Rust + Tauri v2)"]
+        win["Windows 客户端 (Phase 2 · Rust + Tauri v2)"]
     end
 
     subgraph Core["跨平台共享核心 (quickscreen-core · Rust · MIT/Apache-2.0)"]
         mdns["mDNS Discovery & Quick-Connect Code"]
-        ctrl["TLS 1.3 Control & PIN Auth"]
-        rtp["Low-Latency UDP Media / NACK / TCP Fallback"]
-        uniffi["UniFFI Bindings (Swift / Kotlin / Native Rust)"]
+        ctrl["TLS 1.3 Control & PIN HMAC Auth"]
+        rtp["UDP 9871 Low-Latency Media / NACK / TCP 9870 Ch.1 Fallback"]
+        cabi["Stable C-ABI (quickscreen_core.h) + HandleRegistry"]
     end
 
-    subgraph TV["Android TV / 电视盒子 (Kotlin + Compose · GPL-3.0)"]
-        coord["CastSessionCoordinator (仲裁与抢占状态机)"]
-        uxplay["Engine A: UxPlay C Core (JNI)"]
-        qsd["Engine B: QuickScreen Direct (UniFFI/JNI)"]
-        decoder["共享低延迟硬解渲染 (MediaCodec + SurfaceView + AudioTrack)"]
-        exo["AirPlay 视频直投播放器 (Media3 ExoPlayer)"]
-        web["嵌入式 Ktor CIO Web/WS Server + 本地存储"]
+    subgraph TV["Android TV / 电视盒子 (Kotlin + Compose + NDK · GPL-3.0)"]
+        coord["CastSessionCoordinator (三引擎跨协议仲裁与抢占状态机)"]
+        uxplay["Engine A: Vendored UxPlay + libplist + OpenSSL (JNI)"]
+        qsd["Engine B: QuickScreen Direct (quickscreen_core_jni.cpp)"]
+        dlna["Engine C: 内置 DLNA MediaRenderer:1 (HTTP :9988 / SSDP :1900)"]
+        decoder["共享低延迟硬解渲染 (LowLatencySurfaceDecoder + LowLatencyAudioSink)"]
+        exo["视频直投播放器 (Media3 ExoPlayer · AirPlay / DLNA 共享)"]
+        web["嵌入式 Ktor CIO Web/WS Server (:9980) + ManagedPairingRegistry"]
     end
 
-    mobile["手机浏览器 (扫码配置 H5 SPA)"]
+    mobile["手机 / 电脑浏览器 (扫码配置 H5 SPA)"]
 
-    mac --> uniffi
-    win --> uniffi
-    uniffi --> mdns
-    uniffi --> ctrl
-    uniffi --> rtp
+    mac -- "Swift C FFI (CoreBridge)" --> cabi
+    win -- "Native Rust Crate" --> mdns
+    win -- "Native Rust Crate" --> ctrl
+    win -- "Native Rust Crate" --> rtp
+    cabi --> mdns
+    cabi --> ctrl
+    cabi --> rtp
 
     ios -- "AirPlay Mirror / HLS / RAOP" --> uxplay
-    rtp -- "UDP 7891 / TCP 7890" --> qsd
-    ctrl -- "Control / Keep-Alive" --> qsd
+    dlnaClient -- "SSDP 1900 / SOAP HTTP 9988" --> dlna
+    rtp -- "UDP 9871 (媒体) / TCP 9870 Ch.1 (回退)" --> qsd
+    ctrl -- "TCP 9870 (TLS 1.3 控制 / 15s 保活)" --> qsd
 
     uxplay --> coord
     qsd --> coord
+    dlna --> coord
     coord --> decoder
-    uxplay -- "/play HLS/MP4 URL" --> exo
+    uxplay -- "/play HLS/MP4 URL (带协议与 sessionId)" --> exo
+    dlna -- "AVTransport URI / 播控 (带协议与 sessionId)" --> exo
     mobile -- "LAN HTTP / WebSocket :9980" --> web
-    web -- "实时热更新配置与广播名" --> coord
+    web -- "热更新配置 / 30Hz 实时预览 / 广播名同步" --> coord
 ```
+
+### 默认网络端口总览
+
+| 通道 | 协议与默认端口 | 说明 |
+| :--- | :--- | :--- |
+| 控制与交错媒体回退 | **TCP `9870`**（冲突可顺延 `9870..9880`） | TLS 1.3 TOFU 加密长连接；统一 6 字节帧头复用于控制信令（Channel `0x00`）与 TCP 回退媒体流（Channel `0x01`） |
+| 低延迟音视频媒体 | **UDP `9871`**（冲突跟随控制端口顺延） | 16 字节 `0xA1` 大端协议头；承载 H.264/HEVC Annex-B 分片帧、48kHz Stereo PCM 音频、NACK 与会话认证探针 |
+| 嵌入式 Web 管理控制台 | **TCP `9980`**（冲突自动递增顺延） | Ktor CIO HTTP + `/ws/v1/events` WebSocket，用于扫码配置品牌/壁纸、30Hz 实时预览、受管配对与备份克隆 |
+| AirPlay / RAOP 接收 | **TCP `7000` / `5000`**（UxPlay 默认） | Engine A 监听端口，由 `NsdManager` 发布 `_airplay._tcp` 与 `_raop._tcp` |
+| 内置 DLNA HTTP 控制与描述 | **TCP `9988`**（冲突自动顺延 `9988..9997`） | Engine C（`DlnaMediaRendererServer`）监听端口，提供 `/dlna/device.xml`、SCPD、GENA 订阅与 `AVTransport:1` / `RenderingControl:1` / `ConnectionManager:1` SOAP 控制端点 |
+| 内置 DLNA SSDP 服务发现 | **UDP `1900`**（组播 `239.255.255.250:1900`） | Engine C 响应局域网 `M-SEARCH` 并周期广播 `NOTIFY ssdp:alive` / `ssdp:byebye`，支持爱奇艺、腾讯视频、B站、优酷等国内视频 App 免装发现 |
 
 ---
 
 ## 2. 跨平台共享协议核心 (`quickscreen-core`, Rust)
 
-`quickscreen-core` 是独立 Cargo Workspace Crate（`MIT OR Apache-2.0`），对外通过 **`UniFFI`** 自动生成线程安全的 **Swift (`async/await`)** 与 **Kotlin (`coroutines`)** 绑定，Windows 端作为普通 Rust 依赖直接调用。
+`quickscreen-core` 位于 `core/crates/quickscreen-core/`（`MIT OR Apache-2.0`），基于多核 Tokio 运行时构建，通过 **`core/include/quickscreen_core.h`** 对外提供无异常、跨语言稳定的 C-ABI，并同时编译为 macOS（`aarch64` / `x86_64`）与 Android（`arm64-v8a` / `armeabi-v7a`）动态/静态库。
 
-### 2.1 内部模块划分
+### 2.1 内部模块划分与实现要点
 
-| 模块 | 职责与核心依赖 | 关键设计要点 |
+| 逻辑域 / 源码模块 | 职责与核心依赖 | 关键实现要点 |
 | :--- | :--- | :--- |
-| `discovery` | 基于纯 Rust `mdns-sd` 实现 `_quickscreen._tcp.local.` 广播与监听，集成 6 位房间快连码编解码器 | 自动处理网络接口热插拔（Wi-Fi ↔ 有线切换），去重同一设备多网卡 IP（优先有线 IPv4） |
-| `control` | 基于 `tokio` + `rustls`（TLS 1.3 TOFU 自签证书）建立控制信令通道 | 支持 4 位 PIN 的 HMAC-SHA256 质询防重放、会话令牌签发与 **15 秒断网宽限期无缝恢复 (`RESUME_SESSION`)** |
-| `media_tx` | 发送端低延迟分片封包器、Opus 音频打包、滑动窗口重传队列 | 单包载荷 `<= 1200 bytes`（规避局域网 IP 分片）；保留最近 256 个媒体包用于接收端 NACK 快速补发；支持网络拥塞回调动态降码率 |
-| `media_rx` | 接收端低延迟抖动缓冲（Jitter Buffer）、帧重组器、丢包 NACK / 强制 IDR 请求 | 目标局域网缓冲 `< 12ms`；当检测到不可恢复丢包时立即发送 `FORCE_IDR`，避免花屏扩散 |
-| `transport_fallback` | UDP 连通性探测与 TCP 交错通道回退 | 握手时向 UDP 7891 发探测包；若企业防火墙禁用 UDP，500ms 内无缝回退到 TCP 7890 交错传输媒体流 |
-| `ffi` | `UniFFI` 接口定义层 | 采用零拷贝 `Vec<u8>` / DirectByteBuffer 回调将完整的 Annex-B H.264/HEVC 帧与 PCM/Opus 音频帧交给宿主平台硬解 |
+| **`discovery`** (`discovery.rs`, `quick_code.rs`) | 纯 Rust `mdns-sd` 广播与发现 `_quickscreen._tcp.local.`；6 位快连码与目标地址解析器 | 处理 Wi-Fi ↔ 有线网卡切换并按多网卡去重（优先有线 IPv4）；支持快连码与直连 `IP[:port]` 解析（默认端口 `9870`） |
+| **`control`** (`tls.rs`, `auth.rs`, `session.rs`) | 基于 `tokio` + `tokio-rustls`（强制 TLS 1.3）的控制信令与会话状态机 | **TLS 1.3 TOFU 自签证书**：`DeviceTlsIdentity::load_or_generate` 生成 ECDSA P-256 证书并采用 `.tmp` 后缀原子写 + `rename` 落盘，防止异常断电损坏证书；<br>**PIN 防重放鉴权**：随机 `nonce` + 4 位 PIN 的 HMAC-SHA256 常量时间校验；<br>**15s 宽限期恢复**：断链后进入基于单调时钟计时的 15 秒 `ReconnectGrace`（带 `grace_gen` 代际号防并发误杀），发送端凭 `session_id` + `session_token` 发送 `RESUME_SESSION` 无缝续传 |
+| **`media_tx` / `media_rx`** (`media.rs`) | 发送端分片封包器 (`MediaPacketizer`)、接收端帧重组器 (`FrameAssembler`)、NACK 与 `FORCE_IDR` | **16 字节 `0xA1` 大端包头**：Byte 0=`0xA1`、Byte 1=`pkt_type`（Video/Audio/Nack/Probe）、Byte 2=`flags`（`IS_KEYFRAME`/`END_OF_FRAME`/`CODEC_CONFIG`）、Byte 3=`frag_hi`（高/低 4-bit 分别拼合 Byte 14/15 构成 **12-bit `frag_idx` 与 `frag_total`**），单包载荷 `<= 1200B`，支持高达 `4095` 片（约 4.9MB）超大帧，完整承载 `>300KB` 4K 关键帧分片重组；<br>**会话绑定 UDP 探针**：`QS_PKT_PROBE` 携带 8 字节 HMAC-SHA256 认证标签（绑定 `session_id`/`session_token`），杜绝局域网伪造探针劫持对端 UDP 媒体目标；<br>**低延迟音频与纠错**：当前直传 **48kHz 16-bit Stereo PCM** 低延迟音频帧（协议保留编解码扩展能力）；2048 包环形重传窗响应 NACK（单包最多 16 序号），超窗或不可恢复丢包即刻触发 `FORCE_IDR` |
+| **`transport_fallback`** (`session.rs`) | UDP `9871` 连通性探测与 TCP `9870` 交错媒体无缝回退 | 握手完成后向 `UDP 9871` 发送认证探针；若 **`500ms`**（`udp_probe_timeout`）内未收到回包或显式开启强制回退，自动切换为 `TCP_FALLBACK`，在已建立的 `TCP 9870` TLS 连接内复用统一帧格式 `[0x24][channel:u8][len:u32 BE][payload]`——Channel `0x00` 传输控制 JSON，Channel `0x01` 交错传输完整媒体包 |
+| **`ffi`** (`ffi.rs`, `core/include/quickscreen_core.h`) | 稳定 C-ABI 导出层与并发安全句柄生命周期管理 | 采用全局 **`HandleRegistry`**（`RwLock<HashMap<usize, Arc<ReceiverEntry/SenderEntry>>>` + 单调自增 `AtomicUsize` 句柄 ID）与共享 `quickscreen-core-rt` Tokio 运行时；所有 `poll` / `send` 先在注册表内克隆 `Arc` 再执行异步操作，`stop` / `disconnect` 移除注册表项并唤醒阻塞线程，彻底杜绝跨线程并发 use-after-free |
 
-### 2.2 UniFFI 核心抽象接口（概念签名）
+### 2.2 稳定 C-ABI 架构分层与核心符号 (`core/include/quickscreen_core.h`)
 
-```rust
-// 发送端核心 Trait 回调（由 macOS Swift / Windows Rust 实现）
-pub trait SenderEventHandler: Send + Sync {
-    fn on_device_discovered(&self, device: DiscoveredTv);
-    fn on_device_lost(&self, device_id: String);
-    fn on_state_changed(&self, state: SessionState);
-    fn on_force_keyframe_requested(&self);
-    fn on_bitrate_hint(&self, target_kbps: u32);
-    fn on_preempted(&self, new_caster_name: String);
-}
+Rust 核心不再使用代码生成式 `UniFFI` Trait，而是以极简纯 C 头文件作为唯一二进制契约，三端按需薄封装：
 
-// 接收端核心 Trait 回调（由 Android TV Kotlin 实现）
-pub trait ReceiverMediaSink: Send + Sync {
-    fn on_session_request(&self, req: IncomingSession) -> AdmissionResult;
-    fn on_video_frame(&self, frame: EncodedVideoFrame);
-    fn on_audio_packet(&self, packet: EncodedAudioPacket);
-    fn on_mode_switched(&self, mode: CastMode, width: u32, height: u32, fps: u32);
-    fn on_reconnect_grace_started(&self, remaining_sec: u32);
-    fn on_session_ended(&self, reason: EndReason);
-}
+- **macOS (`macos/Sources/CQuickScreenCore` + `CoreBridge`)**：Swift 6 通过 `module.modulemap` 直接导入 `quickscreen_core.h`，由 `QuickScreenCoreFFI` 与 `SwiftCastTransport` 封装异步连接、事件轮询与媒体发送。
+- **Android TV (`android-tv/app/src/main/cpp/quickscreen_core_jni.cpp`)**：NDK C++ JNI 层链接 `libquickscreen_core.so`，将不透明句柄指针转为 `jlong` 交由 Kotlin `QuickScreenCoreBridge` 驱动接收与渲染管线。
+- **Windows（Phase 2）**：原生 Rust 宿主直接调用 `quickscreen_core::{discovery, session, media, tls}`，零 FFI 开销。
+
+```c
+/* core/include/quickscreen_core.h 核心常量与生命周期接口节选 */
+#define QS_DEFAULT_CONTROL_PORT   9870
+#define QS_DEFAULT_MEDIA_UDP_PORT 9871
+#define QS_MEDIA_HEADER_LEN       16
+#define QS_MAX_MEDIA_PAYLOAD      1200
+
+/* 接收端（Android TV Engine B）：由 HandleRegistry 托管的并发安全句柄 */
+QsReceiverHandle *qs_receiver_start_with_tls(
+    const char *bind_ip, uint16_t tcp_port, uint16_t udp_port,
+    const char *pin_or_null, uint8_t preemption_policy,
+    const char *cert_pem_path_or_null, const char *key_pem_path_or_null,
+    uint16_t *out_tcp_port, uint16_t *out_udp_port);
+int32_t qs_receiver_poll_event(QsReceiverHandle *handle, uint32_t timeout_ms, char *out_json_buf, size_t buf_len);
+int32_t qs_receiver_poll_video_frame(QsReceiverHandle *handle, uint32_t timeout_ms, QsMediaFrame *out_frame);
+int32_t qs_receiver_poll_audio_frame(QsReceiverHandle *handle, uint32_t timeout_ms, QsMediaFrame *out_frame);
+int32_t qs_receiver_update_policy(QsReceiverHandle *handle, const char *pin_or_null, uint8_t preemption_policy);
+int32_t qs_receiver_set_external_busy(QsReceiverHandle *handle, const char *caster_name_or_null);
+int32_t qs_receiver_request_keyframe(QsReceiverHandle *handle);
+void    qs_receiver_stop(QsReceiverHandle *handle);
+
+/* 发送端（macOS CoreBridge）：支持 TLS TOFU 指纹钉扎、UDP/TCP 回退与 15s 恢复 */
+QsSenderHandle *qs_sender_connect_ex(const QsSenderConnectParams *params, QsConnectResult *out_result);
+int32_t qs_sender_send_video(QsSenderHandle *handle, uint32_t frame_id, uint32_t pts_ms,
+                             uint8_t is_keyframe, uint8_t is_codec_config, const uint8_t *data, size_t data_len);
+int32_t qs_sender_send_audio(QsSenderHandle *handle, uint32_t frame_id, uint32_t pts_ms,
+                             const uint8_t *data, size_t data_len);
+int32_t qs_sender_switch_mode(QsSenderHandle *handle, const char *mode, uint32_t width, uint32_t height, uint32_t fps);
+QsSenderHandle *qs_sender_resume_ex(const char *host_ip, uint16_t tcp_port,
+                                    const char *session_id, const char *session_token,
+                                    uint8_t force_tcp_fallback, const char *expected_cert_sha256_or_null,
+                                    uint32_t connect_timeout_ms, QsConnectResult *out_result);
+void    qs_sender_disconnect(QsSenderHandle *handle);
 ```
 
 ---
 
-## 3. Android TV 端架构 (`android-tv/`, Kotlin + NDK)
+## 3. Android TV 端架构 (`android-tv/`, Kotlin + Compose + NDK)
 
-### 3.1 会话仲裁与抢占状态机 (`CastSessionCoordinator`)
+Android TV 工程采用多模块解耦结构：`tv-core`（配置仓库、仲裁状态机、`ManagedPairingRegistry`、备份与 APK 预检）、`tv-web`（嵌入式 Ktor CIO 服务、`MediaStorageService`、`AuthService`）、`app`（Compose 大屏 UI、前台常驻服务、硬解渲染与 NDK C++/JNI 桥接）。
 
-Android TV 同时承载 `UxPlay`（AirPlay）和 `QuickScreen Direct` 两个入口，必须由单一状态机协调硬件解码器（`MediaCodec`）与 `SurfaceView` 的所有权，确保任何时刻只有一路全屏解码管线活跃，杜绝低配电视盒子多实例硬解崩溃。
+### 3.1 三引擎会话仲裁与抢占状态机 (`CastSessionCoordinator`)
+
+Android TV 同时承载 **`Engine A (UxPlay)`**、**`Engine B (QuickScreen Direct)`** 与 **`Engine C (内置 DLNA MediaRenderer:1)`** 三个接收入口，由 `CastSessionCoordinator` 单一状态机统一仲裁共享硬件解码器（`MediaCodec`）、`Media3 ExoPlayer`、`SurfaceView` 与音频输出所有权，杜绝低配电视盒子多实例硬解崩溃、异端越权换片或跨协议指令串流：
+
+- **准入优先（先仲裁、后触碰解码器）**：`QuickScreenCoreBridge` 收到 `session_started` 事件后，严格先调用 `coordinator.onExternalQsdStarted(...)` 校验准入；当处于 `first_locked` 独占锁屏策略被拒绝时，立即调用 `forceDisconnect()` 断开新连接，**绝不触碰正在播放的 `LowLatencySurfaceDecoder` 与 `LowLatencyAudioSink`**，防止破坏在播 `Surface` 与 `hasRenderedFirstFrame` 首帧状态。
+- **跨引擎切换保活 `Surface`**：`UxPlayBridge` 按 `ownedSessionId` 守卫生命周期，仅当 AirPlay 确实持有当前活跃会话时才调用 `videoDecoder.stopDecodingPreservingSurface(clearCsd = true)`，在跨引擎快速抢占期间保持已挂载的 `SurfaceView.holder.surface` 不丢失。
+- **DLNA 默认启用与 PIN 拦截**：内置 DLNA `MediaRenderer:1`（`DlnaMediaRendererServer`）随 `QuickScreenForegroundService` 默认启动；当开启 4 位投屏 PIN（`cast_pin_enabled = true`）时，因标准 UPnP/DLNA 协议不具备 PIN 质询交互机制，服务端自动拒绝 `SetAVTransportURI` 并返回 SOAP Fault `701 Transition not available (PIN required)`。
+- **DLNA 控制端身份绑定、看门狗隔离与跨协议命令隔离**：活跃 DLNA 会话严格绑定至发起控制端统一指纹（归一化源 IP + 非空 `User-Agent` / `X-AV-Client-Info` / `X-DLNA-Client`，局域网与回环均禁止无身份头时退化为纯 IP 认领）。仅归属控制端允许复用当前 `sessionId` 在同会话内换片与执行播控（Play/Pause/Seek/Stop/Volume/Mute），且暂停空闲超时与退订宽限计时器按归属会话与控制端严格隔离——异端或匿名客户端的 `SUBSCRIBE`/`UNSUBSCRIBE`/`GetPositionInfo` 或被拒请求绝不刷新或触发归属会话退出；停止路径在单一临界区内原子核对 `expectedSessionId`、`ownedPlaybackEpoch` 与 `mediaGeneration`，杜绝迟到停止或旧播放器回调误杀新会话。所有发往 `Media3 ExoPlayer` 的远端播控指令均携带协议来源与 `sessionId`，在分发入口与播放器消费侧双重校验，杜绝 AirPlay 与 DLNA 跨协议串流；直投视频在 H.264 兼容重试仍失败时自动按原 `(sessionId, mediaGeneration)` 退出回待机并在待机页提示原因。
 
 ```mermaid
 stateDiagram-v2
     [*] --> IDLE : "启动展示待机布局"
-    IDLE --> PIN_CHALLENGE : "收到新连接 (已开启 PIN)"
-    IDLE --> CASTING_QSD : "QuickScreen Direct 免密通过"
+    IDLE --> PIN_CHALLENGE : "收到新连接 (已开启 PIN · Direct/AirPlay)"
+    IDLE --> CASTING_QSD : "QuickScreen Direct 准入通过"
     IDLE --> CASTING_AP_MIRROR : "AirPlay 镜像连接"
-    IDLE --> CASTING_AP_VIDEO : "AirPlay /play HLS URL"
+    IDLE --> CASTING_AP_VIDEO : "AirPlay /play 或 DLNA SetAVTransportURI (未开 PIN)"
     IDLE --> CASTING_AP_AUDIO : "AirPlay RAOP 纯音频"
 
-    PIN_CHALLENGE --> CASTING_QSD : "PIN 校验成功"
+    PIN_CHALLENGE --> CASTING_QSD : "PIN HMAC 校验成功"
     PIN_CHALLENGE --> IDLE : "PIN 失败或超时"
 
-    CASTING_QSD --> RECONNECT_GRACE : "Wi-Fi 瞬时丢包/断链"
+    CASTING_QSD --> RECONNECT_GRACE : "Wi-Fi 瞬时断链"
     RECONNECT_GRACE --> CASTING_QSD : "15s 内 RESUME_SESSION 成功"
     RECONNECT_GRACE --> IDLE : "15s 超时或主动取消"
 
-    CASTING_QSD --> CASTING_AP_MIRROR : "LAST_WINS 抢占 (通知旧发送端)"
-    CASTING_AP_MIRROR --> CASTING_QSD : "LAST_WINS 抢占 (断开 UxPlay)"
-    CASTING_AP_VIDEO --> CASTING_QSD : "LAST_WINS 抢占 (释放 ExoPlayer)"
+    CASTING_QSD --> CASTING_AP_MIRROR : "last_wins 抢占 (通知旧发送端)"
+    CASTING_QSD --> CASTING_AP_VIDEO : "last_wins 抢占 (AirPlay / DLNA 接管)"
+    CASTING_AP_MIRROR --> CASTING_QSD : "last_wins 抢占 (断开 UxPlay)"
+    CASTING_AP_VIDEO --> CASTING_QSD : "last_wins 抢占 (释放 ExoPlayer)"
+    CASTING_AP_MIRROR --> CASTING_AP_VIDEO : "last_wins 抢占 (AirPlay / DLNA 视频)"
 
     CASTING_QSD --> IDLE : "用户断开 / 电脑休眠"
     CASTING_AP_MIRROR --> IDLE : "iOS 停止镜像"
-    CASTING_AP_VIDEO --> IDLE : "播放结束 / 遥控器返回"
+    CASTING_AP_VIDEO --> IDLE : "播放结束 / DLNA Stop / 遥控器返回"
     CASTING_AP_AUDIO --> IDLE : "停止音频投送"
 ```
 
-### 3.2 双引擎与共享低延迟渲染管线
+#### 三引擎跨协议抢占矩阵
 
-1. **Engine A — AirPlay Receiver (`UxPlay` JNI 封装)**：
-   - 通过 Android NDK CMake 编译 `UxPlay` C 核心（同时生成 `arm64-v8a` 与 `armeabi-v7a` `.so`），移除桌面端 GStreamer 依赖，改由 JNI 直接回调 Kotlin/NDK 层。
-   - **mDNS 同步**：使用 Android `NsdManager` 或内嵌轻量 DNS-SD 广播 `_airplay._tcp` 与 `_raop._tcp`，当用户在手机网页修改「当前房间名称」时自动注销并重新发布服务名。
-   - **视频镜像解码**：`UxPlay` 解密 FairPlay 镜像帧（非 DRM 常规屏幕流）输出 H.264/HEVC NAL 单元 → 交给共享 `LowLatencySurfaceDecoder`。
-   - **视频 URL 直投**：`UxPlay` 解析苹果 `/play` plist 请求中的 HLS/MP4 URL 及起始进度，回调交给 **AndroidX Media3 `ExoPlayer`**（启用本地反向事件上报播放进度、暂停、快进状态回 iOS 锁屏控制中心）。
-   - **纯音频 RAOP**：解码 ALAC/AAC → 写入共享低延迟 `AudioTrack`，同时解析 DAAP 曲目元数据与封面图，在待机界面展示当前播放卡片。
-2. **Engine B — `QuickScreen Direct` 接收器**：
-   - 通过 `UniFFI` 启动 Rust `QuickScreenReceiver`，输出重组后的 H.264/HEVC Annex-B 帧与 Opus 解码后的 48kHz Stereo PCM。
-3. **共享硬解与音频输出组件**：
-   - **`LowLatencySurfaceDecoder`**：封装 `MediaCodec`，在 Android 11+ 配置 `MediaFormat.KEY_LOW_LATENCY = 1` 与厂商低延迟扩展键（高通/晶晨/瑞芯微常见低延迟解码参数），直接绑定到 `SurfaceView.holder.surface` 实现零纹理拷贝硬件合成。
-   - **`LowLatencyAudioSink`**：采用 `AudioTrack.Builder().setPerformanceMode(PERFORMANCE_MODE_LOW_LATENCY)`（48kHz / 16-bit PCM / Stereo），根据视频帧 PTS 做轻量唇音同步（偏差 `> 40ms` 时平滑丢帧/补静音）。
+| 当前活跃会话 | 新接入请求 | `last_wins`（默认：后投抢占） | `first_locked`（先到先得锁） |
+| :--- | :--- | :--- | :--- |
+| **`QuickScreen Direct`** | **`QuickScreen Direct`** | 向旧发送端发 `PREEMPTED` 并断链，切入新 Direct 会话 | 拒绝新连接（`REJECT: BUSY_LOCKED`），保持原 Direct 不中断 |
+| **`QuickScreen Direct`** | **AirPlay（镜像/视频/音频）** | 向旧 Direct 发 `PREEMPTED` 并释放硬解，切入新 AirPlay 会话 | 拒绝新 AirPlay 会话，保持原 Direct 不中断 |
+| **`QuickScreen Direct`** | **DLNA 视频** | 若未开 PIN，向旧 Direct 发 `PREEMPTED` 并切入 DLNA `ExoPlayer`；开启 PIN 返回 SOAP Fault `701 (PIN required)` | 返回 SOAP Fault `701 Transition not available`，保持原 Direct 不中断 |
+| **AirPlay（镜像/视频/音频）** | **`QuickScreen Direct`** | 停止旧 AirPlay（保活 `Surface`），切入新 Direct 会话 | 拒绝新 Direct（`REJECT: BUSY_LOCKED`），保持原 AirPlay 不中断 |
+| **AirPlay（镜像/视频/音频）** | **AirPlay（新设备/模式）** | 停止旧 AirPlay 并切入新 AirPlay 会话 | 拒绝新 AirPlay 会话，保持原 AirPlay 不中断 |
+| **AirPlay（镜像/视频/音频）** | **DLNA 视频** | 若未开 PIN，停止旧 AirPlay 并切入 DLNA `ExoPlayer`（播控指令按协议与 `sessionId` 隔离） | 返回 SOAP Fault `701 Transition not available`，保持原 AirPlay 不中断 |
+| **DLNA 视频** | **`QuickScreen Direct`** | 停止当前 DLNA `ExoPlayer` 并重置 DLNA 会话状态，切入新 Direct 会话 | 拒绝新 Direct（`REJECT: BUSY_LOCKED`），保持当前 DLNA 播放不中断 |
+| **DLNA 视频** | **AirPlay（镜像/视频/音频）** | 停止当前 DLNA `ExoPlayer` 并重置 DLNA 会话状态，切入新 AirPlay 会话 | 拒绝新 AirPlay 会话，保持当前 DLNA 播放不中断 |
+| **DLNA 视频** | **DLNA 视频（同归属控制端）** | 校验控制端指纹匹配后，复用当前 `sessionId` 同会话换片（开启 PIN 仍拒返回 `701`） | **允许**归属控制端复用当前 `sessionId` 同会话换片与播控 |
+| **DLNA 视频** | **DLNA 视频（异端或归属不明）** | 按新会话抢占：淘汰旧会话、签发新 `sessionId` 并绑定至新控制端指纹 | 按新会话仲裁并拒绝：返回 SOAP Fault `701 Transition not available`，原 URL 与归属不变 |
 
-### 3.3 嵌入式本地 Web 配置服务与持久化
-- **Ktor CIO Server** 运行在独立前台服务（`ForegroundService`）中，监听 `0.0.0.0:9980`（端口冲突时自动递增探测并同步更新二维码 URL）。
-- **静态前端**：轻量无框架或极简构建的响应式 H5 单页，打包在 `app/src/main/assets/web-admin/`。
-- **实时联动**：手机端滑动「Logo 大小」或「公司名称字号」时，通过 `/ws/v1/events` WebSocket 发送节流预览指令，Compose UI 直接驱动 `StateFlow<QuickScreenUiState>` 实现零卡顿大屏缩放。
-- **本地存储与克隆**：配置以原子写（先写 `.tmp` 再 `rename`）保存在 `filesDir/config.json`，媒体文件位于 `filesDir/media/`；导出 `.qsbackup.zip` 时打包 `config.json + media/`，导入时校验 JSON Schema 版本并支持勾选「保留本机房间名」。
+### 3.2 三引擎与共享低延迟解码容错管线
 
-### 3.4 Android TV 系统级常驻与国内盒子适配
-- **32/64 位双架构**：全量编译 `armeabi-v7a` + `arm64-v8a`（解决大量 64 位芯片但刷写 32 位 Android TV OS 的国产电视与投影仪无法安装问题）。
-- **开机自启**：监听 `BOOT_COMPLETED` 广播；针对 Android 10+ 后台启动 Activity 限制，在首次启用开机自启时引导授予「显示在其他应用上层 (`SYSTEM_ALERT_WINDOW`)」权限。
-- **防休眠与防烧屏**：Activity 保持 `FLAG_KEEP_SCREEN_ON`；开启 OLED 保护后，待机根容器每 60 秒按李萨如微轨迹平滑平移 `±3dp`。
+1. **Engine A — AirPlay Receiver (`UxPlay` 真源码 CMake + JNI)**：
+   - 通过 `android-tv/app/src/main/cpp/CMakeLists.txt` 真源码静态编译 vendored **`FDH2/UxPlay`**（含 `llhttp`、`playfair`、`fairplay_v2` 及 `android_dnssd_shim.c`）+ **`libplist`** + Android NDK Prefab **`OpenSSL`**（`openssl::crypto`），全量构建 `arm64-v8a` 与 `armeabi-v7a` 双架构 `libquickscreen_jni.so`，完全移除桌面端 GStreamer 依赖。
+   - **mDNS 去重热更新**：`android_dnssd_shim.c` 将 DNS-SD 注册桥接到 Android `NsdManager` 发布 `_airplay._tcp` 与 `_raop._tcp`；`UxPlayBridge` 维护 `lastAdvertisedBroadcastName` 实现广播名去重热更新，避免非房间名配置变更引发无意义的服务注销与重播。
+   - **三路媒体分发**：镜像 H.264/HEVC NAL 帧直送共享 `LowLatencySurfaceDecoder`；`/play` HLS/MP4 URL 与进度交由 **AndroidX Media3 `ExoPlayer`** 并反向汇报播放状态；RAOP 音频经 `RaopAudioDecoder` 解码后送入共享 `LowLatencyAudioSink`。
+2. **Engine B — `QuickScreen Direct` 接收器 (`QuickScreenCoreBridge` + `quickscreen_core_jni.cpp`)**：
+   - 通过 `quickscreen_core_jni.cpp` 直接调用 `libquickscreen_core.so` C-ABI，支持 `9870..9880` 端口冲突顺延与持久化 TLS 自签证书加载。
+   - 使用独立守护线程（`qs-core-event-poll` / `qs-core-video-poll` / `qs-core-audio-poll`）轮询控制事件、完整 Annex-B 视频帧与 48kHz 16-bit Stereo PCM 音频帧；停止时通过 `qs_receiver_stop` 唤醒阻塞调用并 `join` 全部轮询线程实现无竞态退出。
+3. **Engine C — 内置 DLNA `MediaRenderer:1` 接收器 (`DlnaMediaRendererServer`)**：
+   - 位于 `tv-web` 模块，纯 Java `ServerSocket` + `MulticastSocket` 零第三方依赖实现标准 UPnP/DLNA `MediaRenderer:1`（DMR-1.50），随 `QuickScreenForegroundService` **默认启动**：HTTP 监听 `TCP 9988`（冲突自动顺延 `9988..9997`），SSDP 监听组播 `239.255.255.250:1900`（响应 `M-SEARCH` 并周期广播 `NOTIFY ssdp:alive`），设备 `friendlyName` 与 `UDN` 分别与房间广播名及持久化 `device_id` 联动。
+   - 完整实现 `AVTransport:1`（`SetAVTransportURI` / `Play` / `Pause` / `Stop` / `Seek` / `GetPositionInfo` / `GetTransportInfo` / `GetMediaInfo`）、`RenderingControl:1`（音量/静音）与 `ConnectionManager:1`（`GetProtocolInfo`）及 **UPnP GENA 1.0 事件订阅生命周期与异步 `NOTIFY` 推送**（保存 `SID`、回调 URL 列表、订阅超时与递增 `SEQ`，订阅即推送 `SEQ: 0` 初始快照，播放态/音量/静音变更时通过独立后台线程异步推送 `<e:propertyset><e:property><LastChange>...</LastChange></e:property></e:propertyset>`，支持续订与失效/未知 `SID` 返回 `412 Precondition Failed`），面向爱奇艺、腾讯视频、B站、优酷等主流国内视频 App 免装直投；媒体流复用于共享 **AndroidX Media3 `ExoPlayer`**（`activeMode = "dlna_video"`）。
+   - 开启 4 位投屏 PIN 时自动拒绝 `SetAVTransportURI` 并返回 SOAP Fault `701 Transition not available (PIN required)`；活跃会话严格绑定发起控制端统一指纹（归一化源 IP + 非空 `User-Agent` / `X-AV-Client-Info` / `X-DLNA-Client`，无纯 IP 回退），看门狗活动时间与退订计时严格按归属控制端隔离，停止与播放器退出均按 `(expectedSessionId, mediaGeneration)` 原子校验。
+4. **共享硬解与容错组件 (`LowLatencySurfaceDecoder` & `LowLatencyAudioSink`)**：
+   - **编解码器能力对齐 (`alignVideoDimensions`)**：配置前查询 `MediaCodecInfo.CodecCapabilities.videoCapabilities`，按硬件 `widthAlignment`/`heightAlignment` 及宽高上下界强制偶数对齐归一化，彻底规避如 16" MacBook Pro `1728×1117` 等奇数高度触发 `MediaCodec.configure` 崩溃的问题。
+   - **`FEATURE_LowLatency` 门控与二级配置回退**：Android 11+ 仅在解码器声明支持 `FEATURE_LowLatency` 时写入 `KEY_LOW_LATENCY = 1`，并附加实时优先级（`KEY_PRIORITY = 0`）及高通/晶晨/瑞芯微低延迟厂商键；若增强格式 `configure/start` 失败，自动销毁重试 **最小基线 `MediaFormat`**（`tryStartCodec` 二级回退），绝不向 UI 或轮询线程抛出未捕获异常。
+   - **分辨率/模式切换清空旧 CSD**：严禁在同一 Buffer 混设 `BUFFER_FLAG_CODEC_CONFIG` 与 `BUFFER_FLAG_KEY_FRAME`；收到 `mode_switched` 或 `updateStreamFormat` 变更 MIME/尺寸时，主动清空旧 `cachedCsd`（`clearCachedCsd()`）并请求 `FORCE_IDR`，杜绝旧 SPS/PPS/VPS 重放导致花屏或卡死。
+   - **真实裁剪显示尺寸计算**：输出循环捕获 `INFO_OUTPUT_FORMAT_CHANGED` 后，在 `resolveOutputDimensions` 中优先按 `crop-left`、`crop-right`、`crop-top`、`crop-bottom` 计算真实显示宽高并更新 `_videoSize`，驱动 Compose 视图精确等比信箱居中（Letterboxing）。
+   - **低延迟音频输出 (`LowLatencyAudioSink`)**：采用 `AudioTrack` `PERFORMANCE_MODE_LOW_LATENCY`（48kHz / 16-bit Stereo PCM），结合解码器最近渲染视频 PTS 执行轻量唇音同步。
+
+### 3.3 嵌入式 Ktor Web 服务、受管配对与媒体热刷新
+
+- **嵌入式 Ktor CIO 服务 (`WebAdminServer`)**：运行于 `QuickScreenForegroundService` 中，默认监听 **`0.0.0.0:9980`**（端口冲突自动递增顺延并同步更新二维码 URL），挂载 `SameOriginGuard` 同源保护拦截跨站请求；静态 H5 SPA 打包于 `app/src/main/assets/web-admin/`（同步内置于 `tv-web` classpath）。
+- **WebSocket 首帧 `AUTH` 鉴权与 `1008` 强制断开**：`/ws/v1/events` **绝不在 URL 中传递 Token**，建链后要求首帧发送 `{"type":"AUTH","token":...,"pairing_token":...}` 完成鉴权；当管理员密码变更、开启受管模式且未配对或电视端撤销配对会话时，服务端推送错误通知并立即以 **`1008 Policy Violation`（`CloseReason.Codes.VIOLATED_POLICY`）** 主动关闭受影响连接。
+- **受管配对注册表 (`ManagedPairingRegistry`)**：开启受管模式后，网页端需先发起配对请求生成 6 位核验码与轮询密钥；电视端弹出 `ManagedPairingApprovalOverlay` 供遥控器确认批准后签发限时配对令牌，并支持在电视端抽屉随时撤销单个或全部已授权会话。
+- **`PREVIEW_BRAND_STYLE` 30Hz 实时状态流**：手机端拖动滑块时通过 WebSocket 以节流 30Hz 发送实时预览帧，覆盖 Logo 高度（`24–160dp`）、公司/房间/时间/日期字号与对齐方式、**右侧信息面板几何（宽度 `24–58%`、四周边距 `0–96dp`、背景不透明度 `0–100%`）** 以及 **左下角二维码样式（尺寸 `24–180dp`、纯码 / 带文字模式）**；服务端自动 `clamped()` 边界校验并按 `config_version` 过滤过期帧，驱动 Compose `StateFlow` 零卡顿大屏预览（10 秒无操作自动超时清除）。
+- **媒体唯一路径原子写与零闪烁热刷新**：
+  - `MediaStorageService` 为每次上传的 Logo 与壁纸生成随机唯一路径（`logo-<10hex>.<ext>` / `wp-<10hex>.<ext>`，通过 `.tmp` 临时文件原子替换落盘）；
+  - 上传 Logo 时采用 **先落盘 → 提交 `MutableStateFlow<QuickScreenConfig>` → 再清理旧文件**（`saveLogoFromFile(..., deferCleanup = true)` → `configRepository.update` → `cleanupPreviousLogos`）的三步提交序，既以路径变更规避 `StateFlow` 等值合并跳过刷新，又彻底消除切换瞬间的缺图闪烁；
+  - `QuickScreenApp` 全局实现 Coil `ImageLoaderFactory`，开启 `addLastModifiedToFileCacheKey(true)` 并注册 `SvgDecoder.Factory()`；待机 UI 通过 `buildMediaFileCacheKey` 按 `path:lastModified:length` 构造 `memoryCacheKey` / `diskCacheKey`，保证本地媒体替换后即时生效。
+- **配置双备份与克隆**：`QuickScreenConfigRepository` 以 `config.json` + `config.json.bak` 原子双写落盘，主文件损坏自动从 `.bak` 恢复，双损坏进入写保护安全模式；支持 `.qsbackup.zip` 全量导出/导入（可选保留本机房间名）与 `ApkUpdateValidator` 升级包预检。
+
+### 3.4 沉浸式全屏、系统常驻与 OLED 像素微移分层
+
+- **双 ABI 与开机自启**：全量编译 `armeabi-v7a` + `arm64-v8a` 兼容 64 位芯片刷 32 位 OS 的国产电视/盒子；`BootCompletedReceiver` 监听 `BOOT_COMPLETED`，Android 10+ 引导授予 `SYSTEM_ALERT_WINDOW` 权限。
+- **沉浸式全屏无黑边**：`MainActivity.applyImmersiveFullscreen()` 启用 **`WindowCompat.setDecorFitsSystemWindows(window, false)`** 并配合 `WindowInsetsControllerCompat` 隐藏系统状态栏与导航栏（`BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE`），在 `onWindowFocusChanged` 重新应用，彻底消除系统栏留黑。
+- **OLED 像素微移分层 (`resolveStandbyShiftOffsets`)**：保持 `FLAG_KEEP_SCREEN_ON` 防止待机息屏；开启 OLED 保护时，**底层 `WallpaperSurface` 始终固定在 `(0, 0)` 满屏边缘贴合（零黑边露底）**，仅对前景信息卡片与左下角二维码层施加每 60 秒 `±3dp` 的李萨如轨迹微移（`computeLissajousShift`）。
 
 ---
 
 ## 4. macOS 原生客户端架构 (`macos/`, Swift 6 + SwiftUI/AppKit)
 
-最低基线 **macOS 14.2 (Sonoma)**，单 `.app` 拖入 `/Applications` 即用，**全程零内核扩展、零虚拟声卡驱动、零管理员密码安装**。
+最低基线 **macOS 14.2 (Sonoma)**，单 `.app` 拖入 `/Applications` 即用，**全程零内核扩展、零虚拟声卡驱动、零管理员密码安装**。工程拆分为 `CQuickScreenCore`（C-ABI 头文件模块）、`CoreBridge`（Rust FFI 封装）、`QuickScreenKit`（会话控制与时钟/状态模型）、`QuickScreenSystem`（CoreGraphics / ScreenCaptureKit / VideoToolbox / CoreAudio 系统引擎）与 `QuickScreenApp`（SwiftUI/AppKit UI）。
 
 ```mermaid
 flowchart LR
     subgraph DisplayMode["画面来源选择 (3 种桌面模式)"]
-        phys["物理显示器 (mirror · 镜像模式)"]
-        vdisp["CGVirtualDisplay (extend · 扩展副屏 · HiDPI)"]
-        appwin["SCContentFilter(desktopIndependentWindow:) (app_window · 共享应用窗口)"]
+        phys["物理显示器 (mirror: keep_native / fit_16x9 硬件镜像)"]
+        vdisp["CGVirtualDisplay (extend · 扩展副屏 · 600x338mm Retina HiDPI)"]
+        appwin["SCContentFilter desktopIndependentWindow (app_window · 共享窗口)"]
     end
 
-    sck["ScreenCaptureKit (SCStream · 60fps NV12)"]
-    vt["VideoToolbox (VTCompressionSession · HEVC/H.264 · Zero B-Frame)"]
-    tap["CoreAudio CATapDescription (全局 / stereoMixdownOfProcesses 单应用隐私音频 · .muted)"]
-    opus["Opus 编码器 (48kHz Stereo · 10ms 帧)"]
-    core["quickscreen-core (Rust via UniFFI · UDP/TCP + 15s 重连保活)"]
+    sck["ScreenCaptureKit (SCStream · 60fps NV12 · preservesAspectRatio=true)"]
+    vt["VideoToolboxEncoder (HEVC/H.264 · Zero B-Frame · CSD/IDR 分离)"]
+    clock["SessionMediaClock (音视频共享单调时钟)"]
+    tap["CoreAudio CATapDescription (全系统 / owningPID 单应用隐私音频 · .muted)"]
+    core["quickscreen-core (Rust C-ABI via CoreBridge · UDP 9871 / TCP 9870)"]
 
     phys --> sck
     vdisp --> sck
     appwin --> sck
+    clock -. "统一单调 PTS" .-> sck
+    clock -. "统一单调 PTS" .-> tap
     sck --> vt
     vt --> core
-    tap --> opus
-    opus --> core
+    tap -- "48kHz 16-bit Stereo PCM" --> core
 ```
 
-### 4.1 关键系统模块实现
+### 4.1 `CGVirtualDisplay` Objective-C Runtime 桥接与 Retina PPI 约束
 
-1. **零驱动虚拟扩展副屏 (`CGVirtualDisplay` Objective-C Bridge)**：
-   - 封装 CoreGraphics 私有类 `CGVirtualDisplayDescriptor`、`CGVirtualDisplay`、`CGVirtualDisplaySettings`、`CGVirtualDisplayMode`（因采用 Developer ID + Apple 公证 DMG 直发，非 Mac App Store 上架，完全合法可用）。
-   - **排列位置记忆**：将目标电视的 `device_id` 哈希为稳定的 `uint32_t serialNum` 与固定 `vendorID/productID`，使 macOS `WindowServer` 自动记住用户上次把该电视拖在 MacBook 左/右/上方的位置。
-   - **HiDPI 清晰文字模式**：设置 `settings.hiDPI = 1`，同时注册 `3840×2160@60Hz` 逻辑/物理模式与 `1920×1080@60Hz` 逻辑模式（底层以 4K 帧缓冲渲染 2x Retina 字体），办公看代码/PPT 极其锐利。
-   - **15 秒网络闪断保活**：网络异常时不释放 `CGVirtualDisplay` 引用，仅暂停编码器推流并启动 Rust 层指数退避重连（`200ms → 500ms → 1s`，最多 15s）；仅在用户主动断开、收到 `NSWorkspace.willSleepNotification` / 锁屏事件或 15 秒超时时销毁虚拟显示器。
-2. **超低延迟采集与硬编 (`ScreenCaptureKit` + `VideoToolbox`)**：
-   - 使用 `SCStream` 支持三种桌面捕获模式：
-     - `mirror`：捕获选定的物理 `SCDisplay`；
-     - `extend`：捕获刚创建的虚拟 `CGVirtualDisplay` 对应 `SCDisplay`；
-     - `app_window`：通过 `SCContentFilter(desktopIndependentWindow: targetWindow)` 仅捕获单个应用窗口（按窗口实际像素尺寸自适应流分辨率，彻底屏蔽其他窗口、桌面壁纸及系统通知弹窗）。
-   - 统一配置 `minimumFrameInterval = 1/60s`、`pixelFormat = NV12`、`showsCursor = true`、`queueDepth = 3`。
-   - 直接把 `CMSampleBuffer` 的 `CVPixelBuffer` 零拷贝送入 `VTCompressionSession`：
-     - 优先协商 **HEVC (`kCMVideoCodecType_HEVC`)**，若电视不支持则自动回退 **H.264 High Profile**；
-     - 强制关闭重排帧：`kVTCompressionPropertyKey_RealTime = true`、`kVTCompressionPropertyKey_AllowFrameReordering = false`（Zero B-Frames，消除编码端重排延迟）；
-     - 收到 Rust 层 `on_force_keyframe_requested` 回调时，下一帧附带 `kVTEncodeFrameOptionKey_ForceKeyFrame = true`。
-3. **零驱动系统音频截获、单应用隐私音频与本机静音 (`CATapDescription`)**：
-   - **镜像 / 扩展副屏模式 (`mirror` / `extend`)**：使用 macOS 14.2+ 新增的 `CATapDescription(stereoGlobalTapButExcludeProcesses: [selfProcessObject])` 配合 `AudioHardwareCreateProcessTap`，挂入私有 CoreAudio Aggregate Device 读取全系统混音 PCM 流。
-   - **共享应用窗口隐私音频模式 (`app_window`)**：将目标 `SCWindow` 所属应用的 PID 解析为 CoreAudio `AudioObjectID`（`kAudioHardwarePropertyTranslatePIDToProcessObject`），改用 `CATapDescription(stereoMixdownOfProcesses: [targetAppProcessObject])` 仅截获该应用的立体声混音，**其他后台应用（如 IM 聊天、邮件提醒、系统提示音）既不会泄露到会议室电视，也不会被静音干扰本机**。
-   - 当用户开启「声音通过 QuickScreen 播放」且未勾选「本机同时发声」时，设置 `tapDescription.muteBehavior = .muted`——macOS 原生把对应音频独占路由到 Tap 流并静音物理扬声器，**无需篡改系统音量滑块**；断开投屏、切换目标窗口或 App 退出时 CoreAudio 自动重建/销毁进程 Tap，**绝不会出现崩溃后 Mac 永久没声音的隐患**。
-4. **混合窗口与菜单栏生命周期 (`NSApplication`)**：
-   - `MenuBarExtra` 常驻顶部菜单栏，共享同一个 Swift `@Observable CastController` 单例状态。
-   - 主窗口关闭时拦截窗口销毁，仅隐藏窗口并保留后台发现与投屏；用户若在偏好设置启用「纯菜单栏模式」，动态调用 `NSApp.setActivationPolicy(.accessory)` 隐藏 Dock 图标。
+`CoreGraphicsVirtualDisplayRuntime` 动态桥接 CoreGraphics 私有类 `CGVirtualDisplayDescriptor`、`CGVirtualDisplay`、`CGVirtualDisplaySettings` 与 `CGVirtualDisplayMode`（采用 Developer ID + Apple 公证直发，不走 Mac App Store）：
+
+- **严格 `+1` 所有权转移与零僵尸虚拟屏**：动态 IMP 调用 `+alloc`、`-initWithDescriptor:` 与 `-initWithWidth:height:refreshRate:` 时，使用 `Unmanaged<AnyObject>` 承接 `+alloc` 返回值，以 `allocated.toOpaque()` 传入 `init` IMP 后通过 `.takeRetainedValue()` 精确移交 `+1` 所有权给 Swift ARC（杜绝 Swift ARC 隐式多一次 retain 导致 `WindowServer` 残留无法注销的僵尸虚拟屏）；同时模式宽高参数严格匹配 CoreGraphics 32 位 `UInt32` 类型编码。实例由 `DisplayBox` 持有，销毁时在 `autoreleasepool { box.object = nil }` 中同步释放。
+- **Retina PPI 物理尺寸约束 (`600×338 mm`)**：`VirtualDisplayConfiguration.defaultSizeInMillimeters` 统一配置为 **`600×338 mm`（27 寸 16:9，4K 下 `~162.5 PPI`）**，满足 macOS `WindowServer` 对 HiDPI 显示器的上线像素密度阈值——彻底规避按 55 寸电视真实尺寸 `1218×685 mm`（仅 `~80 PPI`）创建时被 `WindowServer` 静默拒绝上线或取消 HiDPI 的缺陷。
+- **热切换与排列记忆**：底层描述符强制 `maxPixelsWide >= 3840`、`maxPixelsHigh >= 2160`，支持会话运行中通过 `applySettings:` 热切换 `1080p60 ↔ 4K60 / 4K HiDPI`；基于目标电视 `deviceID` 计算 FNV-1a 32-bit 哈希并同时写入 `serialNum` 与 `serialNumber` 双键（配合固定 `vendorID = 0x5153`、`productID = 0x1001`），使 `WindowServer` 持久化记住该电视相对 MacBook 的上下左右排列位置，并在创建瞬时失败时执行短退避重试与备选序列号兜底。
+
+### 4.2 镜像模式双比例无拉伸与原生 `16:9` 硬件镜像
+
+- **全链路无拉伸**：所有 `SCStreamConfiguration` 统一启用 `preservesAspectRatio = true`（`minimumFrameInterval = 1/60s`、`pixelFormat = NV12`、`showsCursor = true`、`queueDepth = 3`），严禁将 16:10 / 刘海屏强行拉伸为 16:9。
+- **`keep_native`（保持原屏比例）**：直接采集选定的物理显示器，经 `CastController.normalizedWindowResolution` 按偶数对齐等比归一化输出（例如 16" MacBook Pro `1728×1117 → 1670×1080`），电视端等比居中展示无裁剪无畸变。
+- **`fit_16x9`（铺满 16:9 电视屏幕）**：
+  1. `VirtualDisplayConfiguration.makeMirror16x9` 使用独立序列号盐值 **`mirror16x9-hidpi:<deviceID>`**（与扩展副屏的 `deviceID` 排列缓存隔离，不污染用户扩展屏位置记忆）创建 `[3840×2160@60, 1920×1080@60]`、`hiDPI = true` 虚拟主屏；
+  2. `CoreGraphicsDisplayMirrorController` 异步轮询 `CGGetOnlineDisplayList` 等待虚拟屏上线（最长 4s），随后在 `@MainActor` 执行 `CGBeginDisplayConfiguration` + `CGConfigureDisplayMirrorOfDisplay(..., .forAppOnly)` 建立硬件镜像集合（若正向镜像被拒则自动尝试虚拟屏镜像物理屏的双向回退）；
+  3. 采集镜像集合中的 `1920×1080` 1:1 画面推流；断开、切换回 `keep_native` 或进程异常退出时，通过显式 `unmirrorDisplay` + `waitForUnmirroredRestoration` 叠加 `.forAppOnly` 内核级自动回滚，无损恢复 Mac 原生分辨率。
+- **`PhysicalDisplayEnumerator` 与拓扑重排容错**：基于 `CGGetOnlineDisplayList` 枚举物理显示器并过滤 QuickScreen 自身虚拟屏（`0x5153:0x1001`），确保硬件镜像期间物理源列表与 15 秒断网保活目标校验稳定不丢失；`ScreenCaptureEngine.resolveTargetDisplay` 轮询目标显示器上线超时设为 **`5000ms`**，并容忍显示拓扑切换瞬间的 `SCShareableContent` 瞬态错误（仅在缺少屏幕录制权限时立即抛出 `permissionDenied`）。
+
+### 4.3 VideoToolbox `CSD`/IDR 分离、单调时钟与零驱动隐私音频
+
+1. **VideoToolbox 硬编与 `CSD`/IDR 分离 (`VideoToolboxEncoder`)**：
+   - 自动将编码尺寸偶数对齐，强制启用硬件编码、`kVTCompressionPropertyKey_RealTime = true`、`kVTCompressionPropertyKey_AllowFrameReordering = false`（Zero B-Frame），优先协商 **HEVC (`Main`)** 并支持回退 **H.264 (`High`)**；收到接收端 `FORCE_IDR` 时对下一帧附带 `kVTEncodeFrameOptionKey_ForceKeyFrame = true`。
+   - **独立 `CSD` 与 IDR 分离**：在 `extractAnnexBFrames` 中，遇到关键帧时先提取 `CMFormatDescription` 中的参数集（HEVC VPS/SPS/PPS 或 H.264 SPS/PPS）作为独立的 `isCodecConfig = true` 帧发送，随后再发送 `isKeyFrame = true` 的 IDR 切片帧，与 Android `MediaCodec` 的 `BUFFER_FLAG_CODEC_CONFIG` / `BUFFER_FLAG_KEY_FRAME` 分离约束完全契合。
+2. **共享单调时钟与 15s 宽限期保活 (`SessionMediaClock` & `ContinuousClock`)**：
+   - `SessionMediaClock` 基于 `DispatchTime.now().uptimeNanoseconds` 为视频采集（`ScreenCaptureEngine`）与音频采集（`CoreAudioProcessTapBackend`）提供统一单调毫秒级 PTS，确保投屏中途开启或切换音频时音画始终同源同步。
+   - `CastController` 在网络闪断时使用 Swift **`ContinuousClock`** 精确计时 15 秒宽限期：期间仅暂停推流并后台重连，**保留 `CGVirtualDisplay` 与硬件镜像拓扑不销毁**，避免 MacBook 窗口瞬间跳回主屏；仅在主动断开、系统休眠或 15 秒超时后销毁虚拟屏。
+3. **零驱动隐私音频 (`CATapDescription`) 与 100% 恢复守护**：
+   - **全系统音频（`mirror` / `extend`）**：使用 macOS 14.2+ `CATapDescription(stereoGlobalTapButExcludeProcesses: [selfProcessObject])` 经 `AudioHardwareCreateProcessTap` 挂载至私有 CoreAudio Aggregate Device，采集并转换为 48kHz 16-bit Stereo PCM 推流。
+   - **单应用隐私音频（`app_window`）**：通过 `kAudioHardwarePropertyTranslatePIDToProcessObject` 将目标窗口 `owningPID` 转换为 CoreAudio `AudioObjectID`，使用 `CATapDescription(stereoMixdownOfProcesses: [targetAppProcessObject])` 仅采集该应用混音（严格隐私不变量：**绝不回退为全系统 Tap**，避免 IM/邮件通知声泄露到会议室大屏）。若目标应用暂未注册 CoreAudio 音频对象，临时通过 `SCStream` 应用级音频回调兜底，同时 `SystemAudioTapEngine` 启动 **1 秒周期自动升级监视器**，待应用发声注册后无缝切换回主进程 Tap。
+   - **无残留本机静音与 `atexit` 守护**：本机静音通过动态修改 `tapDescription.muteBehavior = .muted / .unmuted` 实现，不篡改系统音量；`ActiveTapCleanupRegistry` 登记全部活跃 Tap 与 Aggregate Device 并注册 **`atexit`** 紧急销毁钩子，确保进程正常退出或异常终止时 100% 恢复 Mac 本机扬声器输出。
+
+### 4.4 混合窗口与菜单栏生命周期 (`NSApplication`)
+
+- `MenuBarExtra` 常驻顶部菜单栏，与主窗口共享同一个 `@MainActor @Observable CastController` 状态容器。
+- 主窗口关闭时拦截销毁仅隐藏窗口，保持后台发现与投屏；启用「纯菜单栏模式」时动态切换 `NSApp.setActivationPolicy(.accessory)` 隐藏 Dock 图标。
 
 ---
 
 ## 5. Windows 客户端架构 (`windows/`, Phase 2 · Rust + Tauri v2)
 
-最低基线 **Windows 10 2004+ / Windows 11**，直接将 `quickscreen-core` 作为原生 Rust crate 链接，无 FFI 序列化损耗。
+最低基线 **Windows 10 2004+ / Windows 11**，直接将 `quickscreen-core` 作为原生 Rust crate 链接（无 FFI 序列化损耗），严格复用同一套 **`TCP 9870`（TLS 1.3 控制 + 通道 1 交错媒体回退）**、**`UDP 9871`（低延迟媒体）** 与 16 字节 `0xA1` 媒体分片协议。
 
-1. **界面层（Tauri v2）**：轻量 WebView2 主窗口 + 原生系统托盘（System Tray Popover），关闭主窗口最小化至托盘。
+1. **界面层（Tauri v2）**：轻量 WebView2 主窗口 + 原生系统托盘（System Tray Popover），关闭主窗口最小化至托盘；完整支持房间发现、6 位快连码、PIN 校验与 TLS TOFU 指纹钉扎。
 2. **屏幕采集与 GPU 硬编**：
-   - 使用 `Windows.Graphics.Capture`（WGC，支持多显示器与虚拟显示器，兼容性优于旧 DXGI）捕获 `ID3D11Texture2D`；
-   - 通过 **Media Foundation Hardware MFT**（自动调度 NVIDIA NVENC / AMD AMF / Intel QuickSync）在 GPU 显存内完成零拷贝低延迟 H.264/HEVC 编码（`CODECAPI_AVLowLatencyMode = true`、`B-Frame = 0`）。
+   - 使用 `Windows.Graphics.Capture`（WGC，支持物理屏、虚拟显示器与单应用窗口采集，兼容性优于旧 DXGI）获取 `ID3D11Texture2D`；
+   - 通过 **Media Foundation Hardware MFT**（自动调度 NVIDIA NVENC / AMD AMF / Intel QuickSync）在 GPU 显存内完成零拷贝低延迟 H.264/HEVC 编码（`CODECAPI_AVLowLatencyMode = true`、`B-Frame = 0`，同样保持独立 `CSD` 与 IDR 分离及无拉伸比例归一化）。
 3. **音频采集与静音守护**：
-   - 使用 `WASAPI Loopback` 采集系统默认渲染终端音频，经 Opus 编码推流；
-   - 开启电视播放声音时通过 `IAudioEndpointVolume` 记录原静音态并静音物理输出（使用局部进程退出守护句柄 + Watchdog 确保异常退出时立即恢复本机声音）。
-4. **虚拟扩展副屏 (`IddCx` 开源已签名驱动集成与优雅降级)**：
-   - **标准安装包（MSI/NSIS）**：集成成熟开源已签名 `IddCx` 虚拟显示驱动（如 `Virtual-Display-Driver` 生态方案），安装期请求一次 UAC 管理员权限完成驱动注册；客户端通过命名管道/IOCTL 按需热插拔 1080p60 / 4K60 虚拟显示器。
-   - **免驱动绿色降级**：启动时检测驱动状态；未安装驱动时完全解锁「镜像屏幕 + 声音转发」，仅在点击「作为扩展副屏」时引导一键提权安装虚拟屏驱动组件。
+   - 使用 `WASAPI Loopback`（以及 Windows 10 20348+ 进程级 Loopback 扩展）采集 48kHz 16-bit Stereo PCM（支持后续协议音频编码扩展）；
+   - 开启电视播放声音时通过 `IAudioEndpointVolume` 记录原静音态并静音物理输出，配合进程退出守护句柄 + Watchdog 确保异常退出时立即恢复本机声音。
+4. **虚拟扩展副屏 (`IddCx` 开源已签名驱动集成与免驱降级)**：
+   - **标准安装包（MSI/NSIS）**：集成成熟开源已签名 `IddCx` 虚拟显示驱动，安装期请求一次 UAC 管理员权限完成注册；运行时通过命名管道 / IOCTL 按需热插拔 1080p60 / 4K60 虚拟副屏，并在 15 秒断网宽限期内保持虚拟屏不掉线。
+   - **免驱动绿色降级**：启动时自动探测驱动状态；未安装驱动时直接开放「镜像屏幕 + 声音转发」，仅在用户选择「扩展副屏」时引导一键提权安装驱动组件。

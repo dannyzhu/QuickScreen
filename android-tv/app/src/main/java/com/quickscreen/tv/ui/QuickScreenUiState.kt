@@ -40,6 +40,28 @@ data class PixelShiftOffset(
     val yDp: Float = 0f,
 )
 
+enum class TvNetworkTransport {
+    WIFI,
+    ETHERNET,
+    OTHER,
+    DISCONNECTED,
+}
+
+data class TvNetworkConnectionInfo(
+    val transport: TvNetworkTransport = TvNetworkTransport.DISCONNECTED,
+    val ssid: String? = null,
+    val bandLabel: String? = null,
+    val linkSpeedMbps: Int? = null,
+)
+
+internal fun sanitizeWifiSsid(raw: String?): String? {
+    val cleaned = raw?.trim()?.removePrefix("\"")?.removeSuffix("\"")?.trim() ?: return null
+    if (cleaned.isEmpty()) return null
+    if (cleaned.equals("<unknown ssid>", ignoreCase = true)) return null
+    if (cleaned.equals("0x", ignoreCase = true)) return null
+    return cleaned
+}
+
 data class QuickScreenUiState(
     val config: QuickScreenConfig = QuickScreenConfig(),
     val preview: BrandStylePreview? = null,
@@ -60,6 +82,10 @@ data class QuickScreenUiState(
     val directCertSha256: String? = null,
     val pendingPairingRequests: List<PendingPairingRequest> = emptyList(),
     val approvedPairingSessions: List<ApprovedPairingSession> = emptyList(),
+    val displayWidth: Int = 1920,
+    val displayHeight: Int = 1080,
+    val displayRefreshHz: Int = 60,
+    val networkInfo: TvNetworkConnectionInfo = TvNetworkConnectionInfo(),
 ) {
     val effectiveStyle: EffectiveBrandStyle
         get() = EffectiveBrandStyle(
@@ -126,6 +152,41 @@ data class QuickScreenUiState(
 
     val formattedDirectCertFingerprint: String?
         get() = formatCertFingerprintBlocks(directCertSha256)
+
+    val formattedDisplayResolution: String
+        get() {
+            val w = maxOf(displayWidth, displayHeight).takeIf { it > 0 } ?: 1920
+            val h = minOf(displayWidth, displayHeight).takeIf { it > 0 } ?: 1080
+            val hz = displayRefreshHz.takeIf { it > 0 } ?: 60
+            return when {
+                w >= 3840 && h >= 2160 -> "4K ${w}×${h}@${hz}Hz"
+                w >= 2560 && h >= 1440 -> "2K ${w}×${h}@${hz}Hz"
+                w >= 1920 && h >= 1080 -> "1080p ${w}×${h}@${hz}Hz"
+                w >= 1280 && h >= 720 -> "720p ${w}×${h}@${hz}Hz"
+                else -> "${w}×${h}@${hz}Hz"
+            }
+        }
+
+    val formattedNetworkSummary: String
+        get() = when {
+            networkInfo.transport == TvNetworkTransport.WIFI -> {
+                val effectiveSsid = sanitizeWifiSsid(networkInfo.ssid)
+                    ?: config.display.wifiSsid.trim().takeIf { it.isNotBlank() }
+                val band = networkInfo.bandLabel?.takeIf { it.isNotBlank() }
+                when {
+                    effectiveSsid != null && band != null -> "Wi-Fi: $effectiveSsid ($band)"
+                    effectiveSsid != null -> "Wi-Fi: $effectiveSsid"
+                    band != null -> "Wi-Fi 已连接 ($band)"
+                    else -> "Wi-Fi 已连接"
+                }
+            }
+            networkInfo.transport == TvNetworkTransport.ETHERNET -> "有线网络已连接"
+            networkInfo.transport == TvNetworkTransport.OTHER || lanIp.isNotBlank() -> "局域网已连接"
+            else -> "网络未连接"
+        }
+
+    val displayAndNetworkSummary: String
+        get() = "$formattedDisplayResolution · $formattedNetworkSummary"
 }
 
 /**
