@@ -9,6 +9,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import java.util.Locale
 import java.util.concurrent.CopyOnWriteArrayList
 
 enum class CastState {
@@ -131,7 +132,7 @@ class CastSessionCoordinator(
     private val engineSink: EngineEventSink = EngineEventSink.NoOp,
     private val mdnsAdvertiser: MdnsAdvertiser = MdnsAdvertiser.NoOp,
     private val appVersion: String = "1.0.0",
-    private val supportedCodecs: List<String> = listOf("h265", "h264"),
+    supportedCodecs: List<String> = listOf("h265", "h264"),
     maxResolution: String = "3840x2160@60",
     codecCapabilities: String = "",
     private val gracePeriodSec: Int = 15,
@@ -155,6 +156,8 @@ class CastSessionCoordinator(
     private val policyListeners = CopyOnWriteArrayList<(String?, String) -> Unit>()
     private val rotatedSessionIds = ArrayDeque<String>()
     private var config: QuickScreenConfig = initialConfig.clamped()
+    private var currentSupportedCodecs: List<String> = normalizeSupportedCodecs(supportedCodecs)
+        .ifEmpty { DEFAULT_SUPPORTED_CODECS }
     private var currentMaxResolution: String = maxResolution
     private var currentCodecCapabilities: String = codecCapabilities.trim()
     private var nextMediaGeneration: Long = 0L
@@ -211,6 +214,21 @@ class CastSessionCoordinator(
         if (width <= 0 || height <= 0) return
         val formatted = "${maxOf(width, height)}x${minOf(width, height)}@${fps.coerceIn(24, 120)}"
         updateMaxResolution(formatted)
+    }
+
+    fun supportedCodecsList(): List<String> = synchronized(lock) {
+        currentSupportedCodecs
+    }
+
+    fun updateSupportedCodecs(codecs: List<String>) {
+        val normalized = normalizeSupportedCodecs(codecs)
+        if (normalized.isEmpty()) return
+        synchronized(lock) {
+            if (normalized != currentSupportedCodecs) {
+                currentSupportedCodecs = normalized
+                publishMdnsIfNeeded()
+            }
+        }
     }
 
     fun codecCapabilities(): String = synchronized(lock) {
@@ -1039,7 +1057,10 @@ class CastSessionCoordinator(
         )
         val sessionId = PinAuth.generateToken("sess")
         val token = PinAuth.generateToken("tok")
-        val codec = supportedCodecs.firstOrNull { it in request.supportedCodecs } ?: "h264"
+        val requestedCodecs = normalizeSupportedCodecs(request.supportedCodecs)
+        val codec = currentSupportedCodecs.firstOrNull { it in requestedCodecs }
+            ?: currentSupportedCodecs.firstOrNull()
+            ?: "h264"
         val generation = allocateMediaGenerationLocked()
         activeSessionToken = token
         _state.value = CastSessionSnapshot(
@@ -1156,7 +1177,7 @@ class CastSessionCoordinator(
             "id" to config.deviceId,
             "room" to config.room.roomName,
             "org" to config.brand.companyName,
-            "codecs" to supportedCodecs.joinToString(","),
+            "codecs" to currentSupportedCodecs.joinToString(","),
             "max_res" to currentMaxResolution,
             "pin" to if (config.security.castPinEnabled) "1" else "0",
             "busy" to if (_state.value.isBusy) "1" else "0",
@@ -1175,5 +1196,11 @@ class CastSessionCoordinator(
 
     companion object {
         private const val MAX_ROTATED_SESSION_IDS = 32
+        private val DEFAULT_SUPPORTED_CODECS = listOf("h265", "h264")
+
+        private fun normalizeSupportedCodecs(codecs: List<String>): List<String> =
+            codecs.mapNotNull { raw ->
+                raw.trim().lowercase(Locale.US).takeIf { it.isNotEmpty() }
+            }.distinct()
     }
 }

@@ -949,4 +949,56 @@ class CastSessionCoordinatorTest {
         assertEquals(3, advertiser.publications.size)
         assertNull(advertiser.publications.last().txt["codec_caps"])
     }
+
+    @Test
+    fun `updateSupportedCodecs normalizes updates mDNS codecs TXT and restricts QSD codec selection`() = runTest {
+        val advertiser = RecordingAdvertiser()
+        val coordinator = CastSessionCoordinator(
+            initialConfig = QuickScreenConfig(),
+            scope = this,
+            mdnsAdvertiser = advertiser,
+            supportedCodecs = listOf("h265", "h264"),
+        )
+
+        assertEquals(listOf("h265", "h264"), coordinator.supportedCodecsList())
+        assertEquals(1, advertiser.publications.size)
+        assertEquals("h265,h264", advertiser.publications.last().txt["codecs"])
+
+        // Update to AVC-only -> republishes mDNS TXT codecs=h264
+        coordinator.updateSupportedCodecs(listOf(" H264 ", "h264", ""))
+        assertEquals(listOf("h264"), coordinator.supportedCodecsList())
+        assertEquals(2, advertiser.publications.size)
+        assertEquals("h264", advertiser.publications.last().txt["codecs"])
+
+        // Idempotent & empty updates do not re-publish
+        coordinator.updateSupportedCodecs(listOf("h264"))
+        coordinator.updateSupportedCodecs(emptyList())
+        coordinator.updateSupportedCodecs(listOf("   "))
+        assertEquals(listOf("h264"), coordinator.supportedCodecsList())
+        assertEquals(2, advertiser.publications.size)
+
+        // QSD session offered [h265, h264] must select h264 when TV only supports [h264]
+        val avcAdmitted = coordinator.requestQsdSession(
+            IncomingQsdSession(
+                clientId = "mac-avc",
+                clientName = "MacBook Pro",
+                supportedCodecs = listOf("h265", "h264"),
+            ),
+        ) as SessionAdmission.Admitted
+        assertEquals("h264", avcAdmitted.selectedCodec)
+        coordinator.endSession(avcAdmitted.sessionId)
+
+        // Update to HEVC-only -> republishes mDNS TXT codecs=h265 and selects h265
+        coordinator.updateSupportedCodecs(listOf("h265"))
+        assertEquals(listOf("h265"), coordinator.supportedCodecsList())
+        assertEquals("h265", advertiser.publications.last().txt["codecs"])
+        val hevcAdmitted = coordinator.requestQsdSession(
+            IncomingQsdSession(
+                clientId = "mac-hevc",
+                clientName = "Mac Studio",
+                supportedCodecs = listOf("h265", "h264"),
+            ),
+        ) as SessionAdmission.Admitted
+        assertEquals("h265", hevcAdmitted.selectedCodec)
+    }
 }

@@ -14,6 +14,7 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import java.io.File
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -54,12 +55,20 @@ class QuickScreenCoreBridge(
         private set
 
     private var handlePtr: Long = 0L
+    private var cachedSupportedCodecs: List<String> = listOf("h265", "h264")
     private var eventThread: Thread? = null
     private var videoThread: Thread? = null
     private var audioThread: Thread? = null
 
     @Volatile
     internal var forceDisconnectHookForTest: (() -> Boolean)? = null
+
+    @Volatile
+    internal var setSupportedCodecsHookForTest: ((String) -> Int)? = null
+
+    internal fun cachedSupportedCodecsForTest(): List<String> = synchronized(handleLock) {
+        cachedSupportedCodecs
+    }
 
     init {
         nativeLoaded = runCatching {
@@ -120,6 +129,13 @@ class QuickScreenCoreBridge(
 
         synchronized(handleLock) {
             handlePtr = ptr
+            val codecsCsv = cachedSupportedCodecs.joinToString(",")
+            if (codecsCsv.isNotBlank()) {
+                val rc = nativeSetSupportedCodecs(ptr, codecsCsv)
+                if (rc != 0) {
+                    Log.w(TAG, "nativeSetSupportedCodecs('$codecsCsv') returned $rc")
+                }
+            }
         }
         certSha256 = nativeGetCertSha256(ptr)
         isListening = true
@@ -188,6 +204,20 @@ class QuickScreenCoreBridge(
         if (activePtr == 0L) return false
         val rc = nativeUpdatePolicy(activePtr, pinOrNull, preemptionPolicy)
         return rc == 0
+    }
+
+    fun setSupportedCodecs(codecs: List<String>): Boolean {
+        val normalized = codecs
+            .mapNotNull { it.trim().lowercase(Locale.US).takeIf { codec -> codec.isNotEmpty() } }
+            .distinct()
+        if (normalized.isEmpty()) return false
+        val csv = normalized.joinToString(",")
+        synchronized(handleLock) {
+            cachedSupportedCodecs = normalized
+            setSupportedCodecsHookForTest?.let { return it.invoke(csv) == 0 }
+            if (!nativeLoaded || handlePtr == 0L) return false
+            return nativeSetSupportedCodecs(handlePtr, csv) == 0
+        }
     }
 
     fun setExternalBusy(casterName: String?): Boolean {
@@ -371,6 +401,7 @@ class QuickScreenCoreBridge(
     private external fun nativePollVideoFrame(handlePtr: Long, timeoutMs: Int, outMeta: LongArray): ByteArray?
     private external fun nativePollAudioFrame(handlePtr: Long, timeoutMs: Int, outPtsMs: LongArray): ByteArray?
     private external fun nativeUpdatePolicy(handlePtr: Long, pinOrNull: String?, preemptionPolicy: Int): Int
+    private external fun nativeSetSupportedCodecs(handle: Long, codecsCsv: String): Int
     private external fun nativeSetExternalBusy(handlePtr: Long, casterNameOrNull: String?): Int
     private external fun nativePreemptActive(handlePtr: Long, byClientName: String): Int
     private external fun nativeForceDisconnect(handlePtr: Long): Int

@@ -730,4 +730,112 @@ final class DiscoveryAndFavoritesTests: XCTestCase {
         XCTAssertEqual(decodedLegacy.codecCapabilities, "")
         XCTAssertEqual(decodedLegacy.resolutionSpec, DeviceResolutionSpec(width: 1920, height: 1080, refreshRateHz: 60))
     }
+
+    func testS1CodecIntersectionResolutionSpecIfSupportedAndAllFourScenarios() throws {
+        // 1. AVC-only TV (declared [.h264] + codec_caps only h264)
+        let avcOnly = DiscoveredDevice(
+            id: "tv-avc",
+            roomName: "AVC Only",
+            host: "192.168.1.10",
+            port: 9870,
+            supportedCodecs: [.h264],
+            maxResolution: "3840x2160@60",
+            codecCapabilities: "h264:3840x2160@60"
+        )
+        XCTAssertEqual(avcOnly.effectiveSupportedCodecs, [.h264])
+        XCTAssertNil(avcOnly.resolutionSpecIfSupported(for: .h265))
+        XCTAssertEqual(avcOnly.resolutionSpecIfSupported(for: .h264), DeviceResolutionSpec(width: 3840, height: 2160, refreshRateHz: 60))
+        XCTAssertEqual(avcOnly.preferredCodecs(forWidth: 3840, height: 2160), [.h264])
+        XCTAssertEqual(avcOnly.preferredCodecs(forWidth: 1920, height: 1080), [.h264])
+
+        // Even if supportedCodecs defaulted to [.h265, .h264], non-empty codec_caps omitting h265 intersects to [.h264]
+        let avcFromCapsOnly = DiscoveredDevice(
+            id: "tv-avc-caps",
+            roomName: "AVC Caps Only",
+            host: "192.168.1.11",
+            port: 9870,
+            supportedCodecs: [.h265, .h264],
+            maxResolution: "3840x2160@60",
+            codecCapabilities: "h264:3840x2160@60"
+        )
+        XCTAssertEqual(avcFromCapsOnly.effectiveSupportedCodecs, [.h264])
+        XCTAssertNil(avcFromCapsOnly.resolutionSpecIfSupported(for: .h265))
+        XCTAssertEqual(avcFromCapsOnly.preferredCodecs(forWidth: 3840, height: 2160), [.h264])
+
+        // 2. HEVC-only TV
+        let hevcOnly = DiscoveredDevice(
+            id: "tv-hevc",
+            roomName: "HEVC Only",
+            host: "192.168.1.12",
+            port: 9870,
+            supportedCodecs: [.h265],
+            maxResolution: "3840x2160@60",
+            codecCapabilities: "h265:3840x2160@60"
+        )
+        XCTAssertEqual(hevcOnly.effectiveSupportedCodecs, [.h265])
+        XCTAssertNil(hevcOnly.resolutionSpecIfSupported(for: .h264))
+        XCTAssertEqual(hevcOnly.resolutionSpecIfSupported(for: .h265), DeviceResolutionSpec(width: 3840, height: 2160, refreshRateHz: 60))
+        XCTAssertEqual(hevcOnly.preferredCodecs(forWidth: 3840, height: 2160), [.h265])
+
+        // 3. Dual codec asymmetric caps
+        let dualAsym = DiscoveredDevice(
+            id: "tv-dual",
+            roomName: "Dual Asym",
+            host: "192.168.1.13",
+            port: 9870,
+            supportedCodecs: [.h265, .h264],
+            maxResolution: "3840x2160@60",
+            codecCapabilities: "h265:1920x1080@60,h264:3840x2160@60"
+        )
+        XCTAssertEqual(dualAsym.effectiveSupportedCodecs, [.h265, .h264])
+        XCTAssertEqual(dualAsym.preferredCodecs(forWidth: 3840, height: 2160), [.h264, .h265])
+        XCTAssertEqual(dualAsym.preferredCodecs(forWidth: 1920, height: 1080), [.h265, .h264])
+
+        // 4. Legacy TV without codec_caps falls back to maxResolution ONLY for effectiveSupportedCodecs
+        let legacyDual = DiscoveredDevice(
+            id: "tv-legacy-dual",
+            roomName: "Legacy Dual",
+            host: "192.168.1.14",
+            port: 9870,
+            supportedCodecs: [.h265, .h264],
+            maxResolution: "1920x1080@60",
+            codecCapabilities: ""
+        )
+        XCTAssertEqual(legacyDual.effectiveSupportedCodecs, [.h265, .h264])
+        XCTAssertEqual(legacyDual.resolutionSpecIfSupported(for: .h265), DeviceResolutionSpec(width: 1920, height: 1080, refreshRateHz: 60))
+        XCTAssertEqual(legacyDual.resolutionSpecIfSupported(for: .h264), DeviceResolutionSpec(width: 1920, height: 1080, refreshRateHz: 60))
+        XCTAssertEqual(legacyDual.preferredCodecs(forWidth: 1920, height: 1080), [.h265, .h264])
+
+        let legacyAVC = DiscoveredDevice(
+            id: "tv-legacy-avc",
+            roomName: "Legacy AVC",
+            host: "192.168.1.15",
+            port: 9870,
+            supportedCodecs: [.h264],
+            maxResolution: "1920x1080@60",
+            codecCapabilities: ""
+        )
+        XCTAssertEqual(legacyAVC.effectiveSupportedCodecs, [.h264])
+        XCTAssertNil(legacyAVC.resolutionSpecIfSupported(for: .h265))
+        XCTAssertEqual(legacyAVC.resolutionSpecIfSupported(for: .h264), DeviceResolutionSpec(width: 1920, height: 1080, refreshRateHz: 60))
+        XCTAssertEqual(legacyAVC.preferredCodecs(forWidth: 1920, height: 1080), [.h264])
+
+        // 5. BootstrapProbeMetadata decodes supported_codecs JSON and carries it into DiscoveredDevice
+        let probeJSON = """
+        {
+          "device_id": "tv-bootstrap-avc",
+          "room_name": "Bootstrap AVC TV",
+          "max_res": "3840x2160@60",
+          "codec_caps": "h264:3840x2160@60",
+          "supported_codecs": ["h264"]
+        }
+        """
+        let decodedProbe = try JSONDecoder().decode(BootstrapProbeMetadata.self, from: Data(probeJSON.utf8))
+        XCTAssertEqual(decodedProbe.supported_codecs, ["h264"])
+        let endpoint = try QuickConnectResolver.resolve("192.168.1.16:9870")
+        let probedDevice = BootstrapProbeMetadata.resolveProbedDevice(from: decodedProbe, endpoint: endpoint)
+        XCTAssertEqual(probedDevice.supportedCodecs, [.h264])
+        XCTAssertEqual(probedDevice.effectiveSupportedCodecs, [.h264])
+        XCTAssertEqual(probedDevice.preferredCodecs(forWidth: 3840, height: 2160), [.h264])
+    }
 }

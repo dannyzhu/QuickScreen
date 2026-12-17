@@ -1301,6 +1301,18 @@ class WebAdminServerTest {
             val boot = json.parseToJsonElement(bootRes.bodyAsText()).jsonObject
             assertEquals("1920x1080@60", boot["max_res"]!!.jsonPrimitive.content)
             assertEquals("h265:1920x1080@60,h264:3840x2160@60", boot["codec_caps"]!!.jsonPrimitive.content)
+            assertEquals(
+                listOf("h265", "h264"),
+                boot["supported_codecs"]!!.jsonArray.map { it.jsonPrimitive.content },
+            )
+
+            // Updating coordinator supported codecs reflects immediately in /api/v1/bootstrap
+            coordinator.updateSupportedCodecs(listOf("h264"))
+            val avcBoot = json.parseToJsonElement(client.get("$baseUrl/api/v1/bootstrap").bodyAsText()).jsonObject
+            assertEquals(
+                listOf("h264"),
+                avcBoot["supported_codecs"]!!.jsonArray.map { it.jsonPrimitive.content },
+            )
         }
     }
 

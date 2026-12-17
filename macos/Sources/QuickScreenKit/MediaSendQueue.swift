@@ -1,5 +1,39 @@
 import Foundation
 
+/// Identifies an active `(connectOperationID, captureGeneration)` capture pipeline
+/// so stale callbacks or queued media frames/packets from superseded pipelines are dropped.
+public struct ActiveCaptureToken: Sendable, Equatable {
+    public let opID: UInt64
+    public let generation: UInt64
+
+    public init(opID: UInt64, generation: UInt64) {
+        self.opID = opID
+        self.generation = generation
+    }
+}
+
+/// Thread-safe holder for the currently authorized `ActiveCaptureToken`.
+public final class ActiveCaptureTokenBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var currentToken: ActiveCaptureToken?
+
+    public init(_ initial: ActiveCaptureToken? = nil) {
+        self.currentToken = initial
+    }
+
+    public func get() -> ActiveCaptureToken? {
+        lock.withLock { currentToken }
+    }
+
+    public func set(_ token: ActiveCaptureToken?) {
+        lock.withLock { currentToken = token }
+    }
+
+    public func matches(_ token: ActiveCaptureToken) -> Bool {
+        lock.withLock { currentToken == token }
+    }
+}
+
 /// Bounded, strictly-ordered media send queue preventing unbounded unstructured `Task`
 /// spawning under network backpressure.
 ///
@@ -13,20 +47,21 @@ public final class MediaSendQueue: @unchecked Sendable {
     }
 
     private enum QueueItem: Sendable {
-        case video(EncodedVideoFrame)
-        case audio(EncodedAudioPacket)
+        case video(EncodedVideoFrame, ActiveCaptureToken?)
+        case audio(EncodedAudioPacket, ActiveCaptureToken?)
     }
 
     public let maxVideoFrames: Int
     public let maxAudioPackets: Int
 
     private let transport: any CastTransporting
+    private let activeTokenBox: ActiveCaptureTokenBox?
     private let onVideoFrameDropped: @Sendable () -> Void
 
     private let lock = NSLock()
     private var generation: UInt64 = 0
-    private var videoQueue: [EncodedVideoFrame] = []
-    private var audioQueue: [EncodedAudioPacket] = []
+    private var videoQueue: [(frame: EncodedVideoFrame, token: ActiveCaptureToken?)] = []
+    private var audioQueue: [(packet: EncodedAudioPacket, token: ActiveCaptureToken?)] = []
     private var isDraining = false
     private var drainTask: Task<Void, Never>?
     private var droppedVideoFrames = 0
@@ -37,11 +72,13 @@ public final class MediaSendQueue: @unchecked Sendable {
         transport: any CastTransporting,
         maxVideoFrames: Int = 8,
         maxAudioPackets: Int = 32,
+        activeTokenBox: ActiveCaptureTokenBox? = nil,
         onVideoFrameDropped: @escaping @Sendable () -> Void = {}
     ) {
         self.transport = transport
         self.maxVideoFrames = max(1, maxVideoFrames)
         self.maxAudioPackets = max(1, maxAudioPackets)
+        self.activeTokenBox = activeTokenBox
         self.onVideoFrameDropped = onVideoFrameDropped
     }
 
@@ -51,7 +88,11 @@ public final class MediaSendQueue: @unchecked Sendable {
         }
     }
 
-    public func enqueueVideo(_ frame: EncodedVideoFrame) {
+    public func enqueueVideo(_ frame: EncodedVideoFrame, token: ActiveCaptureToken? = nil) {
+        if let token, let activeTokenBox, !activeTokenBox.matches(token) {
+            return
+        }
+
         var didDrop = false
         var shouldStartDrain = false
         var activeGen: UInt64 = 0
@@ -60,7 +101,7 @@ public final class MediaSendQueue: @unchecked Sendable {
             guard !isClosed else { return }
             if videoQueue.count >= maxVideoFrames {
                 // Preserve codec config (SPS/PPS/VPS) if possible when evicting oldest frame
-                if let dropIdx = videoQueue.firstIndex(where: { !$0.isCodecConfig }) {
+                if let dropIdx = videoQueue.firstIndex(where: { !$0.frame.isCodecConfig }) {
                     videoQueue.remove(at: dropIdx)
                 } else {
                     videoQueue.removeFirst()
@@ -68,7 +109,7 @@ public final class MediaSendQueue: @unchecked Sendable {
                 droppedVideoFrames += 1
                 didDrop = true
             }
-            videoQueue.append(frame)
+            videoQueue.append((frame, token))
             if !isDraining {
                 isDraining = true
                 shouldStartDrain = true
@@ -84,7 +125,11 @@ public final class MediaSendQueue: @unchecked Sendable {
         }
     }
 
-    public func enqueueAudio(_ packet: EncodedAudioPacket) {
+    public func enqueueAudio(_ packet: EncodedAudioPacket, token: ActiveCaptureToken? = nil) {
+        if let token, let activeTokenBox, !activeTokenBox.matches(token) {
+            return
+        }
+
         var shouldStartDrain = false
         var activeGen: UInt64 = 0
 
@@ -94,7 +139,7 @@ public final class MediaSendQueue: @unchecked Sendable {
                 audioQueue.removeFirst()
                 droppedAudioPackets += 1
             }
-            audioQueue.append(packet)
+            audioQueue.append((packet, token))
             if !isDraining {
                 isDraining = true
                 shouldStartDrain = true
@@ -160,10 +205,12 @@ public final class MediaSendQueue: @unchecked Sendable {
                     }
                     // Prioritize audio packets (small, latency sensitive) while keeping FIFO per stream
                     if !self.audioQueue.isEmpty {
-                        return .audio(self.audioQueue.removeFirst())
+                        let entry = self.audioQueue.removeFirst()
+                        return .audio(entry.packet, entry.token)
                     }
                     if !self.videoQueue.isEmpty {
-                        return .video(self.videoQueue.removeFirst())
+                        let entry = self.videoQueue.removeFirst()
+                        return .video(entry.frame, entry.token)
                     }
                     self.isDraining = false
                     self.drainTask = nil
@@ -172,9 +219,15 @@ public final class MediaSendQueue: @unchecked Sendable {
 
                 guard let item = nextItem else { return }
                 switch item {
-                case .video(let frame):
+                case .video(let frame, let token):
+                    if let token, let box = self.activeTokenBox, !box.matches(token) {
+                        continue
+                    }
                     await self.transport.sendVideoFrame(frame)
-                case .audio(let packet):
+                case .audio(let packet, let token):
+                    if let token, let box = self.activeTokenBox, !box.matches(token) {
+                        continue
+                    }
                     await self.transport.sendAudioPacket(packet)
                 }
             }

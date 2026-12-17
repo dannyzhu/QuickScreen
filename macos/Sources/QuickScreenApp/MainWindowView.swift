@@ -762,7 +762,10 @@ struct MainWindowView: View {
                         )
                     } else {
                         castController.selectedMode = .appWindow
-                        Task { await castController.refreshShareableWindows() }
+                        Task {
+                            await castController.switchMode(to: .appWindow)
+                            await castController.refreshShareableWindows()
+                        }
                     }
                 } else {
                     Task { await castController.switchMode(to: newMode) }

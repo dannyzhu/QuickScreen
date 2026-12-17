@@ -133,6 +133,25 @@ internal fun formatCodecCapabilities(perCodec: Map<String, Triple<Int, Int, Int>
         "$codec:${spec.first}x${spec.second}@${spec.third}"
     }
 
+internal fun resolveSupportedCodecOrder(
+    perCodec: Map<String, Triple<Int, Int, Int>>,
+): List<String> {
+    if (perCodec.isEmpty()) return listOf("h264")
+    val ordered = mutableListOf<String>()
+    for (preferred in listOf("h265", "h264")) {
+        if (perCodec.keys.any { it.trim().equals(preferred, ignoreCase = true) }) {
+            ordered += preferred
+        }
+    }
+    for (rawKey in perCodec.keys) {
+        val normalized = rawKey.trim().lowercase(Locale.US)
+        if (normalized.isNotEmpty() && normalized !in ordered) {
+            ordered += normalized
+        }
+    }
+    return if (ordered.isEmpty()) listOf("h264") else ordered
+}
+
 internal fun intersectDisplayAndDecoderCapabilities(
     displayWidth: Int,
     displayHeight: Int,
@@ -226,14 +245,15 @@ class QuickScreenForegroundService : Service() {
             Log.w(TAG, "Failed to acquire WifiManager.MulticastLock: ${e.message}")
         }.getOrNull()
 
-        val (displaySpec, codecCaps) = detectTvDisplayCapabilities()
-        val (displayW, displayH, displayFps) = displaySpec
+        val displayCaps = detectTvDisplayCapabilities()
+        val (displayW, displayH, displayFps) = displayCaps.displaySpec
         coordinator = CastSessionCoordinator(
             initialConfig = configRepository.current,
             scope = serviceScope,
             appVersion = BuildConfig.VERSION_NAME,
+            supportedCodecs = displayCaps.supportedCodecs,
             maxResolution = "${displayW}x${displayH}@${displayFps}",
-            codecCapabilities = codecCaps,
+            codecCapabilities = displayCaps.codecCaps,
             engineSink = object : EngineEventSink {
                 override fun onPreemptQsd(sessionId: String, byClientName: String) {
                     if (::coreBridge.isInitialized) {
@@ -333,6 +353,7 @@ class QuickScreenForegroundService : Service() {
             videoDecoder = videoDecoder,
             audioSink = audioSink,
         )
+        coreBridge.setSupportedCodecs(displayCaps.supportedCodecs)
 
         val cfg = configRepository.current
         val tlsDir = File(filesDir, "tls")
@@ -523,11 +544,15 @@ class QuickScreenForegroundService : Service() {
     fun currentDisplaySpec(): Triple<Int, Int, Int> = detectTvDisplaySpec()
 
     fun refreshDisplayResolution() {
-        val (spec, codecCaps) = detectTvDisplayCapabilities()
-        val (w, h, fps) = spec
+        val caps = detectTvDisplayCapabilities()
+        val (w, h, fps) = caps.displaySpec
         if (::coordinator.isInitialized) {
             coordinator.updateMaxResolution(w, h, fps)
-            coordinator.updateCodecCapabilities(codecCaps)
+            coordinator.updateCodecCapabilities(caps.codecCaps)
+            coordinator.updateSupportedCodecs(caps.supportedCodecs)
+        }
+        if (::coreBridge.isInitialized) {
+            coreBridge.setSupportedCodecs(caps.supportedCodecs)
         }
     }
 
@@ -559,10 +584,16 @@ class QuickScreenForegroundService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    private fun detectTvDisplaySpec(): Triple<Int, Int, Int> =
-        detectTvDisplayCapabilities().first
+    private data class TvDisplayCapabilities(
+        val displaySpec: Triple<Int, Int, Int>,
+        val codecCaps: String,
+        val supportedCodecs: List<String>,
+    )
 
-    private fun detectTvDisplayCapabilities(): Pair<Triple<Int, Int, Int>, String> {
+    private fun detectTvDisplaySpec(): Triple<Int, Int, Int> =
+        detectTvDisplayCapabilities().displaySpec
+
+    private fun detectTvDisplayCapabilities(): TvDisplayCapabilities {
         val wm = getSystemService(Context.WINDOW_SERVICE) as? WindowManager
         @Suppress("DEPRECATION")
         val supported = runCatching {
@@ -594,7 +625,11 @@ class QuickScreenForegroundService : Service() {
         )
         val unified = perCodec["h265"] ?: perCodec["h264"] ?: perCodec.values.firstOrNull()
             ?: Triple(longEdge, shortEdge, fps)
-        return unified to formatCodecCapabilities(perCodec)
+        return TvDisplayCapabilities(
+            displaySpec = unified,
+            codecCaps = formatCodecCapabilities(perCodec),
+            supportedCodecs = resolveSupportedCodecOrder(perCodec),
+        )
     }
 
     private fun queryHardwareVideoDecoderCaps(): List<HardwareVideoCodecCap> {

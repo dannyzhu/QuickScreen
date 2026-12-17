@@ -77,6 +77,27 @@ public struct PendingCertVerification: Sendable, Equatable, Identifiable {
     }
 }
 
+private struct CaptureTargetPlan: Sendable, Equatable {
+    let mode: CastMode
+    let window: ShareableWindowInfo?
+    let mirrorDisplayID: UInt32?
+    let mirrorAspectMode: MirrorAspectMode
+    let extendPreset: VirtualDisplayPreset
+    let mirrorResolutionPreset: MirrorResolutionPreset
+    let windowResolutionPreset: MirrorResolutionPreset
+    let audioEnabled: Bool
+
+    var audioScope: AudioCaptureScope? {
+        switch mode {
+        case .mirror, .extend:
+            return .systemGlobal
+        case .appWindow:
+            guard let window else { return nil }
+            return .application(pid: window.owningPID)
+        }
+    }
+}
+
 private final class AtomicBoolBox: @unchecked Sendable {
     private let lock = NSLock()
     private var value: Bool
@@ -149,6 +170,10 @@ public final class CastController {
     private var connectOperationID: UInt64 = 0
     private var activeConnectOwnerID: UInt64?
     private var transportOwnerOpID: UInt64? = nil
+    private var virtualDisplayOwnerOpID: UInt64? = nil
+    private var pendingPinPlan: CaptureTargetPlan? = nil
+    private var pendingConnectDeviceAwaitingWindow: DiscoveredDevice? = nil
+    private let activeCaptureToken = ActiveCaptureTokenBox(nil)
     private var isAutoSeedingMirrorDisplay: Bool = false
     private var hasExplicitMirrorSelection: Bool = false
     private let primaryAudioGate = AtomicBoolBox(false)
@@ -188,6 +213,7 @@ public final class CastController {
             transport: transport,
             maxVideoFrames: 8,
             maxAudioPackets: 32,
+            activeTokenBox: activeCaptureToken,
             onVideoFrameDropped: { [screenCapturer] in
                 screenCapturer.requestKeyFrame()
             }
@@ -257,8 +283,14 @@ public final class CastController {
         selectedWindowID = window.id
         lastError = nil
 
-        guard activeSession != nil, selectedMode == .appWindow, case .streaming = state else { return }
-        await switchMode(to: .appWindow)
+        if activeSession != nil, selectedMode == .appWindow, case .streaming = state {
+            await switchMode(to: .appWindow)
+            return
+        }
+
+        if selectedMode == .appWindow {
+            await handleTargetMutationWhileNotStreaming()
+        }
     }
 
     public var currentConnectOperationID: UInt64 {
@@ -302,9 +334,12 @@ public final class CastController {
 
     public func connect(to device: DiscoveredDevice) async {
         let prevOwner = transportOwnerOpID
+        let prevDisplayOwner = virtualDisplayOwnerOpID
         connectOperationID &+= 1
         let opID = connectOperationID
         activeConnectOwnerID = opID
+        pendingConnectDeviceAwaitingWindow = nil
+        pendingPinPlan = nil
 
         cancelGraceTask()
         lastError = nil
@@ -312,49 +347,66 @@ public final class CastController {
         isSubmittingPin = false
 
         if activeSession != nil {
-            await teardownPipelineAndTransport(reason: .userDisconnect, expectedOpID: prevOwner)
+            await teardownPipelineAndTransport(
+                reason: .userDisconnect,
+                expectedOpID: prevOwner,
+                expectedDisplayOpID: prevDisplayOwner
+            )
             guard connectOperationID == opID else { return }
         }
 
         refreshPhysicalDisplays()
 
+        let plannedMirrorDisplayID: UInt32?
         if selectedMode == .mirror {
             do {
-                _ = try requireMirrorDisplayID()
+                plannedMirrorDisplayID = try requireMirrorDisplayID()
             } catch {
                 activeConnectOwnerID = nil
                 lastError = error.localizedDescription
                 state = .idle
                 return
             }
+        } else {
+            plannedMirrorDisplayID = nil
         }
 
+        let plannedWindow: ShareableWindowInfo?
         if selectedMode == .appWindow {
             if selectedWindow == nil {
                 await refreshShareableWindows()
                 guard connectOperationID == opID else { return }
             }
-            guard selectedWindow != nil else {
+            guard let resolvedWindow = selectedWindow else {
                 activeConnectOwnerID = nil
                 lastError = "请先选择要共享的应用窗口"
                 state = .idle
                 return
             }
+            plannedWindow = resolvedWindow
+        } else {
+            plannedWindow = nil
         }
 
         clampPresets(for: device)
+        let plan = makeCaptureTargetPlan(
+            mode: selectedMode,
+            device: device,
+            mirrorDisplayID: plannedMirrorDisplayID,
+            window: plannedWindow
+        )
         state = .connecting(device: device)
 
-        let dims = desiredResolution(for: selectedMode, targetDevice: device)
+        let dims = desiredResolution(for: plan, targetDevice: device)
         let request = CastHandshakeRequest(
             clientID: clientID,
             clientName: clientName,
             supportedCodecs: device.preferredCodecs(forWidth: dims.width, height: dims.height),
-            desiredMode: selectedMode,
+            desiredMode: plan.mode,
             width: dims.width,
             height: dims.height,
             fps: dims.fps,
-            audioEnabled: audioToTVEnabled
+            audioEnabled: plan.audioEnabled
         )
 
         transportOwnerOpID = opID
@@ -367,12 +419,16 @@ public final class CastController {
                 }
             }
 
-            guard connectOperationID == opID else {
-                // Late handshake response after cancel/sleep/new-connect:
+            guard connectOperationID == opID, planMatchesCurrentSelection(plan) else {
+                // Late handshake response after cancel/sleep/new-connect/target-mutation:
                 // tear down only if this operation still owns the transport.
                 if transportOwnerOpID == opID {
                     transportOwnerOpID = nil
                     await transport.disconnect(reason: .userDisconnect)
+                }
+                if connectOperationID == opID {
+                    activeConnectOwnerID = nil
+                    state = .idle
                 }
                 return
             }
@@ -380,12 +436,12 @@ public final class CastController {
             switch outcome {
             case .welcome(let welcome):
                 do {
-                    try await startStreamingPipeline(device: device, welcome: welcome, opID: opID)
+                    try await startStreamingPipeline(device: device, welcome: welcome, opID: opID, plan: plan)
                 } catch is CancellationError {
                     return
                 } catch {
                     guard connectOperationID == opID else { return }
-                    await teardownPipelineAndTransport(reason: .userDisconnect, expectedOpID: opID)
+                    await teardownPipelineAndTransport(reason: .userDisconnect, expectedOpID: opID, expectedDisplayOpID: opID)
                     if connectOperationID == opID {
                         activeConnectOwnerID = nil
                         lastError = error.localizedDescription
@@ -393,6 +449,7 @@ public final class CastController {
                     }
                 }
             case .pinChallenge(let nonce):
+                pendingPinPlan = plan
                 state = .pinRequired(device: device, nonce: nonce)
             case .rejected(let code, let currentCaster):
                 if transportOwnerOpID == opID {
@@ -463,6 +520,10 @@ public final class CastController {
     public func submitPin(_ pin: String) async {
         guard case .pinRequired(let device, _) = state, !isSubmittingPin else { return }
         let opID = connectOperationID
+        guard let plan = pendingPinPlan, planMatchesCurrentSelection(plan) else {
+            await cancelPinEntry()
+            return
+        }
         isSubmittingPin = true
         defer { isSubmittingPin = false }
         lastError = nil
@@ -479,21 +540,28 @@ public final class CastController {
             return
         }
 
-        guard connectOperationID == opID else {
+        guard connectOperationID == opID, planMatchesCurrentSelection(plan) else {
             if transportOwnerOpID == opID {
                 transportOwnerOpID = nil
                 await transport.disconnect(reason: .userDisconnect)
             }
+            if connectOperationID == opID {
+                pendingPinPlan = nil
+                activeConnectOwnerID = nil
+                state = .idle
+            }
             return
         }
 
+        pendingPinPlan = nil
+
         do {
-            try await startStreamingPipeline(device: device, welcome: welcome, opID: opID)
+            try await startStreamingPipeline(device: device, welcome: welcome, opID: opID, plan: plan)
         } catch is CancellationError {
             return
         } catch {
             guard connectOperationID == opID else { return }
-            await teardownPipelineAndTransport(reason: .userDisconnect, expectedOpID: opID)
+            await teardownPipelineAndTransport(reason: .userDisconnect, expectedOpID: opID, expectedDisplayOpID: opID)
             if connectOperationID == opID {
                 activeConnectOwnerID = nil
                 lastError = error.localizedDescription
@@ -507,6 +575,8 @@ public final class CastController {
         let prevOwner = transportOwnerOpID
         connectOperationID &+= 1
         activeConnectOwnerID = nil
+        pendingPinPlan = nil
+        pendingConnectDeviceAwaitingWindow = nil
         isSubmittingPin = false
         state = .idle
         if let prevOwner, transportOwnerOpID == prevOwner {
@@ -518,27 +588,43 @@ public final class CastController {
     public func switchMode(to newMode: CastMode) async {
         guard var session = activeSession, case .streaming = state else {
             selectedMode = newMode
+            await handleTargetMutationWhileNotStreaming()
             return
         }
         let opID = connectOperationID
         let initialGeneration = captureGeneration
 
+        let plannedWindow: ShareableWindowInfo?
         if newMode == .appWindow {
             if selectedWindow == nil {
                 await refreshShareableWindows()
                 guard connectOperationID == opID, captureGeneration == initialGeneration, activeSession != nil else { return }
             }
-            guard selectedWindow != nil else {
+            guard let resolvedWindow = selectedWindow else {
                 lastError = "请先选择要共享的应用窗口"
                 return
             }
+            plannedWindow = resolvedWindow
+        } else {
+            plannedWindow = nil
         }
 
         clampPresets(for: session.device)
+        if newMode == .mirror {
+            refreshPhysicalDisplays()
+        }
+        selectedMode = newMode
+        let plan = makeCaptureTargetPlan(
+            mode: newMode,
+            device: session.device,
+            mirrorDisplayID: newMode == .mirror ? selectedMirrorDisplayID : nil,
+            window: plannedWindow
+        )
 
         // Strict privacy & atomicity: STOP existing audio and screen capture FIRST before starting the new target.
         captureGeneration &+= 1
         let generation = captureGeneration
+        activeCaptureToken.set(nil)
         primaryAudioGate.set(false)
         fallbackAudioGate.set(false)
         sendQueue.reset()
@@ -546,7 +632,7 @@ public final class CastController {
         activeAudioScope = nil
         audioShareStatus = .off
         await screenCapturer.stopCapture()
-        guard connectOperationID == opID, captureGeneration == generation, activeSession != nil else { return }
+        guard connectOperationID == opID, captureGeneration == generation, activeSession != nil, planMatchesCurrentSelection(plan) else { return }
 
         do {
             let captureTarget: CaptureTarget
@@ -554,26 +640,29 @@ public final class CastController {
             let activeDisplayID: UInt32?
             let activeWindow: ShareableWindowInfo?
 
-            switch newMode {
+            switch plan.mode {
             case .extend:
                 let displayID: UInt32
                 if virtualDisplay.isHardwareMirrorActive {
-                    await virtualDisplay.stopAndDestroyDisplayAsync()
-                    guard connectOperationID == opID, captureGeneration == generation, activeSession != nil else { return }
+                    await destroyOwnedVirtualDisplayAsync(expectedOwner: opID)
+                    guard connectOperationID == opID, captureGeneration == generation, activeSession != nil, planMatchesCurrentSelection(plan) else { return }
+                    virtualDisplayOwnerOpID = opID
                     let handle = try virtualDisplay.createDisplay(
                         forDeviceID: session.device.id,
                         name: session.device.roomName,
-                        preset: selectedPreset
+                        preset: plan.extendPreset
                     )
                     displayID = handle.displayID
                 } else if let existing = virtualDisplay.activeDisplay {
-                    try virtualDisplay.updatePreset(selectedPreset)
+                    virtualDisplayOwnerOpID = opID
+                    try virtualDisplay.updatePreset(plan.extendPreset)
                     displayID = existing.displayID
                 } else {
+                    virtualDisplayOwnerOpID = opID
                     let handle = try virtualDisplay.createDisplay(
                         forDeviceID: session.device.id,
                         name: session.device.roomName,
-                        preset: selectedPreset
+                        preset: plan.extendPreset
                     )
                     displayID = handle.displayID
                 }
@@ -583,24 +672,27 @@ public final class CastController {
                 activeWindow = nil
 
             case .mirror:
-                if mirrorAspectMode == .fit16x9 {
-                    let physicalMirrorID = try requireMirrorDisplayID()
+                if plan.mirrorAspectMode == .fit16x9 {
+                    let physicalMirrorID = try requireMirrorDisplayID(preferredID: plan.mirrorDisplayID)
                     let displayID: UInt32
                     if virtualDisplay.isHardwareMirrorActive,
                        virtualDisplay.mirroredPhysicalDisplayID == physicalMirrorID,
                        let existing = virtualDisplay.activeDisplay {
+                        virtualDisplayOwnerOpID = opID
                         displayID = existing.displayID
                     } else {
                         if virtualDisplay.activeDisplay != nil {
-                            await virtualDisplay.stopAndDestroyDisplayAsync()
-                            guard connectOperationID == opID, captureGeneration == generation, activeSession != nil else { return }
+                            await destroyOwnedVirtualDisplayAsync(expectedOwner: opID)
+                            guard connectOperationID == opID, captureGeneration == generation, activeSession != nil, planMatchesCurrentSelection(plan) else { return }
                         }
+                        virtualDisplayOwnerOpID = opID
                         let handle = try await virtualDisplay.startHardwareMirror16x9(
                             physicalDisplayID: physicalMirrorID,
                             forDeviceID: session.device.id,
                             name: session.device.roomName
                         )
-                        guard connectOperationID == opID, captureGeneration == generation, activeSession != nil else {
+                        guard connectOperationID == opID, captureGeneration == generation, activeSession != nil, planMatchesCurrentSelection(plan) else {
+                            await cleanupOrphanedHardwareMirrorIfNeeded(handle: handle, opID: opID)
                             if captureGeneration == generation {
                                 await stopOwnedCaptureResources(expectedOpID: opID)
                             }
@@ -613,9 +705,9 @@ public final class CastController {
                     activeDisplayID = displayID
                     activeWindow = nil
                 } else {
-                    await virtualDisplay.stopAndDestroyDisplayAsync()
-                    guard connectOperationID == opID, captureGeneration == generation, activeSession != nil else { return }
-                    let mirrorID = try requireMirrorDisplayID()
+                    await destroyOwnedVirtualDisplayAsync(expectedOwner: opID)
+                    guard connectOperationID == opID, captureGeneration == generation, activeSession != nil, planMatchesCurrentSelection(plan) else { return }
+                    let mirrorID = try requireMirrorDisplayID(preferredID: plan.mirrorDisplayID)
                     captureTarget = .display(id: mirrorID, preservesAspectRatio: true)
                     desiredAudioScope = .systemGlobal
                     activeDisplayID = mirrorID
@@ -623,9 +715,9 @@ public final class CastController {
                 }
 
             case .appWindow:
-                await virtualDisplay.stopAndDestroyDisplayAsync()
-                guard connectOperationID == opID, captureGeneration == generation, activeSession != nil else { return }
-                guard let window = selectedWindow else {
+                await destroyOwnedVirtualDisplayAsync(expectedOwner: opID)
+                guard connectOperationID == opID, captureGeneration == generation, activeSession != nil, planMatchesCurrentSelection(plan) else { return }
+                guard let window = plan.window else {
                     throw TransportError.protocolError("请先选择要共享的应用窗口")
                 }
                 captureTarget = .window(id: window.id) { [weak self] in
@@ -638,10 +730,10 @@ public final class CastController {
                 activeWindow = window
             }
 
-            let dims = desiredResolution(for: newMode, targetDevice: session.device, preferredCodec: session.codec)
+            let dims = desiredResolution(for: plan, targetDevice: session.device, preferredCodec: session.codec)
             sessionClock.reset()
-            try await transport.sendSwitchMode(mode: newMode, width: dims.width, height: dims.height, fps: dims.fps)
-            guard connectOperationID == opID, captureGeneration == generation, activeSession != nil else {
+            try await transport.sendSwitchMode(mode: plan.mode, width: dims.width, height: dims.height, fps: dims.fps)
+            guard connectOperationID == opID, captureGeneration == generation, activeSession != nil, planMatchesCurrentSelection(plan) else {
                 if captureGeneration == generation {
                     await stopOwnedCaptureResources(expectedOpID: opID)
                 }
@@ -654,9 +746,11 @@ public final class CastController {
                 height: dims.height,
                 fps: dims.fps,
                 codec: session.codec,
-                enableFallbackAudio: (newMode == .appWindow)
+                opID: opID,
+                generation: generation,
+                enableFallbackAudio: (plan.mode == .appWindow)
             )
-            guard connectOperationID == opID, captureGeneration == generation, activeSession != nil else {
+            guard connectOperationID == opID, captureGeneration == generation, activeSession != nil, planMatchesCurrentSelection(plan) else {
                 if captureGeneration == generation {
                     await stopOwnedCaptureResources(expectedOpID: opID)
                 }
@@ -664,21 +758,21 @@ public final class CastController {
             }
 
             await configureAudioForActiveSession(
-                mode: newMode,
+                mode: plan.mode,
                 scope: desiredAudioScope,
                 appName: activeWindow?.appName,
+                audioEnabled: plan.audioEnabled,
                 opID: opID,
                 generation: generation
             )
-            guard connectOperationID == opID, captureGeneration == generation, activeSession != nil else {
+            guard connectOperationID == opID, captureGeneration == generation, activeSession != nil, planMatchesCurrentSelection(plan) else {
                 if captureGeneration == generation {
                     await stopOwnedCaptureResources(expectedOpID: opID)
                 }
                 return
             }
 
-            selectedMode = newMode
-            session.mode = newMode
+            session.mode = plan.mode
             session.width = dims.width
             session.height = dims.height
             session.fps = dims.fps
@@ -699,7 +793,7 @@ public final class CastController {
         } catch {
             guard connectOperationID == opID, captureGeneration == generation else { return }
             // Atomic failure teardown: never leave stale audio, virtual display, or transport active.
-            await teardownPipelineAndTransport(reason: .userDisconnect, expectedOpID: opID)
+            await teardownPipelineAndTransport(reason: .userDisconnect, expectedOpID: opID, expectedDisplayOpID: opID)
             if connectOperationID == opID {
                 activeConnectOwnerID = nil
                 lastError = error.localizedDescription
@@ -712,23 +806,38 @@ public final class CastController {
         let clamped = preset.clamped(to: activeTargetDevice)
         guard selectedPreset != clamped else { return }
         selectedPreset = clamped
-        guard activeSession != nil, selectedMode == .extend, case .streaming = state else { return }
-        await switchMode(to: .extend)
+        if activeSession != nil, selectedMode == .extend, case .streaming = state {
+            await switchMode(to: .extend)
+            return
+        }
+        if selectedMode == .extend {
+            await handleTargetMutationWhileNotStreaming()
+        }
     }
 
     public func selectMirrorDisplay(_ displayID: UInt32) async {
         selectedMirrorDisplayID = displayID
         lastError = nil
-        guard activeSession != nil, selectedMode == .mirror, case .streaming = state else { return }
-        await switchMode(to: .mirror)
+        if activeSession != nil, selectedMode == .mirror, case .streaming = state {
+            await switchMode(to: .mirror)
+            return
+        }
+        if selectedMode == .mirror {
+            await handleTargetMutationWhileNotStreaming()
+        }
     }
 
     public func updateMirrorAspectMode(to aspectMode: MirrorAspectMode) async {
         guard mirrorAspectMode != aspectMode else { return }
         mirrorAspectMode = aspectMode
         lastError = nil
-        guard activeSession != nil, selectedMode == .mirror, case .streaming = state else { return }
-        await switchMode(to: .mirror)
+        if activeSession != nil, selectedMode == .mirror, case .streaming = state {
+            await switchMode(to: .mirror)
+            return
+        }
+        if selectedMode == .mirror {
+            await handleTargetMutationWhileNotStreaming()
+        }
     }
 
     public func updateMirrorResolutionPreset(to preset: MirrorResolutionPreset) async {
@@ -736,8 +845,13 @@ public final class CastController {
         guard mirrorResolutionPreset != clamped else { return }
         mirrorResolutionPreset = clamped
         lastError = nil
-        guard activeSession != nil, selectedMode == .mirror, case .streaming = state else { return }
-        await switchMode(to: .mirror)
+        if activeSession != nil, selectedMode == .mirror, case .streaming = state {
+            await switchMode(to: .mirror)
+            return
+        }
+        if selectedMode == .mirror {
+            await handleTargetMutationWhileNotStreaming()
+        }
     }
 
     public func updateWindowResolutionPreset(to preset: MirrorResolutionPreset) async {
@@ -745,8 +859,13 @@ public final class CastController {
         guard windowResolutionPreset != clamped else { return }
         windowResolutionPreset = clamped
         lastError = nil
-        guard activeSession != nil, selectedMode == .appWindow, case .streaming = state else { return }
-        await switchMode(to: .appWindow)
+        if activeSession != nil, selectedMode == .appWindow, case .streaming = state {
+            await switchMode(to: .appWindow)
+            return
+        }
+        if selectedMode == .appWindow {
+            await handleTargetMutationWhileNotStreaming()
+        }
     }
 
     public func updateQualityTier(to tier: StreamQualityTier) {
@@ -794,7 +913,7 @@ public final class CastController {
         do {
             try await transport.sendSetAudio(enabled: true)
             guard connectOperationID == opID, activeSession != nil, audioToTVEnabled else { return }
-            guard let scope = resolvedAudioScope(for: session.mode) else {
+            guard let scope = resolvedAudioScope(for: session) else {
                 audioShareStatus = .videoOnlySilent(reason: "未找到目标应用音频范围")
                 return
             }
@@ -802,6 +921,7 @@ public final class CastController {
                 mode: session.mode,
                 scope: scope,
                 appName: session.windowAppName,
+                audioEnabled: true,
                 opID: opID,
                 generation: generation
             )
@@ -832,14 +952,21 @@ public final class CastController {
 
     public func disconnect() async {
         let prevOwner = transportOwnerOpID
+        let prevDisplayOwner = virtualDisplayOwnerOpID
         activeConnectOwnerID = nil
+        pendingPinPlan = nil
+        pendingConnectDeviceAwaitingWindow = nil
         connectOperationID &+= 1
         let myTeardownEpoch = connectOperationID
         pendingCertVerification = nil
         isSubmittingPin = false
         cancelGraceTask()
         state = .idle
-        await teardownPipelineAndTransport(reason: .userDisconnect, expectedOpID: prevOwner)
+        await teardownPipelineAndTransport(
+            reason: .userDisconnect,
+            expectedOpID: prevOwner,
+            expectedDisplayOpID: prevDisplayOwner
+        )
         if connectOperationID == myTeardownEpoch {
             state = .idle
         }
@@ -847,12 +974,13 @@ public final class CastController {
 
     public func handleSystemSleepOrScreenLock() async {
         let prevOwner = transportOwnerOpID
+        let prevDisplayOwner = virtualDisplayOwnerOpID
         let shouldCancelOrTeardown: Bool
         switch state {
         case .connecting, .pinRequired, .streaming, .reconnectingGrace:
             shouldCancelOrTeardown = true
         case .idle, .preempted:
-            shouldCancelOrTeardown = (activeSession != nil || graceTask != nil || prevOwner != nil)
+            shouldCancelOrTeardown = (activeSession != nil || graceTask != nil || prevOwner != nil || prevDisplayOwner != nil)
         }
 
         // Always advance connectOperationID & clear pending transient states even when idle
@@ -860,6 +988,8 @@ public final class CastController {
         connectOperationID &+= 1
         let myTeardownEpoch = connectOperationID
         activeConnectOwnerID = nil
+        pendingPinPlan = nil
+        pendingConnectDeviceAwaitingWindow = nil
         pendingCertVerification = nil
         isSubmittingPin = false
 
@@ -867,7 +997,11 @@ public final class CastController {
 
         cancelGraceTask()
         state = .idle
-        await teardownPipelineAndTransport(reason: .hostSleep, expectedOpID: prevOwner)
+        await teardownPipelineAndTransport(
+            reason: .hostSleep,
+            expectedOpID: prevOwner,
+            expectedDisplayOpID: prevDisplayOwner
+        )
         if connectOperationID == myTeardownEpoch {
             state = .idle
         }
@@ -881,21 +1015,143 @@ public final class CastController {
 
     // MARK: - Private Pipeline
 
+    private func makeCaptureTargetPlan(
+        mode: CastMode,
+        device: DiscoveredDevice,
+        mirrorDisplayID: UInt32?,
+        window: ShareableWindowInfo?
+    ) -> CaptureTargetPlan {
+        CaptureTargetPlan(
+            mode: mode,
+            window: mode == .appWindow ? window : nil,
+            mirrorDisplayID: mode == .mirror ? mirrorDisplayID : nil,
+            mirrorAspectMode: mirrorAspectMode,
+            extendPreset: selectedPreset.clamped(to: device),
+            mirrorResolutionPreset: mirrorResolutionPreset.clamped(to: device),
+            windowResolutionPreset: windowResolutionPreset.clamped(to: device),
+            audioEnabled: audioToTVEnabled
+        )
+    }
+
+    private func planMatchesCurrentSelection(_ plan: CaptureTargetPlan) -> Bool {
+        guard selectedMode == plan.mode else { return false }
+        switch plan.mode {
+        case .extend:
+            return selectedPreset == plan.extendPreset
+        case .mirror:
+            if mirrorAspectMode != plan.mirrorAspectMode { return false }
+            if mirrorResolutionPreset != plan.mirrorResolutionPreset { return false }
+            if let plannedDisplayID = plan.mirrorDisplayID,
+               let currentDisplayID = selectedMirrorDisplayID,
+               currentDisplayID != plannedDisplayID {
+                return false
+            }
+            return true
+        case .appWindow:
+            if windowResolutionPreset != plan.windowResolutionPreset { return false }
+            guard let plannedWindow = plan.window else { return false }
+            return selectedWindowID == plannedWindow.id
+        }
+    }
+
+    private func handleTargetMutationWhileNotStreaming() async {
+        let targetDevice: DiscoveredDevice
+        let shouldTeardownExistingAttempt: Bool
+        switch state {
+        case .connecting(let device), .pinRequired(let device, _):
+            targetDevice = device
+            shouldTeardownExistingAttempt = true
+        case .idle:
+            guard let parked = pendingConnectDeviceAwaitingWindow else { return }
+            targetDevice = parked
+            shouldTeardownExistingAttempt = false
+        case .streaming, .reconnectingGrace, .preempted:
+            return
+        }
+
+        if shouldTeardownExistingAttempt {
+            let prevTransportOwner = transportOwnerOpID
+            let prevDisplayOwner = virtualDisplayOwnerOpID
+            connectOperationID &+= 1
+            let mutationEpoch = connectOperationID
+            activeConnectOwnerID = nil
+            pendingPinPlan = nil
+            isSubmittingPin = false
+            cancelGraceTask()
+
+            if selectedMode == .appWindow && selectedWindow == nil {
+                pendingConnectDeviceAwaitingWindow = targetDevice
+                state = .idle
+                await teardownPipelineAndTransport(
+                    reason: .userDisconnect,
+                    expectedOpID: prevTransportOwner,
+                    expectedDisplayOpID: prevDisplayOwner
+                )
+                if connectOperationID == mutationEpoch {
+                    state = .idle
+                }
+                return
+            }
+
+            pendingConnectDeviceAwaitingWindow = nil
+            state = .idle
+            await teardownPipelineAndTransport(
+                reason: .userDisconnect,
+                expectedOpID: prevTransportOwner,
+                expectedDisplayOpID: prevDisplayOwner
+            )
+            guard connectOperationID == mutationEpoch else { return }
+            await connect(to: targetDevice)
+        } else {
+            if selectedMode == .appWindow && selectedWindow == nil {
+                return
+            }
+            pendingConnectDeviceAwaitingWindow = nil
+            await connect(to: targetDevice)
+        }
+    }
+
+    private func destroyOwnedVirtualDisplayAsync(expectedOwner: UInt64?) async {
+        guard let expectedOwner, virtualDisplayOwnerOpID == expectedOwner else { return }
+        virtualDisplayOwnerOpID = nil
+        await virtualDisplay.stopAndDestroyDisplayAsync()
+    }
+
+    private func destroyOwnedVirtualDisplaySync(expectedOwner: UInt64?) {
+        guard let expectedOwner, virtualDisplayOwnerOpID == expectedOwner else { return }
+        virtualDisplayOwnerOpID = nil
+        virtualDisplay.destroyDisplay()
+    }
+
+    private func cleanupOrphanedHardwareMirrorIfNeeded(handle: VirtualDisplayHandle, opID: UInt64) async {
+        if virtualDisplayOwnerOpID == opID {
+            virtualDisplayOwnerOpID = nil
+            await virtualDisplay.stopAndDestroyDisplayAsync()
+        } else if virtualDisplayOwnerOpID == nil,
+                  virtualDisplay.activeDisplay?.displayID == handle.displayID {
+            await virtualDisplay.stopAndDestroyDisplayAsync()
+        }
+    }
+
     private func startStreamingPipeline(
         device: DiscoveredDevice,
         welcome: SessionWelcome,
-        opID: UInt64
+        opID: UInt64,
+        plan: CaptureTargetPlan
     ) async throws {
-        guard connectOperationID == opID else {
+        guard connectOperationID == opID, planMatchesCurrentSelection(plan) else {
             if transportOwnerOpID == opID {
                 transportOwnerOpID = nil
                 await transport.disconnect(reason: .userDisconnect)
             }
+            if connectOperationID == opID {
+                activeConnectOwnerID = nil
+                state = .idle
+            }
             throw CancellationError()
         }
 
-        clampPresets(for: device)
-        let dims = desiredResolution(for: selectedMode, targetDevice: device, preferredCodec: welcome.selectedCodec)
+        let dims = desiredResolution(for: plan, targetDevice: device, preferredCodec: welcome.selectedCodec)
         captureGeneration &+= 1
         let generation = captureGeneration
 
@@ -904,22 +1160,28 @@ public final class CastController {
         let activeDisplayID: UInt32?
         let activeWindow: ShareableWindowInfo?
 
-        switch selectedMode {
+        switch plan.mode {
         case .extend:
             if virtualDisplay.isHardwareMirrorActive {
+                virtualDisplayOwnerOpID = nil
                 await virtualDisplay.stopAndDestroyDisplayAsync()
-                guard connectOperationID == opID, captureGeneration == generation else {
+                guard connectOperationID == opID, captureGeneration == generation, planMatchesCurrentSelection(plan) else {
                     if transportOwnerOpID == opID {
                         transportOwnerOpID = nil
                         await transport.disconnect(reason: .userDisconnect)
                     }
+                    if connectOperationID == opID {
+                        activeConnectOwnerID = nil
+                        state = .idle
+                    }
                     throw CancellationError()
                 }
             }
+            virtualDisplayOwnerOpID = opID
             let handle = try virtualDisplay.createDisplay(
                 forDeviceID: device.id,
                 name: device.roomName,
-                preset: selectedPreset
+                preset: plan.extendPreset
             )
             captureTarget = .display(id: handle.displayID)
             desiredAudioScope = .systemGlobal
@@ -927,22 +1189,48 @@ public final class CastController {
             activeWindow = nil
 
         case .mirror:
-            let mirrorID = try requireMirrorDisplayID()
-            if mirrorAspectMode == .fit16x9 {
+            let mirrorID = try requireMirrorDisplayID(preferredID: plan.mirrorDisplayID)
+            if plan.mirrorAspectMode == .fit16x9 {
+                virtualDisplayOwnerOpID = opID
                 let handle = try await virtualDisplay.startHardwareMirror16x9(
                     physicalDisplayID: mirrorID,
                     forDeviceID: device.id,
                     name: device.roomName
                 )
-                guard connectOperationID == opID, captureGeneration == generation else {
+                guard connectOperationID == opID, captureGeneration == generation, planMatchesCurrentSelection(plan) else {
+                    await cleanupOrphanedHardwareMirrorIfNeeded(handle: handle, opID: opID)
+                    if connectOperationID == opID && activeConnectOwnerID == opID {
+                        activeConnectOwnerID = nil
+                    }
                     if captureGeneration == generation {
                         await stopOwnedCaptureResources(expectedOpID: opID)
+                    } else if transportOwnerOpID == opID && activeConnectOwnerID == nil {
+                        transportOwnerOpID = nil
+                        await transport.disconnect(reason: .userDisconnect)
+                    }
+                    if connectOperationID == opID {
+                        state = .idle
                     }
                     throw CancellationError()
                 }
                 captureTarget = .display(id: handle.displayID, preservesAspectRatio: true)
                 activeDisplayID = handle.displayID
             } else {
+                if virtualDisplayOwnerOpID != nil {
+                    virtualDisplayOwnerOpID = nil
+                    await virtualDisplay.stopAndDestroyDisplayAsync()
+                    guard connectOperationID == opID, captureGeneration == generation, planMatchesCurrentSelection(plan) else {
+                        if transportOwnerOpID == opID {
+                            transportOwnerOpID = nil
+                            await transport.disconnect(reason: .userDisconnect)
+                        }
+                        if connectOperationID == opID {
+                            activeConnectOwnerID = nil
+                            state = .idle
+                        }
+                        throw CancellationError()
+                    }
+                }
                 captureTarget = .display(id: mirrorID, preservesAspectRatio: true)
                 activeDisplayID = mirrorID
             }
@@ -951,16 +1239,21 @@ public final class CastController {
 
         case .appWindow:
             if virtualDisplay.activeDisplay != nil {
+                virtualDisplayOwnerOpID = nil
                 await virtualDisplay.stopAndDestroyDisplayAsync()
-                guard connectOperationID == opID, captureGeneration == generation else {
+                guard connectOperationID == opID, captureGeneration == generation, planMatchesCurrentSelection(plan) else {
                     if transportOwnerOpID == opID {
                         transportOwnerOpID = nil
                         await transport.disconnect(reason: .userDisconnect)
                     }
+                    if connectOperationID == opID {
+                        activeConnectOwnerID = nil
+                        state = .idle
+                    }
                     throw CancellationError()
                 }
             }
-            guard let window = selectedWindow else {
+            guard let window = plan.window else {
                 throw TransportError.protocolError("未选择要共享的应用窗口")
             }
             captureTarget = .window(id: window.id) { [weak self] in
@@ -973,13 +1266,26 @@ public final class CastController {
             activeWindow = window
         }
 
+        guard connectOperationID == opID, captureGeneration == generation, planMatchesCurrentSelection(plan) else {
+            if connectOperationID == opID && activeConnectOwnerID == opID {
+                activeConnectOwnerID = nil
+            }
+            if captureGeneration == generation {
+                await stopOwnedCaptureResources(expectedOpID: opID)
+            }
+            if connectOperationID == opID {
+                state = .idle
+            }
+            throw CancellationError()
+        }
+
         let session = ActiveCastSession(
             device: device,
             sessionID: welcome.sessionID,
             sessionToken: welcome.sessionToken,
             codec: welcome.selectedCodec,
             gracePeriodSeconds: welcome.gracePeriodSeconds,
-            mode: selectedMode,
+            mode: plan.mode,
             width: dims.width,
             height: dims.height,
             fps: dims.fps,
@@ -1005,27 +1311,42 @@ public final class CastController {
             height: dims.height,
             fps: dims.fps,
             codec: welcome.selectedCodec,
-            enableFallbackAudio: (selectedMode == .appWindow)
+            opID: opID,
+            generation: generation,
+            enableFallbackAudio: (plan.mode == .appWindow)
         )
 
-        guard connectOperationID == opID, captureGeneration == generation else {
+        guard connectOperationID == opID, captureGeneration == generation, planMatchesCurrentSelection(plan) else {
+            if connectOperationID == opID && activeConnectOwnerID == opID {
+                activeConnectOwnerID = nil
+            }
             if captureGeneration == generation {
                 await stopOwnedCaptureResources(expectedOpID: opID)
+            }
+            if connectOperationID == opID {
+                state = .idle
             }
             throw CancellationError()
         }
 
         await configureAudioForActiveSession(
-            mode: selectedMode,
+            mode: plan.mode,
             scope: desiredAudioScope,
             appName: activeWindow?.appName,
+            audioEnabled: plan.audioEnabled,
             opID: opID,
             generation: generation
         )
 
-        guard connectOperationID == opID, captureGeneration == generation else {
+        guard connectOperationID == opID, captureGeneration == generation, planMatchesCurrentSelection(plan) else {
+            if connectOperationID == opID && activeConnectOwnerID == opID {
+                activeConnectOwnerID = nil
+            }
             if captureGeneration == generation {
                 await stopOwnedCaptureResources(expectedOpID: opID)
+            }
+            if connectOperationID == opID {
+                state = .idle
             }
             throw CancellationError()
         }
@@ -1037,13 +1358,14 @@ public final class CastController {
         mode: CastMode,
         scope: AudioCaptureScope,
         appName: String?,
+        audioEnabled: Bool,
         opID: UInt64,
         generation: UInt64
     ) async {
         // Never allow desktop-wide SCStream fallback audio during single-app window sharing.
         fallbackAudioGate.set(false)
 
-        guard audioToTVEnabled else {
+        guard audioEnabled && audioToTVEnabled else {
             primaryAudioGate.set(false)
             audioCapturer.stopCapture()
             activeAudioScope = nil
@@ -1052,8 +1374,9 @@ public final class CastController {
             return
         }
 
+        let token = ActiveCaptureToken(opID: opID, generation: generation)
         do {
-            try await startAudioCapture(scope: scope, muteLocalOutput: !dualAudioEnabled)
+            try await startAudioCapture(scope: scope, muteLocalOutput: !dualAudioEnabled, token: token)
             guard connectOperationID == opID, captureGeneration == generation, audioToTVEnabled else {
                 primaryAudioGate.set(false)
                 audioCapturer.stopCapture()
@@ -1091,8 +1414,18 @@ public final class CastController {
         height: Int,
         fps: Int,
         codec: VideoCodec,
+        opID: UInt64,
+        generation: UInt64,
         enableFallbackAudio: Bool
     ) async throws {
+        guard connectOperationID == opID, captureGeneration == generation else {
+            throw CancellationError()
+        }
+
+        let token = ActiveCaptureToken(opID: opID, generation: generation)
+        let tokenBox = activeCaptureToken
+        tokenBox.set(token)
+
         let queueRef = sendQueue
         let audioCapturerRef = audioCapturer
         let gate = fallbackAudioGate
@@ -1102,38 +1435,52 @@ public final class CastController {
         let fallbackAudioCallback: (@Sendable (EncodedAudioPacket) -> Void)?
         if enableFallbackAudio {
             fallbackAudioCallback = { packet in
-                guard gate.get(), !audioCapturerRef.isPrimaryTapActive else { return }
-                queueRef.enqueueAudio(packet)
+                guard tokenBox.matches(token), gate.get(), !audioCapturerRef.isPrimaryTapActive else { return }
+                queueRef.enqueueAudio(packet, token: token)
             }
         } else {
             fallbackAudioCallback = nil
         }
 
-        try await screenCapturer.startCapture(
-            target: target,
-            width: width,
-            height: height,
-            fps: fps,
-            codec: codec,
-            qualityTier: qualityTier,
-            onFrame: { [weak self] frame in
-                queueRef.enqueueVideo(frame)
-                Task { @MainActor [weak self] in
-                    self?.recordEncodedFrame()
-                }
-            },
-            onFallbackAudioPacket: fallbackAudioCallback
-        )
+        do {
+            try await screenCapturer.startCapture(
+                target: target,
+                width: width,
+                height: height,
+                fps: fps,
+                codec: codec,
+                qualityTier: qualityTier,
+                onFrame: { [weak self] frame in
+                    guard tokenBox.matches(token) else { return }
+                    queueRef.enqueueVideo(frame, token: token)
+                    Task { @MainActor [weak self] in
+                        guard let self, self.activeCaptureToken.matches(token) else { return }
+                        self.recordEncodedFrame()
+                    }
+                },
+                onFallbackAudioPacket: fallbackAudioCallback
+            )
+        } catch {
+            if connectOperationID == opID && captureGeneration == generation {
+                tokenBox.set(nil)
+            }
+            throw error
+        }
     }
 
-    private func startAudioCapture(scope: AudioCaptureScope, muteLocalOutput: Bool) async throws {
+    private func startAudioCapture(
+        scope: AudioCaptureScope,
+        muteLocalOutput: Bool,
+        token: ActiveCaptureToken
+    ) async throws {
         let queueRef = sendQueue
         let gate = primaryAudioGate
+        let tokenBox = activeCaptureToken
         gate.set(true)
         do {
             try await audioCapturer.startCapture(scope: scope, muteLocalOutput: muteLocalOutput) { packet in
-                guard gate.get() else { return }
-                queueRef.enqueueAudio(packet)
+                guard tokenBox.matches(token), gate.get() else { return }
+                queueRef.enqueueAudio(packet, token: token)
             }
             activeAudioScope = scope
         } catch {
@@ -1143,6 +1490,8 @@ public final class CastController {
     }
 
     private func stopOwnedCaptureResources(expectedOpID: UInt64) async {
+        let targetDisplayOwner = (virtualDisplayOwnerOpID == expectedOpID) ? expectedOpID : nil
+        activeCaptureToken.set(nil)
         captureGeneration &+= 1
         primaryAudioGate.set(false)
         fallbackAudioGate.set(false)
@@ -1156,17 +1505,24 @@ public final class CastController {
             transportOwnerOpID = nil
             await transport.disconnect(reason: .userDisconnect)
         }
-        await virtualDisplay.stopAndDestroyDisplayAsync()
+        await destroyOwnedVirtualDisplayAsync(expectedOwner: targetDisplayOwner)
     }
 
     private func handleActiveWindowClosed(generation: UInt64) async {
         guard generation == captureGeneration, activeSession != nil else { return }
         let prevOwner = transportOwnerOpID
+        let prevDisplayOwner = virtualDisplayOwnerOpID
         connectOperationID &+= 1
         let myTeardownEpoch = connectOperationID
         activeConnectOwnerID = nil
+        pendingPinPlan = nil
+        pendingConnectDeviceAwaitingWindow = nil
         cancelGraceTask()
-        await teardownPipelineAndTransport(reason: .windowClosed, expectedOpID: prevOwner)
+        await teardownPipelineAndTransport(
+            reason: .windowClosed,
+            expectedOpID: prevOwner,
+            expectedDisplayOpID: prevDisplayOwner
+        )
         if connectOperationID == myTeardownEpoch {
             lastError = Self.windowClosedErrorMessage
             state = .idle
@@ -1205,10 +1561,14 @@ public final class CastController {
         case .preempted(let byClientName):
             // Clear activeSession and transition state SYNCHRONOUSLY before any `await`
             // so a concurrent `.connectionDropped` event can NEVER start reconnect grace!
+            let prevDisplayOwner = virtualDisplayOwnerOpID
             cancelGraceTask()
             connectOperationID &+= 1
             activeConnectOwnerID = nil
             transportOwnerOpID = nil
+            pendingPinPlan = nil
+            pendingConnectDeviceAwaitingWindow = nil
+            activeCaptureToken.set(nil)
             captureGeneration &+= 1
             activeSession = nil
             state = .preempted(by: byClientName)
@@ -1218,16 +1578,20 @@ public final class CastController {
             audioCapturer.stopCapture()
             activeAudioScope = nil
             audioShareStatus = .off
-            virtualDisplay.destroyDisplay()
+            destroyOwnedVirtualDisplaySync(expectedOwner: prevDisplayOwner)
             telemetry = TelemetrySnapshot()
             await screenCapturer.stopCapture()
         case .terminatedByHost:
             // R4: Host/TV admin intentionally ended the session. Immediately release local audio
             // and virtual display with ZERO reconnect attempts!
+            let prevDisplayOwner = virtualDisplayOwnerOpID
             cancelGraceTask()
             connectOperationID &+= 1
             activeConnectOwnerID = nil
             transportOwnerOpID = nil
+            pendingPinPlan = nil
+            pendingConnectDeviceAwaitingWindow = nil
+            activeCaptureToken.set(nil)
             captureGeneration &+= 1
             activeSession = nil
             primaryAudioGate.set(false)
@@ -1236,7 +1600,7 @@ public final class CastController {
             audioCapturer.stopCapture()
             activeAudioScope = nil
             audioShareStatus = .off
-            virtualDisplay.destroyDisplay()
+            destroyOwnedVirtualDisplaySync(expectedOwner: prevDisplayOwner)
             telemetry = TelemetrySnapshot()
             state = .idle
             lastError = Self.hostTerminatedErrorMessage
@@ -1252,6 +1616,7 @@ public final class CastController {
         let opID = connectOperationID
 
         // Advance generation so stopping capture during grace pause doesn't fire window-closed error
+        activeCaptureToken.set(nil)
         captureGeneration &+= 1
         fallbackAudioGate.set(false)
         sendQueue.reset()
@@ -1273,7 +1638,7 @@ public final class CastController {
                 if let fatalTargetError = self.validatePreservedReconnectTarget(for: session) {
                     self.graceTask = nil
                     self.activeConnectOwnerID = nil
-                    await self.teardownPipelineAndTransport(reason: .graceExpired, expectedOpID: opID)
+                    await self.teardownPipelineAndTransport(reason: .graceExpired, expectedOpID: opID, expectedDisplayOpID: opID)
                     if self.connectOperationID == opID {
                         self.lastError = fatalTargetError.localizedDescription
                         self.state = .idle
@@ -1310,7 +1675,7 @@ public final class CastController {
                     if let fatalTargetError = self.validatePreservedReconnectTarget(for: session) {
                         self.graceTask = nil
                         self.activeConnectOwnerID = nil
-                        await self.teardownPipelineAndTransport(reason: .graceExpired, expectedOpID: opID)
+                        await self.teardownPipelineAndTransport(reason: .graceExpired, expectedOpID: opID, expectedDisplayOpID: opID)
                         if self.connectOperationID == opID {
                             self.lastError = fatalTargetError.localizedDescription
                             self.state = .idle
@@ -1353,6 +1718,8 @@ public final class CastController {
                         height: session.height,
                         fps: session.fps,
                         codec: session.codec,
+                        opID: opID,
+                        generation: generation,
                         enableFallbackAudio: (session.mode == .appWindow)
                     )
 
@@ -1361,6 +1728,24 @@ public final class CastController {
                             await self.stopOwnedCaptureResources(expectedOpID: opID)
                         }
                         return
+                    }
+
+                    if self.audioToTVEnabled,
+                       let scope = self.activeAudioScope ?? self.resolvedAudioScope(for: session) {
+                        await self.configureAudioForActiveSession(
+                            mode: session.mode,
+                            scope: scope,
+                            appName: session.windowAppName,
+                            audioEnabled: true,
+                            opID: opID,
+                            generation: generation
+                        )
+                        guard !Task.isCancelled, self.connectOperationID == opID else {
+                            if self.captureGeneration == generation {
+                                await self.stopOwnedCaptureResources(expectedOpID: opID)
+                            }
+                            return
+                        }
                     }
 
                     self.graceTask = nil
@@ -1372,7 +1757,7 @@ public final class CastController {
                     if case .targetDisplayUnavailable = err {
                         self.graceTask = nil
                         self.activeConnectOwnerID = nil
-                        await self.teardownPipelineAndTransport(reason: .graceExpired, expectedOpID: opID)
+                        await self.teardownPipelineAndTransport(reason: .graceExpired, expectedOpID: opID, expectedDisplayOpID: opID)
                         if self.connectOperationID == opID {
                             self.lastError = err.localizedDescription
                             self.state = .idle
@@ -1393,7 +1778,7 @@ public final class CastController {
             if !Task.isCancelled && self.connectOperationID == opID {
                 self.graceTask = nil
                 self.activeConnectOwnerID = nil
-                await self.teardownPipelineAndTransport(reason: .graceExpired, expectedOpID: opID)
+                await self.teardownPipelineAndTransport(reason: .graceExpired, expectedOpID: opID, expectedDisplayOpID: opID)
                 if self.connectOperationID == opID {
                     self.lastError = "网络中断超过 \(totalSeconds) 秒，已结束投屏"
                     self.state = .idle
@@ -1462,11 +1847,14 @@ public final class CastController {
 
     private func teardownPipelineAndTransport(
         reason: DisconnectReason,
-        expectedOpID: UInt64? = nil
+        expectedOpID: UInt64? = nil,
+        expectedDisplayOpID: UInt64? = nil
     ) async {
         let teardownCheckEpoch = connectOperationID
         let targetTransportOwner = expectedOpID ?? transportOwnerOpID
+        let targetDisplayOwner = expectedDisplayOpID ?? virtualDisplayOwnerOpID
 
+        activeCaptureToken.set(nil)
         captureGeneration &+= 1
         activeSession = nil
         primaryAudioGate.set(false)
@@ -1480,24 +1868,26 @@ public final class CastController {
             transportOwnerOpID = nil
             await transport.disconnect(reason: reason)
         }
-        await virtualDisplay.stopAndDestroyDisplayAsync()
+        await destroyOwnedVirtualDisplayAsync(expectedOwner: targetDisplayOwner)
         if connectOperationID == teardownCheckEpoch {
             telemetry = TelemetrySnapshot()
         }
     }
 
-    private func resolvedAudioScope(for mode: CastMode) -> AudioCaptureScope? {
-        switch mode {
+    private func resolvedAudioScope(for session: ActiveCastSession) -> AudioCaptureScope? {
+        switch session.mode {
         case .mirror, .extend:
             return .systemGlobal
         case .appWindow:
-            guard let window = selectedWindow else { return nil }
+            let targetWindowID = session.windowID ?? selectedWindowID
+            guard let targetWindowID,
+                  let window = shareableWindows.first(where: { $0.id == targetWindowID }) else { return nil }
             return .application(pid: window.owningPID)
         }
     }
 
     private func desiredResolution(
-        for mode: CastMode,
+        for plan: CaptureTargetPlan,
         targetDevice: DiscoveredDevice? = nil,
         preferredCodec: VideoCodec? = nil
     ) -> (width: Int, height: Int, fps: Int) {
@@ -1517,9 +1907,9 @@ public final class CastController {
             return desired
         }
 
-        switch mode {
+        switch plan.mode {
         case .extend:
-            let preset = selectedPreset.clamped(to: resolvedDevice)
+            let preset = plan.extendPreset.clamped(to: resolvedDevice)
             let desiredW = preset.pixelWidth
             let desiredH = preset.pixelHeight
             let fps = capFps(preset.refreshRateHz)
@@ -1536,11 +1926,11 @@ public final class CastController {
             }
             return (desiredW, desiredH, fps)
         case .mirror:
-            let preset = mirrorResolutionPreset.clamped(to: resolvedDevice)
+            let preset = plan.mirrorResolutionPreset.clamped(to: resolvedDevice)
             let maxW = min(preset.maxWidth, maxCapW)
             let maxH = min(preset.maxHeight, maxCapH)
             let fps = capFps(60)
-            if mirrorAspectMode == .fit16x9 {
+            if plan.mirrorAspectMode == .fit16x9 {
                 let normalized = Self.normalizedWindowResolution(
                     sourceWidth: preset.maxWidth,
                     sourceHeight: preset.maxHeight,
@@ -1551,7 +1941,8 @@ public final class CastController {
                 )
                 return (normalized.width, normalized.height, fps)
             }
-            if let disp = physicalDisplays.first(where: { $0.id == selectedMirrorDisplayID }) ?? physicalDisplays.first {
+            let targetDisplayID = plan.mirrorDisplayID
+            if let disp = physicalDisplays.first(where: { $0.id == targetDisplayID }) ?? physicalDisplays.first {
                 let sourceW = preset == .uhd4K ? disp.pixelWidth : disp.width
                 let sourceH = preset == .uhd4K ? disp.pixelHeight : disp.height
                 let normalized = Self.normalizedWindowResolution(
@@ -1574,11 +1965,11 @@ public final class CastController {
             )
             return (fallback.width, fallback.height, fps)
         case .appWindow:
-            let preset = windowResolutionPreset.clamped(to: resolvedDevice)
+            let preset = plan.windowResolutionPreset.clamped(to: resolvedDevice)
             let maxW = min(preset.maxWidth, maxCapW)
             let maxH = min(preset.maxHeight, maxCapH)
             let fps = capFps(60)
-            if let window = selectedWindow {
+            if let window = plan.window {
                 let sourceW = preset == .uhd4K ? window.width * 2 : window.width
                 let sourceH = preset == .uhd4K ? window.height * 2 : window.height
                 let normalized = Self.normalizedWindowResolution(
@@ -1603,9 +1994,15 @@ public final class CastController {
         }
     }
 
-    private func requireMirrorDisplayID() throws -> UInt32 {
+    private func requireMirrorDisplayID(preferredID: UInt32? = nil) throws -> UInt32 {
         let displays = physicalDisplaysProvider()
         physicalDisplays = displays
+        if let preferredID {
+            if displays.contains(where: { $0.id == preferredID }) {
+                return preferredID
+            }
+            throw TransportError.targetDisplayUnavailable(preferredID)
+        }
         if let selected = selectedMirrorDisplayID {
             if displays.contains(where: { $0.id == selected }) {
                 return selected

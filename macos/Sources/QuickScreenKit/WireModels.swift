@@ -549,7 +549,41 @@ public struct DiscoveredDevice: Sendable, Equatable, Identifiable, Hashable, Cod
         return result
     }
 
+    public var effectiveSupportedCodecs: [VideoCodec] {
+        var declared: [VideoCodec] = []
+        for codec in supportedCodecs where !declared.contains(codec) {
+            declared.append(codec)
+        }
+        let caps = parsedCodecCapabilities
+        if !caps.isEmpty {
+            let intersected = declared.filter { caps[$0] != nil }
+            if !intersected.isEmpty {
+                return intersected
+            }
+            let fromCaps = [VideoCodec.h265, .h264].filter { caps[$0] != nil }
+            if !fromCaps.isEmpty {
+                return fromCaps
+            }
+        }
+        return declared.isEmpty ? [.h264] : declared
+    }
+
+    public func resolutionSpecIfSupported(for codec: VideoCodec) -> DeviceResolutionSpec? {
+        let supported = effectiveSupportedCodecs
+        guard supported.contains(codec) else {
+            return nil
+        }
+        let caps = parsedCodecCapabilities
+        if !caps.isEmpty {
+            return caps[codec]
+        }
+        return DeviceResolutionSpec.parse(maxResolution)
+    }
+
     public func resolutionSpec(for codec: VideoCodec) -> DeviceResolutionSpec {
+        if let cap = resolutionSpecIfSupported(for: codec) {
+            return cap
+        }
         if let cap = parsedCodecCapabilities[codec] {
             return cap
         }
@@ -559,18 +593,22 @@ public struct DiscoveredDevice: Sendable, Equatable, Identifiable, Hashable, Cod
     public func preferredCodecs(forWidth width: Int, height: Int) -> [VideoCodec] {
         let reqW = max(width, height)
         let reqH = min(width, height)
-        let baseOrder: [VideoCodec] = [.h265, .h264]
-        let supporting = baseOrder.filter { codec in
-            let spec = resolutionSpec(for: codec)
+        let supported = effectiveSupportedCodecs
+        let canonicalOrder = [VideoCodec.h265, .h264].filter { supported.contains($0) }
+        let candidates = canonicalOrder.isEmpty ? supported : canonicalOrder
+        let supporting = candidates.filter { codec in
+            guard let spec = resolutionSpecIfSupported(for: codec) else { return false }
             return spec.width >= reqW && spec.height >= reqH
         }
-        let others = baseOrder.filter { !supporting.contains($0) }
+        let others = candidates.filter { !supporting.contains($0) }
         return supporting + others
     }
 
     public var resolutionSpec: DeviceResolutionSpec {
-        let caps = parsedCodecCapabilities.values
-        if let best = caps.max(by: { lhs, rhs in
+        let supported = effectiveSupportedCodecs
+        let caps = parsedCodecCapabilities
+        let validCaps = supported.compactMap { caps[$0] }
+        if let best = validCaps.max(by: { lhs, rhs in
             let lhsArea = lhs.width * lhs.height
             let rhsArea = rhs.width * rhs.height
             if lhsArea != rhsArea {
@@ -610,7 +648,17 @@ public struct DiscoveredDevice: Sendable, Equatable, Identifiable, Hashable, Cod
         let codecsRaw = txtRecord["codecs"] ?? "h265,h264"
         let parsedCodecs = codecsRaw
             .split(separator: ",")
-            .compactMap { VideoCodec(rawValue: $0.trimmingCharacters(in: .whitespaces).lowercased()) }
+            .compactMap { raw -> VideoCodec? in
+                let normalized = raw.trimmingCharacters(in: .whitespaces).lowercased()
+                switch normalized {
+                case "h265", "hevc":
+                    return .h265
+                case "h264", "avc":
+                    return .h264
+                default:
+                    return VideoCodec(rawValue: normalized)
+                }
+            }
         let codecs = parsedCodecs.isEmpty ? [VideoCodec.h264] : parsedCodecs
         let maxRes = txtRecord["max_res"] ?? "1920x1080@60"
         let codecCaps = txtRecord["codec_caps"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""

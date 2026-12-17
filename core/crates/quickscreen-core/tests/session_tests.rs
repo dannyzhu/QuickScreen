@@ -1147,3 +1147,140 @@ async fn preempt_active_sends_preempted_to_sender_and_session_ended_to_receiver(
     client.drop_abruptly();
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn dynamic_supported_codecs_negotiation_and_fallback_respect_live_policy() {
+    let server = ReceiverServer::start(ReceiverConfig {
+        tcp_bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        udp_bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        supported_codecs: vec![], // empty config falls back to ["h265", "h264"]
+        ..ReceiverConfig::default()
+    })
+    .await
+    .unwrap();
+    let mut ctrl_events = server.subscribe_control_events();
+    let addr = server.tcp_addr();
+
+    // Default seeded codecs negotiate h265 when client offers ["h265", "h264"]
+    let default_client = SenderClient::connect(
+        addr,
+        SenderConfig {
+            supported_codecs: vec!["h265".into(), "h264".into()],
+            force_tcp_fallback: true,
+            ..SenderConfig::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(default_client.welcome().selected_codec, "h265");
+    default_client.bye("done").await.unwrap();
+
+    // Update receiver dynamically to AVC-only (with whitespace/case/dupes)
+    server
+        .set_supported_codecs(vec![" H264 ".into(), "".into(), "h264".into()])
+        .await;
+    // Empty/blank update must NOT overwrite existing ["h264"]
+    server.set_supported_codecs(vec![]).await;
+    server.set_supported_codecs(vec!["   ".into()]).await;
+
+    // 1. Client offering ["h265", "h264"] negotiates "h264"
+    let client_both = SenderClient::connect(
+        addr,
+        SenderConfig {
+            client_name: "Mac Dual Offer".into(),
+            supported_codecs: vec!["h265".into(), "h264".into()],
+            force_tcp_fallback: true,
+            ..SenderConfig::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(client_both.welcome().selected_codec, "h264");
+
+    let ev_codec = timeout(Duration::from_secs(2), async {
+        loop {
+            if let ReceiverEvent::SessionConnected {
+                client_name,
+                selected_codec,
+                ..
+            } = ctrl_events.recv().await.unwrap()
+            {
+                if client_name == "Mac Dual Offer" {
+                    return selected_codec;
+                }
+            }
+        }
+    })
+    .await
+    .expect("should observe SessionConnected for Mac Dual Offer");
+    assert_eq!(ev_codec, "h264");
+    client_both.bye("done").await.unwrap();
+
+    // 2. Client offering ["h265"] only falls back to receiver's ["h264"], NEVER "h265"
+    let client_hevc_only = SenderClient::connect(
+        addr,
+        SenderConfig {
+            client_name: "Mac HEVC Only".into(),
+            supported_codecs: vec!["h265".into()],
+            force_tcp_fallback: true,
+            ..SenderConfig::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(client_hevc_only.welcome().selected_codec, "h264");
+    client_hevc_only.bye("done").await.unwrap();
+
+    // 3. Case-insensitive matching normalizes to lowercase
+    let client_upper = SenderClient::connect(
+        addr,
+        SenderConfig {
+            client_name: "Mac Uppercase".into(),
+            supported_codecs: vec!["H265".into(), " H264 ".into()],
+            force_tcp_fallback: true,
+            ..SenderConfig::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(client_upper.welcome().selected_codec, "h264");
+    client_upper.bye("done").await.unwrap();
+
+    // 4. Switching to HEVC-only negotiates "h265" even when client offers only ["h264"]
+    server.set_supported_codecs(vec!["H265".into()]).await;
+    let client_avc_only = SenderClient::connect(
+        addr,
+        SenderConfig {
+            client_name: "Mac AVC Only".into(),
+            supported_codecs: vec!["h264".into()],
+            force_tcp_fallback: true,
+            ..SenderConfig::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(client_avc_only.welcome().selected_codec, "h265");
+    client_avc_only.bye("done").await.unwrap();
+
+    // 5. Updating policy (PIN/preemption) preserves supported_codecs
+    server
+        .set_supported_codecs(vec!["h264".into()])
+        .await;
+    server
+        .update_policy(None, PreemptionPolicy::LastWins)
+        .await;
+    let client_after_policy = SenderClient::connect(
+        addr,
+        SenderConfig {
+            supported_codecs: vec!["h265".into(), "h264".into()],
+            force_tcp_fallback: true,
+            ..SenderConfig::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(client_after_policy.welcome().selected_codec, "h264");
+    client_after_policy.bye("done").await.unwrap();
+
+    server.shutdown().await;
+}

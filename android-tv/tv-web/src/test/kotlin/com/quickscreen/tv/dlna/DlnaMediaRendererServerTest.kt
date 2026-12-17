@@ -136,7 +136,7 @@ class DlnaMediaRendererServerTest {
                 port,
                 "SUBSCRIBE",
                 "/dlna/event/avtransport",
-                headers = mapOf("CALLBACK" to "<http://192.168.8.10:8080/notify>", "NT" to "upnp:event"),
+                headers = mapOf("CALLBACK" to "<http://127.0.0.1:8080/notify>", "NT" to "upnp:event"),
             )
             assertEquals(200, subResp.statusCode)
             val sid = subResp.headers["sid"].orEmpty()
@@ -410,7 +410,7 @@ class DlnaMediaRendererServerTest {
                 "SUBSCRIBE",
                 "/dlna/event/avtransport",
                 headers = mapOf(
-                    "CALLBACK" to "<http://192.168.8.10:8080/notify>",
+                    "CALLBACK" to "<http://127.0.0.1:8080/notify>",
                     "NT" to "upnp:event",
                     "User-Agent" to clientUa,
                 ),
@@ -944,7 +944,8 @@ class DlnaMediaRendererServerTest {
             }
             assertEquals(CastState.IDLE, coordinator.state.value.state)
 
-            // Restart A and verify A's own UNSUBSCRIBE still triggers fast exit after unsubscribePauseGraceMs
+            // Restart A: stale sidA from ended Session 1 must NOT terminate Session 2,
+            // while A's fresh subscription sidA2 for Session 2 triggers fast exit after unsubscribePauseGraceMs
             assertEquals(
                 200,
                 sendRawHttp(
@@ -962,6 +963,18 @@ class DlnaMediaRendererServerTest {
                     ),
                 ).statusCode,
             )
+            val sessionIdA2 = coordinator.state.value.sessionId!!
+            assertTrue(sessionIdA2 != sessionIdA)
+
+            val subA2 = sendRawHttp(
+                port,
+                "SUBSCRIBE",
+                "/dlna/event/avtransport",
+                headers = mapOf("User-Agent" to uaA),
+            )
+            assertEquals(200, subA2.statusCode)
+            val sidA2 = subA2.headers["sid"].orEmpty()
+
             assertEquals(
                 200,
                 sendRawHttp(
@@ -975,6 +988,7 @@ class DlnaMediaRendererServerTest {
                     body = soapEnvelope("urn:schemas-upnp-org:service:AVTransport:1", "Pause", "<InstanceID>0</InstanceID>"),
                 ).statusCode,
             )
+            // Unsubscribing stale sidA from Session 1 must NOT exit Session 2
             assertEquals(
                 200,
                 sendRawHttp(
@@ -982,6 +996,21 @@ class DlnaMediaRendererServerTest {
                     "UNSUBSCRIBE",
                     "/dlna/event/avtransport",
                     headers = mapOf("SID" to sidA),
+                ).statusCode,
+            )
+            nowMs.addAndGet(300L)
+            delay(150L)
+            assertEquals(CastState.CASTING_AP_VIDEO, coordinator.state.value.state)
+            assertEquals(sessionIdA2, coordinator.state.value.sessionId)
+
+            // Unsubscribing Session 2's own sidA2 triggers fast exit after unsubscribePauseGraceMs
+            assertEquals(
+                200,
+                sendRawHttp(
+                    port,
+                    "UNSUBSCRIBE",
+                    "/dlna/event/avtransport",
+                    headers = mapOf("SID" to sidA2),
                 ).statusCode,
             )
             nowMs.addAndGet(200L)
@@ -1517,6 +1546,387 @@ class DlnaMediaRendererServerTest {
                 412,
                 sendRawHttp(port, "SUBSCRIBE", "/dlna/event/renderingcontrol", headers = mapOf("SID" to rcSid)).statusCode,
             )
+        } finally {
+            runCatching { callbackServer.close() }
+            callbackAcceptThread.interrupt()
+            server.stop()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun `S2 stale Session 1 UNSUBSCRIBE and renewal from same phone never arm or alter Session 2 timer while pre-play sub binds to next session`() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val coordinator = CastSessionCoordinator(
+            initialConfig = QuickScreenConfig(
+                security = SecurityConfig(preemptionPolicy = "first_locked"),
+            ),
+            scope = scope,
+        )
+        val nowMs = AtomicLong(200_000L)
+        val server = DlnaMediaRendererServer(
+            coordinator = coordinator,
+            broadcastNameProvider = { "QuickScreen TV" },
+            deviceIdProvider = { "tv-s2-stale-session-test" },
+            lanIpProvider = { "192.168.8.56" },
+            preferredHttpPort = 0,
+            enableSsdp = false,
+            pausedClientIdleTimeoutMs = 2_000L,
+            unsubscribePauseGraceMs = 150L,
+            clockMs = { nowMs.get() },
+        )
+        try {
+            assertTrue(server.start())
+            val port = server.actualHttpPort
+            val service = "urn:schemas-upnp-org:service:AVTransport:1"
+            val ua = "iQIYI"
+            val route = "/dlna/event/avtransport"
+
+            fun sendAv(action: String, innerXml: String = "") = sendRawHttp(
+                port,
+                "POST",
+                "/dlna/control/avtransport",
+                headers = mapOf("SOAPACTION" to "$service#$action", "User-Agent" to ua),
+                body = soapEnvelope(service, action, "<InstanceID>0</InstanceID>$innerXml"),
+            )
+
+            // Exact S2 repro from ReviewPlaybackTest.staleSession():
+            // 1. Session 1 starts and phone subscribes -> sid1 bound strictly to Session 1
+            assertEquals(200, sendAv("SetAVTransportURI", "<CurrentURI>https://cdn.example/s1.mp4</CurrentURI>").statusCode)
+            val session1 = coordinator.state.value.sessionId!!
+            val sub1 = sendRawHttp(port, "SUBSCRIBE", route, headers = mapOf("User-Agent" to ua))
+            assertEquals(200, sub1.statusCode)
+            val sid1 = sub1.headers["sid"]!!
+
+            // 2. Session 1 stops; same phone starts Session 2 + Play + Pause (no new sub yet)
+            assertEquals(200, sendAv("Stop").statusCode)
+            assertEquals(CastState.IDLE, coordinator.state.value.state)
+
+            assertEquals(200, sendAv("SetAVTransportURI", "<CurrentURI>https://cdn.example/s2.mp4</CurrentURI>").statusCode)
+            val session2 = coordinator.state.value.sessionId!!
+            assertTrue(session1 != session2)
+            assertEquals(200, sendAv("Play", "<Speed>1</Speed>").statusCode)
+            assertEquals(200, sendAv("Pause").statusCode)
+
+            // 3. Stale renewal on sid1 must NOT extend Session 2's paused idle timer
+            nowMs.addAndGet(400L)
+            assertEquals(
+                200,
+                sendRawHttp(port, "SUBSCRIBE", route, headers = mapOf("User-Agent" to ua, "SID" to sid1)).statusCode,
+            )
+
+            // 4. Late UNSUBSCRIBE on Session 1's sid1 returns 200 but MUST NOT arm Session 2's disconnect timer
+            val unsubOld = sendRawHttp(port, "UNSUBSCRIBE", route, headers = mapOf("User-Agent" to ua, "SID" to sid1))
+            assertEquals(200, unsubOld.statusCode)
+
+            // Advance well past unsubscribePauseGraceMs (150ms), still below pausedClientIdleTimeoutMs (2000ms)
+            nowMs.addAndGet(500L)
+            delay(150L)
+            assertEquals(CastState.CASTING_AP_VIDEO, coordinator.state.value.state)
+            assertEquals(session2, coordinator.state.value.sessionId)
+
+            // Total elapsed since Pause = 400 + 500 = 900ms; advance 1200ms -> 2100ms (> 2000ms idle timeout)
+            // Confirms stale sid1 renewal at +400ms did NOT reset Session 2's lastOwnerActivityAtMs
+            nowMs.addAndGet(1_200L)
+            withTimeout(2_000) {
+                while (coordinator.state.value.state != CastState.IDLE) {
+                    delay(20L)
+                }
+            }
+            assertEquals(CastState.IDLE, coordinator.state.value.state)
+
+            // 5. Pre-play subscription (boundSessionId == null while idle) binds to next Session 3 from same phone
+            val prePlaySub = sendRawHttp(port, "SUBSCRIBE", route, headers = mapOf("User-Agent" to ua))
+            assertEquals(200, prePlaySub.statusCode)
+            val prePlaySid = prePlaySub.headers["sid"]!!
+
+            assertEquals(200, sendAv("SetAVTransportURI", "<CurrentURI>https://cdn.example/s3.mp4</CurrentURI>").statusCode)
+            val session3 = coordinator.state.value.sessionId!!
+            assertTrue(session3 != session2)
+            assertEquals(200, sendAv("Pause").statusCode)
+
+            // Unsubscribing prePlaySid now owns Session 3 and triggers fast exit after unsubscribePauseGraceMs
+            assertEquals(
+                200,
+                sendRawHttp(port, "UNSUBSCRIBE", route, headers = mapOf("User-Agent" to ua, "SID" to prePlaySid)).statusCode,
+            )
+            nowMs.addAndGet(200L)
+            withTimeout(2_000) {
+                while (coordinator.state.value.state != CastState.IDLE) {
+                    delay(20L)
+                }
+            }
+            assertEquals(CastState.IDLE, coordinator.state.value.state)
+        } finally {
+            server.stop()
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun `S3 validateSafeGenaCallbackUrls enforces literal LAN or loopback IP matching subscriber without DNS`() {
+        // Valid matching loopback & private LAN literals
+        assertEquals(
+            1,
+            validateSafeGenaCallbackUrls("<http://127.0.0.1:8080/cb>", "127.0.0.1")?.size,
+        )
+        assertEquals(
+            1,
+            validateSafeGenaCallbackUrls("<http://[::1]:8080/cb>", "::1")?.size,
+        )
+        assertEquals(
+            1,
+            validateSafeGenaCallbackUrls("<http://192.168.8.10:9000/notify>", "192.168.8.10")?.size,
+        )
+        assertEquals(
+            1,
+            validateSafeGenaCallbackUrls("<http://192.168.8.10/notify>", "::ffff:192.168.8.10")?.size,
+        )
+        assertEquals(
+            1,
+            validateSafeGenaCallbackUrls("<http://[fe80::1]:8080/cb>", "fe80::1%wlan0")?.size,
+        )
+
+        // Rejected: WAN IP, DNS hostname, localhost hostname, mismatched LAN IP, invalid ports, scheme, userinfo, mixed list
+        assertNull(validateSafeGenaCallbackUrls("<http://1.2.3.4:8080/cb>", "127.0.0.1"))
+        assertNull(validateSafeGenaCallbackUrls("<http://1.2.3.4:8080/cb>", "1.2.3.4"))
+        assertNull(validateSafeGenaCallbackUrls("<http://example.com:8080/cb>", "127.0.0.1"))
+        assertNull(validateSafeGenaCallbackUrls("<http://localhost:8080/cb>", "127.0.0.1"))
+        assertNull(validateSafeGenaCallbackUrls("<http://192.168.8.99:8080/cb>", "192.168.8.10"))
+        assertNull(validateSafeGenaCallbackUrls("<http://127.0.0.1:0/cb>", "127.0.0.1"))
+        assertNull(validateSafeGenaCallbackUrls("<http://127.0.0.1:70000/cb>", "127.0.0.1"))
+        assertNull(validateSafeGenaCallbackUrls("<https://127.0.0.1:8080/cb>", "127.0.0.1"))
+        assertNull(validateSafeGenaCallbackUrls("<http://user@127.0.0.1:8080/cb>", "127.0.0.1"))
+        assertNull(validateSafeGenaCallbackUrls("<http://0177.0.0.1:8080/cb>", "127.0.0.1"))
+        assertNull(validateSafeGenaCallbackUrls("<http://0.0.0.0:8080/cb>", "0.0.0.0"))
+        assertNull(validateSafeGenaCallbackUrls("<http://127.0.0.1:8080/ok> <http://1.2.3.4:8080/bad>", "127.0.0.1"))
+        assertNull(validateSafeGenaCallbackUrls("http://127.0.0.1:8080/no-brackets", "127.0.0.1"))
+        assertNull(validateSafeGenaCallbackUrls("", "127.0.0.1"))
+    }
+
+    @Test
+    fun `S3 SUBSCRIBE rejects WAN DNS and mismatched LAN CALLBACK with 412 and redacts signed URI for non-owning GENA subscribers`() = runBlocking {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val coordinator = CastSessionCoordinator(QuickScreenConfig(), scope)
+        val server = DlnaMediaRendererServer(
+            coordinator = coordinator,
+            broadcastNameProvider = { "QuickScreen TV" },
+            deviceIdProvider = { "tv-s3-ssrf-redaction-test" },
+            lanIpProvider = { "192.168.8.56" },
+            preferredHttpPort = 0,
+            enableSsdp = false,
+        )
+
+        data class CapturedNotify(val path: String, val sid: String, val seq: String, val body: String)
+        val receivedNotifies = CopyOnWriteArrayList<CapturedNotify>()
+        val callbackServer = ServerSocket(0)
+        val callbackPort = callbackServer.localPort
+        val callbackAcceptThread = Thread {
+            while (!callbackServer.isClosed) {
+                val client = runCatching { callbackServer.accept() }.getOrNull() ?: break
+                client.use { sock ->
+                    runCatching {
+                        sock.soTimeout = 2_000
+                        val input = BufferedInputStream(sock.getInputStream())
+                        val headerBuf = ByteArrayOutputStream()
+                        var st = 0
+                        while (true) {
+                            val b = input.read()
+                            if (b == -1) break
+                            headerBuf.write(b)
+                            st = when {
+                                st == 0 && b == '\r'.code -> 1
+                                st == 1 && b == '\n'.code -> 2
+                                st == 2 && b == '\r'.code -> 3
+                                st == 3 && b == '\n'.code -> 4
+                                b == '\r'.code -> 1
+                                else -> 0
+                            }
+                            if (st == 4) break
+                        }
+                        val headStr = headerBuf.toString(StandardCharsets.ISO_8859_1.name())
+                        val lines = headStr.split("\r\n")
+                        val reqLine = lines.firstOrNull().orEmpty()
+                        val reqPath = reqLine.split(" ").getOrNull(1).orEmpty()
+                        val hdrs = LinkedHashMap<String, String>()
+                        for (line in lines.drop(1)) {
+                            val idx = line.indexOf(':')
+                            if (idx > 0) hdrs[line.substring(0, idx).trim().lowercase()] = line.substring(idx + 1).trim()
+                        }
+                        val len = hdrs["content-length"]?.toIntOrNull() ?: 0
+                        val bodyBytes = ByteArray(len)
+                        var off = 0
+                        while (off < len) {
+                            val n = input.read(bodyBytes, off, len - off)
+                            if (n <= 0) break
+                            off += n
+                        }
+                        receivedNotifies += CapturedNotify(
+                            path = reqPath,
+                            sid = hdrs["sid"].orEmpty(),
+                            seq = hdrs["seq"].orEmpty(),
+                            body = String(bodyBytes, 0, off, StandardCharsets.UTF_8),
+                        )
+                        val ok = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        sock.getOutputStream().write(ok.toByteArray(StandardCharsets.ISO_8859_1))
+                        sock.getOutputStream().flush()
+                    }
+                }
+            }
+        }.apply {
+            isDaemon = true
+            start()
+        }
+
+        try {
+            // Mismatched LAN IP via direct dispatch -> 412; matching LAN IP -> 200 (run before server.start() so no live socket attempt to synthetic LAN IP)
+            val lanMismatch = server.dispatchHttpRequestForTest(
+                method = "SUBSCRIBE",
+                path = "/dlna/event/avtransport",
+                headers = mapOf("CALLBACK" to "<http://192.168.8.99:8080/cb>", "NT" to "upnp:event"),
+                remoteIp = "192.168.8.10",
+            )
+            assertTrue(lanMismatch.startsWith("HTTP/1.1 412"))
+
+            val lanMatch = server.dispatchHttpRequestForTest(
+                method = "SUBSCRIBE",
+                path = "/dlna/event/avtransport",
+                headers = mapOf("CALLBACK" to "<http://192.168.8.10:8080/cb>", "NT" to "upnp:event"),
+                remoteIp = "192.168.8.10",
+            )
+            assertTrue(lanMatch.startsWith("HTTP/1.1 200 OK"))
+            val lanSid = lanMatch.lineSequence()
+                .firstOrNull { it.startsWith("SID:", ignoreCase = true) }
+                ?.substringAfter(':')
+                ?.trim()
+                .orEmpty()
+            assertTrue(lanSid.startsWith("uuid:"))
+            val lanUnsub = server.dispatchHttpRequestForTest(
+                method = "UNSUBSCRIBE",
+                path = "/dlna/event/avtransport",
+                headers = mapOf("SID" to lanSid),
+                remoteIp = "192.168.8.10",
+            )
+            assertTrue(lanUnsub.startsWith("HTTP/1.1 200 OK"))
+
+            assertTrue(server.start())
+            val port = server.actualHttpPort
+
+            // 1. SSRF / unsafe CALLBACK headers MUST be rejected with 412 Precondition Failed
+            val invalidCallbacks = listOf(
+                "<http://1.2.3.4:8080/cb>",
+                "<http://example.com:8080/cb>",
+                "<http://localhost:$callbackPort/cb>",
+                "<http://192.168.8.99:8080/cb>",
+                "<http://127.0.0.1:$callbackPort/ok> <http://1.2.3.4:8080/ssrf>",
+            )
+            for (cb in invalidCallbacks) {
+                val resp = sendRawHttp(
+                    port,
+                    "SUBSCRIBE",
+                    "/dlna/event/avtransport",
+                    headers = mapOf("CALLBACK" to cb, "NT" to "upnp:event", "User-Agent" to "Attacker/1.0"),
+                )
+                assertEquals(412, resp.statusCode, "Expected 412 for unsafe CALLBACK=$cb")
+            }
+
+            // 2. Owner starts casting a signed URL with secret query token
+            val signedSecret = "sig_secret_token_987654"
+            val signedUrl = "https://cdn.iqiyi.com/private/movie.m3u8?token=$signedSecret&amp;exp=1999999999"
+            val ownerUa = "iQIYI/15.0 iPhone"
+            val nonOwnerUa = "Bilibili/8.0 Android"
+            assertEquals(
+                200,
+                sendRawHttp(
+                    port,
+                    "POST",
+                    "/dlna/control/avtransport",
+                    headers = mapOf(
+                        "SOAPACTION" to "\"urn:schemas-upnp-org:service:AVTransport:1#SetAVTransportURI\"",
+                        "User-Agent" to ownerUa,
+                    ),
+                    body = soapEnvelope(
+                        "urn:schemas-upnp-org:service:AVTransport:1",
+                        "SetAVTransportURI",
+                        "<InstanceID>0</InstanceID><CurrentURI>$signedUrl</CurrentURI><CurrentURIMetaData></CurrentURIMetaData>",
+                    ),
+                ).statusCode,
+            )
+
+            // Owner subscribes -> initial SEQ 0 NOTIFY MUST include signed URI
+            val ownerSub = sendRawHttp(
+                port,
+                "SUBSCRIBE",
+                "/dlna/event/avtransport",
+                headers = mapOf(
+                    "CALLBACK" to "<http://127.0.0.1:$callbackPort/owner-cb>",
+                    "NT" to "upnp:event",
+                    "User-Agent" to ownerUa,
+                ),
+            )
+            assertEquals(200, ownerSub.statusCode)
+            val ownerSid = ownerSub.headers["sid"]!!
+
+            // Non-owner subscribes -> initial SEQ 0 NOTIFY MUST redact CurrentTrackURI & AVTransportURI
+            val otherSub = sendRawHttp(
+                port,
+                "SUBSCRIBE",
+                "/dlna/event/avtransport",
+                headers = mapOf(
+                    "CALLBACK" to "<http://127.0.0.1:$callbackPort/other-cb>",
+                    "NT" to "upnp:event",
+                    "User-Agent" to nonOwnerUa,
+                ),
+            )
+            assertEquals(200, otherSub.statusCode)
+            val otherSid = otherSub.headers["sid"]!!
+
+            withTimeout(3_000) {
+                while (receivedNotifies.count { it.sid == ownerSid } < 1 || receivedNotifies.count { it.sid == otherSid } < 1) {
+                    delay(20L)
+                }
+            }
+
+            // Trigger state-change NOTIFY (Play) to both subscribers
+            assertEquals(
+                200,
+                sendRawHttp(
+                    port,
+                    "POST",
+                    "/dlna/control/avtransport",
+                    headers = mapOf(
+                        "SOAPACTION" to "\"urn:schemas-upnp-org:service:AVTransport:1#Play\"",
+                        "User-Agent" to ownerUa,
+                    ),
+                    body = soapEnvelope("urn:schemas-upnp-org:service:AVTransport:1", "Play", "<InstanceID>0</InstanceID><Speed>1</Speed>"),
+                ).statusCode,
+            )
+
+            withTimeout(3_000) {
+                while (receivedNotifies.count { it.sid == ownerSid } < 2 || receivedNotifies.count { it.sid == otherSid } < 2) {
+                    delay(20L)
+                }
+            }
+
+            val ownerNotifies = receivedNotifies.filter { it.sid == ownerSid }
+            val otherNotifies = receivedNotifies.filter { it.sid == otherSid }
+            assertEquals(2, ownerNotifies.size)
+            assertEquals(2, otherNotifies.size)
+
+            // Owning subscriber receives the full signed URI in both initial and state-change events
+            for (n in ownerNotifies) {
+                assertTrue(n.body.contains(signedSecret), "Owner NOTIFY seq=${n.seq} should contain URI")
+                assertTrue(n.body.contains("movie.m3u8"))
+            }
+
+            // Non-owning subscriber receives redacted empty URIs and NEVER sees the signed token
+            for (n in otherNotifies) {
+                assertFalse(n.body.contains(signedSecret), "Non-owner NOTIFY seq=${n.seq} must not leak signed token")
+                assertFalse(n.body.contains("movie.m3u8"), "Non-owner NOTIFY seq=${n.seq} must not leak media path")
+                assertTrue(n.body.contains("CurrentTrackURI val=&quot;&quot;"), "Expected redacted CurrentTrackURI in ${n.body}")
+                assertTrue(n.body.contains("AVTransportURI val=&quot;&quot;"), "Expected redacted AVTransportURI in ${n.body}")
+            }
+            assertTrue(otherNotifies.last().body.contains("PLAYING"))
         } finally {
             runCatching { callbackServer.close() }
             callbackAcceptThread.interrupt()

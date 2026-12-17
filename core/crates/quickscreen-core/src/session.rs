@@ -323,6 +323,22 @@ pub enum ReceiverEvent {
 struct LivePolicy {
     pin: Option<String>,
     preemption_policy: PreemptionPolicy,
+    supported_codecs: Vec<String>,
+}
+
+fn normalize_supported_codecs<I, S>(codecs: I) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut normalized = Vec::new();
+    for codec in codecs {
+        let token = codec.as_ref().trim().to_ascii_lowercase();
+        if !token.is_empty() && !normalized.contains(&token) {
+            normalized.push(token);
+        }
+    }
+    normalized
 }
 
 enum SessionPhase {
@@ -395,9 +411,16 @@ impl ReceiverServer {
             active: None,
             external_busy_caster: None,
         }));
+        let initial_codecs = normalize_supported_codecs(&config.supported_codecs);
+        let initial_codecs = if initial_codecs.is_empty() {
+            vec!["h265".into(), "h264".into()]
+        } else {
+            initial_codecs
+        };
         let policy = Arc::new(RwLock::new(LivePolicy {
             pin: config.pin.clone(),
             preemption_policy: config.preemption_policy,
+            supported_codecs: initial_codecs,
         }));
         let config = Arc::new(config);
 
@@ -591,6 +614,15 @@ impl ReceiverServer {
         guard.preemption_policy = preemption_policy;
     }
 
+    pub async fn set_supported_codecs(&self, codecs: Vec<String>) {
+        let normalized = normalize_supported_codecs(codecs);
+        if normalized.is_empty() {
+            return;
+        }
+        let mut guard = self.policy.write().await;
+        guard.supported_codecs = normalized;
+    }
+
     pub async fn set_external_busy(&self, caster_name: Option<String>) {
         let mut guard = self.state.lock().await;
         guard.external_busy_caster = caster_name.filter(|s| !s.is_empty());
@@ -775,11 +807,17 @@ async fn handle_tcp_connection(
                 }
             }
 
+            let server_codecs = policy.read().await.supported_codecs.clone();
             let selected_codec = supported_codecs
                 .iter()
-                .find(|c| config.supported_codecs.contains(c))
-                .cloned()
-                .unwrap_or_else(|| "h264".to_string());
+                .map(|c| c.trim().to_ascii_lowercase())
+                .find(|c| !c.is_empty() && server_codecs.contains(c))
+                .unwrap_or_else(|| {
+                    server_codecs
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| "h264".to_string())
+                });
 
             let (ctrl_tx, ctrl_rx) = mpsc::channel::<ControlMessage>(64);
             let session_id = format!("sess-{}", random_hex(6));

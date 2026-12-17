@@ -12,6 +12,8 @@ private final class SpyVirtualDisplayManager: VirtualDisplayManaging, @unchecked
     var mirroredPhysicalDisplayID: UInt32?
     var pauseAsyncDestroy = false
     let pendingAsyncDestroy = AsyncStream<CheckedContinuation<Void, Never>>.makeStream()
+    var pauseMirror = false
+    let pendingMirror = AsyncStream<CheckedContinuation<Void, Never>>.makeStream()
 
     func createDisplay(forDeviceID deviceID: String, name: String, preset: VirtualDisplayPreset) throws -> VirtualDisplayHandle {
         createdCalls.append((deviceID, name, preset))
@@ -33,6 +35,12 @@ private final class SpyVirtualDisplayManager: VirtualDisplayManaging, @unchecked
         name: String
     ) async throws -> VirtualDisplayHandle {
         hardwareMirrorsStarted.append((physicalDisplayID, deviceID, name))
+        if pauseMirror {
+            pauseMirror = false
+            await withCheckedContinuation { continuation in
+                pendingMirror.continuation.yield(continuation)
+            }
+        }
         let handle = VirtualDisplayHandle(
             displayID: 9002,
             serialNumber: 0x87654321,
@@ -91,6 +99,10 @@ private final class SpyScreenCapturer: ScreenCapturing, @unchecked Sendable {
     var failNextStart = false
     var keyFrameRequestCount = 0
     var stopCount = 0
+    var pauseStart = false
+    let startGate = AsyncStream<CheckedContinuation<Void, Never>>.makeStream()
+    var pauseStop = false
+    let stopGate = AsyncStream<CheckedContinuation<Void, Never>>.makeStream()
 
     func startCapture(
         target: CaptureTarget,
@@ -123,6 +135,12 @@ private final class SpyScreenCapturer: ScreenCapturing, @unchecked Sendable {
         onFrame: @escaping @Sendable (EncodedVideoFrame) -> Void,
         onFallbackAudioPacket: (@Sendable (EncodedAudioPacket) -> Void)?
     ) async throws {
+        if pauseStart {
+            pauseStart = false
+            await withCheckedContinuation { continuation in
+                startGate.continuation.yield(continuation)
+            }
+        }
         if failNextStart { throw TransportError.connectionLost }
         startedQualityTiers.append(qualityTier)
         videoFrameHandlers.append(onFrame)
@@ -146,6 +164,12 @@ private final class SpyScreenCapturer: ScreenCapturing, @unchecked Sendable {
     }
 
     func stopCapture() async {
+        if pauseStop {
+            pauseStop = false
+            await withCheckedContinuation { continuation in
+                stopGate.continuation.yield(continuation)
+            }
+        }
         stopCount += 1
     }
 }
@@ -2157,6 +2181,311 @@ extension CastControllerTests {
         XCTAssertEqual(transport.switchModeCalls.last?.height, 1080)
         XCTAssertEqual(capture.startedDisplays.last?.width, 1920)
         XCTAssertEqual(capture.startedDisplays.last?.height, 1080)
+
+        await controller.disconnect()
+    }
+
+    // MARK: - R1 [P0] Regression: Immutable CaptureTargetPlan & In-Flight Target Mutation
+
+    func testR1InFlightSwitchToAppWindowDuringPausedMirror16x9NeverCapturesDesktopOrSystemAudio() async throws {
+        let vdisplay = SpyVirtualDisplayManager()
+        let capture = SpyScreenCapturer()
+        let audio = SpyAudioCapturer()
+        let transport = FakeCastTransport()
+        let (controller, _, _, _, _) = makeController(
+            vdisplay: vdisplay,
+            capture: capture,
+            audio: audio,
+            transport: transport
+        )
+        let tvA = DiscoveredDevice(id: "A", roomName: "A", host: "192.168.1.88", port: 9870)
+
+        await controller.refreshShareableWindows()
+        controller.selectedMode = .mirror
+        controller.mirrorAspectMode = .fit16x9
+        controller.audioToTVEnabled = true
+        vdisplay.pauseMirror = true
+
+        let mirrorConnectTask = Task {
+            await controller.connect(to: tvA)
+        }
+        var mirrorIter = vdisplay.pendingMirror.stream.makeAsyncIterator()
+        let nextMirror = await mirrorIter.next()
+        let proceedMirror = try XCTUnwrap(nextMirror)
+
+        XCTAssertFalse(controller.isCasting)
+        XCTAssertEqual(controller.state, .connecting(device: tvA))
+
+        // User switches to appWindow while mirror 16:9 setup is still in flight, then picks window 501
+        await controller.switchMode(to: .appWindow)
+        await controller.selectShareableWindow(sampleWindows[0])
+
+        // Stale mirror 16:9 returns late
+        proceedMirror.resume()
+        await mirrorConnectTask.value
+
+        guard case .streaming(let session) = controller.state else {
+            return XCTFail("Expected streaming state in appWindow, got \(controller.state)")
+        }
+        XCTAssertEqual(session.mode, .appWindow)
+        XCTAssertEqual(controller.selectedWindowID, 501)
+        XCTAssertEqual(session.windowID, 501)
+        XCTAssertNil(session.displayID)
+        XCTAssertTrue(capture.startedDisplays.isEmpty, "Desktop display(9002) MUST NEVER be captured after switching to appWindow")
+        XCTAssertEqual(capture.startedTargets.map(\.target), [.window(501)])
+        XCTAssertEqual(audio.startScopes, [.application(pid: 4201)], "System global audio MUST NEVER be captured under appWindow")
+        XCTAssertEqual(controller.audioShareStatus, .appAudioActive(appName: "Keynote", localMuted: true))
+        XCTAssertNil(vdisplay.activeDisplay, "Orphaned hardware mirror virtual display must be cleaned up")
+
+        await controller.disconnect()
+    }
+
+    func testR1DirectModeMutationDuringHandshakeAndPinPlanPreservation() async throws {
+        // 1. Direct property mutation of selectedMode while awaiting handshake must block stale capture
+        do {
+            let vdisplay = SpyVirtualDisplayManager()
+            let capture = SpyScreenCapturer()
+            let audio = SpyAudioCapturer()
+            let transport = FakeCastTransport()
+            transport.holdHandshake = true
+            let (controller, _, _, _, _) = makeController(
+                vdisplay: vdisplay,
+                capture: capture,
+                audio: audio,
+                transport: transport
+            )
+
+            controller.selectedMode = .mirror
+            controller.mirrorAspectMode = .fit16x9
+            controller.audioToTVEnabled = true
+
+            let connectTask = Task {
+                await controller.connect(to: sampleTV)
+            }
+            var iter = transport.pending.stream.makeAsyncIterator()
+            let nextCont = await iter.next()
+            let cont = try XCTUnwrap(nextCont)
+
+            // Mutate selectedMode directly without calling switchMode
+            controller.selectedMode = .appWindow
+            cont.resume()
+            await connectTask.value
+
+            XCTAssertEqual(controller.state, .idle)
+            XCTAssertTrue(capture.startedTargets.isEmpty)
+            XCTAssertTrue(audio.startScopes.isEmpty)
+            XCTAssertNil(vdisplay.activeDisplay)
+        }
+
+        // 2. PIN flow preserves pendingPinPlan, and mutating mode while .pinRequired invalidates stale PIN attempt
+        do {
+            let transport = FakeCastTransport()
+            transport.nextOutcome = .pinChallenge(nonce: "nonce-r1")
+            let (controller, vdisplay, capture, _, _) = makeController(transport: transport)
+            controller.selectedMode = .mirror
+            controller.mirrorAspectMode = .keepNative
+
+            await controller.connect(to: sampleTV)
+            XCTAssertEqual(controller.state, .pinRequired(device: sampleTV, nonce: "nonce-r1"))
+
+            // Switch mode to .extend while waiting for PIN -> reconnects with .extend plan
+            transport.nextOutcome = .pinChallenge(nonce: "nonce-r1-extend")
+            await controller.switchMode(to: .extend)
+            XCTAssertEqual(controller.state, .pinRequired(device: sampleTV, nonce: "nonce-r1-extend"))
+            XCTAssertEqual(transport.lastConnectRequest?.desiredMode, .extend)
+
+            await controller.submitPin("1234")
+            guard case .streaming(let session) = controller.state else {
+                return XCTFail("Expected streaming in extend mode after PIN submit, got \(controller.state)")
+            }
+            XCTAssertEqual(session.mode, .extend)
+            XCTAssertEqual(vdisplay.activeDisplay?.displayID, 9001)
+            XCTAssertEqual(capture.startedDisplays.last?.displayID, 9001)
+
+            await controller.disconnect()
+        }
+    }
+
+    // MARK: - R2 [P1] Regression: Virtual Display Ownership Across Concurrent Disconnect & Connect
+
+    func testR2StaleDisconnectPausedInStopCaptureDoesNotDestroyNewTVExtendVirtualDisplay() async throws {
+        let tvA = DiscoveredDevice(id: "A", roomName: "A", host: "192.168.1.88", port: 9870)
+        let tvB = DiscoveredDevice(id: "B", roomName: "B", host: "192.168.1.89", port: 9870)
+        let vdisplay = SpyVirtualDisplayManager()
+        let capture = SpyScreenCapturer()
+        let transport = FakeCastTransport()
+        let (controller, _, _, _, _) = makeController(
+            vdisplay: vdisplay,
+            capture: capture,
+            transport: transport
+        )
+
+        controller.selectedMode = .extend
+        await controller.connect(to: tvA)
+        XCTAssertEqual(vdisplay.activeDisplay?.deviceID, "A")
+        XCTAssertEqual(transport.connectedDeviceID, "A")
+
+        // Pause TV A's disconnect inside screenCapturer.stopCapture()
+        capture.pauseStop = true
+        let stopATask = Task {
+            await controller.disconnect()
+        }
+        var stopIter = capture.stopGate.stream.makeAsyncIterator()
+        let nextStop = await stopIter.next()
+        let finishStopA = try XCTUnwrap(nextStop)
+
+        // Connect TV B in .extend mode while A is paused in stopCapture()
+        await controller.connect(to: tvB)
+        XCTAssertEqual(controller.activeTargetDevice?.id, "B")
+        XCTAssertEqual(transport.connectedDeviceID, "B")
+        XCTAssertEqual(vdisplay.activeDisplay?.deviceID, "B")
+
+        // Resume TV A's delayed teardown -> MUST NOT destroy B's virtual display or disconnect B!
+        finishStopA.resume()
+        await stopATask.value
+
+        XCTAssertEqual(controller.activeTargetDevice?.id, "B")
+        XCTAssertEqual(transport.connectedDeviceID, "B")
+        XCTAssertEqual(vdisplay.activeDisplay?.deviceID, "B", "Stale disconnect from A must NOT destroy B's virtual display")
+        guard case .streaming(let sessionB) = controller.state else {
+            return XCTFail("Expected B to remain streaming, got \(controller.state)")
+        }
+        XCTAssertEqual(sessionB.device.id, "B")
+
+        // Subsequent frames from B's capture continue transmitting cleanly
+        let onFrameB = try XCTUnwrap(capture.videoFrameHandlers.last)
+        onFrameB(EncodedVideoFrame(
+            frameID: 77,
+            ptsMs: 33,
+            isKeyFrame: true,
+            codec: .h265,
+            annexBData: Data([0x00, 0x00, 0x00, 0x01, 0x26])
+        ))
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(transport.sentVideoFrames.map(\.frameID), [77])
+
+        await controller.disconnect()
+    }
+
+    // MARK: - R3 [P1] Regression: Stale Capture Generation & ActiveCaptureToken Guards
+
+    func testR3RapidWindowSwitchOutOfOrderCompletionDropsStaleFramesAndQueuedPackets() async throws {
+        let capture = SpyScreenCapturer()
+        let audio = SpyAudioCapturer()
+        let transport = FakeCastTransport()
+        let (controller, _, _, _, _) = makeController(
+            capture: capture,
+            audio: audio,
+            transport: transport
+        )
+
+        await controller.refreshShareableWindows()
+        controller.selectedMode = .appWindow
+        controller.audioToTVEnabled = true
+        await controller.selectShareableWindow(sampleWindows[0]) // 501
+        await controller.connect(to: sampleTV)
+        XCTAssertEqual(capture.startedTargets.last?.target, .window(501))
+
+        // Pause window 502 startCapture so window 503 overtakes it
+        capture.pauseStart = true
+        let slow502 = Task {
+            await controller.selectShareableWindow(sampleWindows[1]) // 502
+        }
+        var startIter = capture.startGate.stream.makeAsyncIterator()
+        let nextStart = await startIter.next()
+        let resume502 = try XCTUnwrap(nextStart)
+
+        // Rapidly switch to window 503 -> completes immediately
+        await controller.selectShareableWindow(sampleWindows[2]) // 503
+        XCTAssertEqual(capture.startedTargets.last?.target, .window(503))
+        let onFrame503 = try XCTUnwrap(capture.videoFrameHandlers.last)
+
+        // Now window 502 finishes late
+        resume502.resume()
+        await slow502.value
+        let onFrame502 = try XCTUnwrap(capture.videoFrameHandlers.last)
+
+        // Inject a stale frame from 502's callback and a live frame from 503's callback
+        onFrame502(EncodedVideoFrame(
+            frameID: 502,
+            ptsMs: 10,
+            isKeyFrame: true,
+            codec: .h265,
+            annexBData: Data([0x01, 0x02])
+        ))
+        onFrame503(EncodedVideoFrame(
+            frameID: 503,
+            ptsMs: 20,
+            isKeyFrame: true,
+            codec: .h265,
+            annexBData: Data([0x03, 0x04])
+        ))
+        try await Task.sleep(for: .milliseconds(80))
+
+        guard case .streaming(let session) = controller.state else {
+            return XCTFail("Expected streaming on window 503, got \(controller.state)")
+        }
+        XCTAssertEqual(session.windowID, 503)
+        XCTAssertEqual(transport.sentVideoFrames.map(\.frameID), [503], "Stale window 502 frame MUST be dropped")
+
+        // Also verify MediaSendQueue drops in-flight queued frames/audio whose token was invalidated
+        let queueTransport = FakeCastTransport()
+        queueTransport.videoSendDelay = .milliseconds(40)
+        let tokenBox = ActiveCaptureTokenBox(ActiveCaptureToken(opID: 1, generation: 1))
+        let queue = MediaSendQueue(transport: queueTransport, activeTokenBox: tokenBox)
+        let oldToken = ActiveCaptureToken(opID: 1, generation: 1)
+        let newToken = ActiveCaptureToken(opID: 1, generation: 2)
+
+        queue.enqueueVideo(EncodedVideoFrame(frameID: 1, ptsMs: 1, isKeyFrame: true, codec: .h264, annexBData: Data([1])), token: oldToken)
+        queue.enqueueVideo(EncodedVideoFrame(frameID: 2, ptsMs: 2, isKeyFrame: false, codec: .h264, annexBData: Data([2])), token: oldToken)
+        queue.enqueueAudio(EncodedAudioPacket(ptsMs: 2, payload: Data([9, 9])), token: oldToken)
+        // Rotate active token while frame 1 is still sending -> queued frame 2 & audio must be dropped before transport send!
+        tokenBox.set(newToken)
+        queue.enqueueVideo(EncodedVideoFrame(frameID: 3, ptsMs: 3, isKeyFrame: true, codec: .h264, annexBData: Data([3])), token: newToken)
+        try await Task.sleep(for: .milliseconds(120))
+        XCTAssertFalse(queueTransport.sentVideoFrames.map(\.frameID).contains(2), "Stale queued video frame must be dropped before send")
+        XCTAssertTrue(queueTransport.sentAudioPackets.isEmpty, "Stale queued audio packet must be dropped before send")
+        XCTAssertTrue(queueTransport.sentVideoFrames.map(\.frameID).contains(3))
+        queue.close()
+
+        await controller.disconnect()
+    }
+
+    // MARK: - S1 / R4 [P1] Regression: AVC-Only TV Negotiates H.264 Only & Starts H.264 Capture
+
+    func testS1R4AVCOnlyDeviceSendsH264OnlyInHelloAndStartsH264Capture() async throws {
+        let avcOnlyTV = DiscoveredDevice(
+            id: "AVC",
+            roomName: "AVC Only TV",
+            host: "192.168.1.10",
+            port: 9870,
+            supportedCodecs: [.h264],
+            maxResolution: "3840x2160@60",
+            codecCapabilities: "h264:3840x2160@60"
+        )
+        let transport = FakeCastTransport()
+        transport.nextOutcome = .welcome(SessionWelcome(
+            sessionID: "sess-avc",
+            sessionToken: "tok-avc",
+            selectedCodec: .h264,
+            udpMediaPort: 9871,
+            initialBitrateKbps: 20_000,
+            gracePeriodSeconds: 15
+        ))
+        let (controller, _, capture, _, _) = makeController(transport: transport)
+        controller.selectedMode = .extend
+        controller.selectedPreset = .uhd4KHiDPI
+
+        await controller.connect(to: avcOnlyTV)
+
+        XCTAssertEqual(transport.lastConnectRequest?.supportedCodecs, [.h264])
+        guard case .streaming(let session) = controller.state else {
+            return XCTFail("Expected streaming state, got \(controller.state)")
+        }
+        XCTAssertEqual(session.codec, .h264)
+        XCTAssertEqual(capture.startedDisplays.last?.codec, .h264)
+        XCTAssertEqual(capture.startedDisplays.last?.width, 3840)
+        XCTAssertEqual(capture.startedDisplays.last?.height, 2160)
 
         await controller.disconnect()
     }

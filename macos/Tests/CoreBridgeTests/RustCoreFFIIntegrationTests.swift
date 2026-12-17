@@ -630,6 +630,200 @@ extension RustCoreFFIIntegrationTests {
             return XCTFail("Expected busy")
         }
     }
+
+    func testS1R4CodecNegotiationAllFourScenariosAndAVCOnlyFirstFrameLoopback() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("quickscreen-s1-r4-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        // Scenario 1: AVC-only TV (Codec.swift exact scenario + receiver setSupportedCodecs([.h264]) + real first frame)
+        do {
+            let receiver = try RustCoreLoopbackReceiver(bindIP: "127.0.0.1", pin: nil, preemptionPolicy: .lastWins)
+            defer { receiver.stop() }
+            XCTAssertTrue(receiver.setSupportedCodecs([.h264]))
+
+            let transport = RustCoreCastTransport(certStore: TrustedDeviceCertStore(storageURL: tempDir.appendingPathComponent("certs-avc.json")))
+            let tv = DiscoveredDevice(
+                id: "AVC",
+                roomName: "AVC",
+                host: "127.0.0.1",
+                port: receiver.tcpPort,
+                supportedCodecs: [.h264],
+                maxResolution: "3840x2160@60",
+                codecCapabilities: "h264:3840x2160@60"
+            )
+            let codecs = tv.preferredCodecs(forWidth: 3840, height: 2160)
+            XCTAssertEqual(codecs, [.h264], "HELLO must only list [.h264] for AVC-only TV")
+
+            let req = CastHandshakeRequest(
+                clientID: "test-avc",
+                clientName: "Mac",
+                supportedCodecs: codecs,
+                desiredMode: .extend,
+                width: 3840,
+                height: 2160,
+                fps: 60,
+                audioEnabled: false
+            )
+            let result = try await transport.connect(device: tv, request: req) { _ in }
+            guard case .welcome(let welcome) = result else {
+                return XCTFail("Expected welcome for AVC-only TV, got \(result)")
+            }
+            XCTAssertEqual(welcome.selectedCodec, .h264, "WELCOME must negotiate .h264")
+
+            // Encode real first frame using negotiated codec and verify it is H.264 Annex-B delivered through Rust loopback
+            let encodedBox = LockedFrameBox()
+            let encoder = try VideoToolboxEncoder(
+                width: 640,
+                height: 360,
+                fps: 60,
+                codec: welcome.selectedCodec,
+                bitrateKbps: 2000
+            ) { frame in
+                if !frame.isCodecConfig {
+                    encodedBox.set(frame)
+                }
+            }
+            var pb: CVPixelBuffer?
+            XCTAssertEqual(
+                CVPixelBufferCreate(kCFAllocatorDefault, 640, 360, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, nil, &pb),
+                kCVReturnSuccess
+            )
+            try encoder.encode(pixelBuffer: try XCTUnwrap(pb), ptsMs: 100)
+            encoder.flush()
+            encoder.invalidate()
+
+            let firstFrame = try XCTUnwrap(encodedBox.frame)
+            XCTAssertEqual(firstFrame.codec, .h264, "First encoded frame must use AVC (.h264)")
+            XCTAssertTrue(firstFrame.isKeyFrame)
+            await transport.sendVideoFrame(firstFrame)
+            let received = try XCTUnwrap(receiver.pollVideoFrame(timeoutMs: 2000))
+            XCTAssertEqual(received.data, firstFrame.annexBData)
+            await transport.disconnect(reason: .userDisconnect)
+
+            // Even if a legacy sender sends [.h265, .h264], AVC-only Rust receiver STILL selects .h264!
+            let legacyTransport = RustCoreCastTransport()
+            let legacyReq = CastHandshakeRequest(
+                clientID: "test-legacy-sender",
+                clientName: "Legacy Mac",
+                supportedCodecs: [.h265, .h264],
+                desiredMode: .extend,
+                width: 1920,
+                height: 1080,
+                fps: 60,
+                audioEnabled: false
+            )
+            let legacyResult = try await legacyTransport.connect(device: tv, request: legacyReq) { _ in }
+            guard case .welcome(let legacyWelcome) = legacyResult else {
+                return XCTFail("Expected welcome for legacy sender against AVC-only receiver")
+            }
+            XCTAssertEqual(legacyWelcome.selectedCodec, .h264)
+            await legacyTransport.disconnect(reason: .userDisconnect)
+        }
+
+        // Scenario 2: HEVC-only TV
+        do {
+            let receiver = try RustCoreLoopbackReceiver(bindIP: "127.0.0.1", pin: nil, preemptionPolicy: .lastWins)
+            defer { receiver.stop() }
+            XCTAssertTrue(receiver.setSupportedCodecs([.h265]))
+
+            let transport = RustCoreCastTransport()
+            let tv = DiscoveredDevice(
+                id: "HEVC",
+                roomName: "HEVC",
+                host: "127.0.0.1",
+                port: receiver.tcpPort,
+                supportedCodecs: [.h265],
+                maxResolution: "3840x2160@60",
+                codecCapabilities: "h265:3840x2160@60"
+            )
+            let codecs = tv.preferredCodecs(forWidth: 3840, height: 2160)
+            XCTAssertEqual(codecs, [.h265])
+            let req = CastHandshakeRequest(
+                clientID: "test-hevc",
+                clientName: "Mac",
+                supportedCodecs: codecs,
+                desiredMode: .extend,
+                width: 3840,
+                height: 2160,
+                fps: 60,
+                audioEnabled: false
+            )
+            let result = try await transport.connect(device: tv, request: req) { _ in }
+            guard case .welcome(let welcome) = result else {
+                return XCTFail("Expected welcome for HEVC-only TV")
+            }
+            XCTAssertEqual(welcome.selectedCodec, .h265)
+            await transport.disconnect(reason: .userDisconnect)
+        }
+
+        // Scenario 3: Dual codec with asymmetric resolution caps (HEVC 1080p, AVC 4K)
+        do {
+            let receiver = try RustCoreLoopbackReceiver(bindIP: "127.0.0.1", pin: nil, preemptionPolicy: .lastWins)
+            defer { receiver.stop() }
+            XCTAssertTrue(receiver.setSupportedCodecs([.h265, .h264]))
+
+            let tv = DiscoveredDevice(
+                id: "DUAL",
+                roomName: "Dual Asym",
+                host: "127.0.0.1",
+                port: receiver.tcpPort,
+                supportedCodecs: [.h265, .h264],
+                maxResolution: "3840x2160@60",
+                codecCapabilities: "h265:1920x1080@60,h264:3840x2160@60"
+            )
+
+            // 4K -> prefers h264 first -> WELCOME selects h264
+            let codecs4K = tv.preferredCodecs(forWidth: 3840, height: 2160)
+            XCTAssertEqual(codecs4K, [.h264, .h265])
+            let t4k = RustCoreCastTransport()
+            let r4k = try await t4k.connect(
+                device: tv,
+                request: CastHandshakeRequest(clientID: "c-4k", clientName: "Mac", supportedCodecs: codecs4K, desiredMode: .extend, width: 3840, height: 2160, fps: 60, audioEnabled: false)
+            ) { _ in }
+            guard case .welcome(let w4k) = r4k else { return XCTFail("Expected 4K welcome") }
+            XCTAssertEqual(w4k.selectedCodec, .h264)
+            await t4k.disconnect(reason: .userDisconnect)
+
+            // 1080p -> prefers h265 first -> WELCOME selects h265
+            let codecs1080 = tv.preferredCodecs(forWidth: 1920, height: 1080)
+            XCTAssertEqual(codecs1080, [.h265, .h264])
+            let t1080 = RustCoreCastTransport()
+            let r1080 = try await t1080.connect(
+                device: tv,
+                request: CastHandshakeRequest(clientID: "c-1080", clientName: "Mac", supportedCodecs: codecs1080, desiredMode: .extend, width: 1920, height: 1080, fps: 60, audioEnabled: false)
+            ) { _ in }
+            guard case .welcome(let w1080) = r1080 else { return XCTFail("Expected 1080p welcome") }
+            XCTAssertEqual(w1080.selectedCodec, .h265)
+            await t1080.disconnect(reason: .userDisconnect)
+        }
+
+        // Scenario 4: Legacy TV without codec_caps table
+        do {
+            let receiver = try RustCoreLoopbackReceiver(bindIP: "127.0.0.1", pin: nil, preemptionPolicy: .lastWins)
+            defer { receiver.stop() }
+            let tv = DiscoveredDevice(
+                id: "LEGACY",
+                roomName: "Legacy TV",
+                host: "127.0.0.1",
+                port: receiver.tcpPort,
+                supportedCodecs: [.h265, .h264],
+                maxResolution: "1920x1080@60",
+                codecCapabilities: ""
+            )
+            let codecs = tv.preferredCodecs(forWidth: 1920, height: 1080)
+            XCTAssertEqual(codecs, [.h265, .h264])
+            let transport = RustCoreCastTransport()
+            let result = try await transport.connect(
+                device: tv,
+                request: CastHandshakeRequest(clientID: "c-legacy", clientName: "Mac", supportedCodecs: codecs, desiredMode: .mirror, width: 1920, height: 1080, fps: 60, audioEnabled: false)
+            ) { _ in }
+            guard case .welcome(let welcome) = result else { return XCTFail("Expected legacy welcome") }
+            XCTAssertEqual(welcome.selectedCodec, .h265)
+            await transport.disconnect(reason: .userDisconnect)
+        }
+    }
 }
 
 private final class LockedFrameBox: @unchecked Sendable {

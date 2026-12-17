@@ -10,13 +10,15 @@ use quickscreen_core::ffi::{
     qs_quick_code_decode, qs_quick_code_encode, qs_receiver_force_disconnect,
     qs_receiver_get_cert_sha256, qs_receiver_poll_audio_frame, qs_receiver_poll_event,
     qs_receiver_poll_video_frame, qs_receiver_preempt_active, qs_receiver_request_keyframe,
-    qs_receiver_set_external_busy, qs_receiver_start, qs_receiver_stop, qs_receiver_update_policy,
+    qs_receiver_set_external_busy, qs_receiver_set_supported_codecs, qs_receiver_start,
+    qs_receiver_stop, qs_receiver_update_policy,
     qs_sender_connect, qs_sender_connect_ex, qs_sender_disconnect, qs_sender_drop_abruptly,
     qs_sender_get_session_credentials, qs_sender_ping, qs_sender_poll_event, qs_sender_resume,
     qs_sender_send_audio, qs_sender_send_video, qs_sender_set_audio, qs_sender_switch_mode,
     qs_verify_pin_hmac, QsAssembleResult, QsByteBuffer, QsConnectResult, QsMediaFrame,
     QsPacketBatch, QsSenderConnectParams, QS_ERR_BUSY_LOCKED, QS_ERR_CHECKSUM_MISMATCH,
-    QS_ERR_CLOSED, QS_ERR_INVALID_PIN, QS_ERR_PIN_REQUIRED, QS_ERR_TLS_UNTRUSTED, QS_OK,
+    QS_ERR_CLOSED, QS_ERR_INVALID_INPUT, QS_ERR_INVALID_PIN, QS_ERR_NULL_ARG,
+    QS_ERR_PIN_REQUIRED, QS_ERR_TLS_UNTRUSTED, QS_OK,
     QS_PREEMPT_FIRST_LOCKED, QS_PREEMPT_LAST_WINS, QS_TRANSPORT_UDP,
 };
 
@@ -890,4 +892,109 @@ fn ffi_external_busy_preempt_active_and_abrupt_eof() {
     );
     assert_eq!(lost["type"], "connection_lost");
     unsafe { qs_sender_disconnect(sender_lw) };
+}
+
+#[test]
+fn ffi_receiver_set_supported_codecs_negotiates_dynamically_and_validates_inputs() {
+    let bind_ip = CString::new("127.0.0.1").unwrap();
+    let mut tcp_port: u16 = 0;
+    let mut udp_port: u16 = 0;
+    let receiver = unsafe {
+        qs_receiver_start(
+            bind_ip.as_ptr(),
+            0,
+            0,
+            std::ptr::null(),
+            QS_PREEMPT_LAST_WINS,
+            &mut tcp_port,
+            &mut udp_port,
+        )
+    };
+    assert!(!receiver.is_null());
+
+    let h264_only = CString::new("h264").unwrap();
+    let h265_and_h264 = CString::new("h265,h264").unwrap();
+    let h265_only = CString::new("h265").unwrap();
+    let empty_csv = CString::new("").unwrap();
+    let blank_csv = CString::new(" ,  , ").unwrap();
+
+    // Null handle / null csv / empty / blank csv rejected cleanly
+    assert_eq!(
+        unsafe { qs_receiver_set_supported_codecs(std::ptr::null_mut(), h264_only.as_ptr()) },
+        QS_ERR_NULL_ARG
+    );
+    assert_eq!(
+        unsafe { qs_receiver_set_supported_codecs(receiver, std::ptr::null()) },
+        QS_ERR_NULL_ARG
+    );
+    assert_eq!(
+        unsafe { qs_receiver_set_supported_codecs(receiver, empty_csv.as_ptr()) },
+        QS_ERR_INVALID_INPUT
+    );
+    assert_eq!(
+        unsafe { qs_receiver_set_supported_codecs(receiver, blank_csv.as_ptr()) },
+        QS_ERR_INVALID_INPUT
+    );
+
+    // Restrict receiver dynamically to AVC-only ("h264")
+    assert_eq!(
+        unsafe { qs_receiver_set_supported_codecs(receiver, h264_only.as_ptr()) },
+        QS_OK
+    );
+
+    let client_name = CString::new("FFI Codec Mac").unwrap();
+
+    // 1. Sender offers "h265,h264" -> receiver selects "h264"
+    let params_both = QsSenderConnectParams {
+        host_ip: bind_ip.as_ptr(),
+        tcp_port,
+        client_name: client_name.as_ptr(),
+        force_tcp_fallback: 1,
+        supported_codecs_csv: h265_and_h264.as_ptr(),
+        connect_timeout_ms: 3000,
+        ..QsSenderConnectParams::default()
+    };
+    let mut res_both = QsConnectResult::default();
+    let sender1 = unsafe { qs_sender_connect_ex(&params_both, &mut res_both) };
+    assert!(!sender1.is_null());
+    assert_eq!(res_both.status, QS_OK);
+    assert_eq!(cbuf_to_string(&res_both.selected_codec), "h264");
+
+    let started1 = poll_json_until(
+        |buf| unsafe { qs_receiver_poll_event(receiver, 2000, buf.as_mut_ptr(), buf.len()) },
+        "session_started",
+    );
+    assert_eq!(started1["selected_codec"], "h264");
+    unsafe { qs_sender_disconnect(sender1) };
+
+    // 2. Sender offers "h265" only -> AVC-only receiver falls back to "h264" (never "h265")
+    let params_hevc_only = QsSenderConnectParams {
+        supported_codecs_csv: h265_only.as_ptr(),
+        ..params_both
+    };
+    let mut res_hevc = QsConnectResult::default();
+    let sender2 = unsafe { qs_sender_connect_ex(&params_hevc_only, &mut res_hevc) };
+    assert!(!sender2.is_null());
+    assert_eq!(res_hevc.status, QS_OK);
+    assert_eq!(cbuf_to_string(&res_hevc.selected_codec), "h264");
+    unsafe { qs_sender_disconnect(sender2) };
+
+    // 3. Re-enable "h265,h264" dynamically -> sender offering "h265,h264" negotiates "h265"
+    assert_eq!(
+        unsafe { qs_receiver_set_supported_codecs(receiver, h265_and_h264.as_ptr()) },
+        QS_OK
+    );
+    let mut res_restored = QsConnectResult::default();
+    let sender3 = unsafe { qs_sender_connect_ex(&params_both, &mut res_restored) };
+    assert!(!sender3.is_null());
+    assert_eq!(res_restored.status, QS_OK);
+    assert_eq!(cbuf_to_string(&res_restored.selected_codec), "h265");
+    unsafe { qs_sender_disconnect(sender3) };
+
+    // 4. Stopped handle returns QS_ERR_CLOSED
+    unsafe { qs_receiver_stop(receiver) };
+    assert_eq!(
+        unsafe { qs_receiver_set_supported_codecs(receiver, h264_only.as_ptr()) },
+        QS_ERR_CLOSED
+    );
 }

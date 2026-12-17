@@ -232,6 +232,10 @@ int32_t qs_receiver_update_policy(
     const char *pin_or_null,
     uint8_t preemption_policy
 );
+int32_t qs_receiver_set_supported_codecs(
+    QsReceiverHandle *handle,
+    const char *codecs_csv
+);
 int32_t qs_receiver_set_external_busy(
     QsReceiverHandle *handle,
     const char *caster_name_or_null

@@ -75,6 +75,7 @@ data class BootstrapResponse(
     @SerialName("max_wallpaper_height") val maxWallpaperHeight: Int = 2160,
     @SerialName("max_res") val maxRes: String = "1920x1080@60",
     @SerialName("codec_caps") val codecCaps: String = "",
+    @SerialName("supported_codecs") val supportedCodecs: List<String> = emptyList(),
     @SerialName("managed_pairing_required") val managedPairingRequired: Boolean = false,
     @SerialName("pairing_authorized") val pairingAuthorized: Boolean = true,
     @SerialName("pairing_session") val pairingSession: PairingSessionDto? = null,

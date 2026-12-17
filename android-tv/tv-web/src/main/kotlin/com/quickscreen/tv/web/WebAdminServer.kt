@@ -231,6 +231,7 @@ class WebAdminServer(
                             maxWallpaperHeight = maxWallpaperHeightProvider(),
                             maxRes = coordinator.maxResolution(),
                             codecCaps = coordinator.codecCapabilities(),
+                            supportedCodecs = coordinator.supportedCodecsList(),
                             managedPairingRequired = managedRequired,
                             pairingAuthorized = pairingAuthorized,
                             pairingSession = pairingSession?.toDto(),

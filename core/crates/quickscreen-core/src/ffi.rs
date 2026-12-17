@@ -1350,6 +1350,48 @@ pub unsafe extern "C" fn qs_receiver_update_policy(
     })
 }
 
+/// Live-updates the receiver's supported video codecs without restarting its sockets.
+///
+/// # Safety
+/// `handle` must be a receiver handle from `qs_receiver_start*`. `codecs_csv` must be a non-null,
+/// valid NUL-terminated UTF-8 comma-separated codec list (e.g. `"h264"` or `"h265,h264"`).
+#[no_mangle]
+pub unsafe extern "C" fn qs_receiver_set_supported_codecs(
+    handle: *mut QsReceiverHandle,
+    codecs_csv: *const c_char,
+) -> i32 {
+    if codecs_csv.is_null() {
+        return QS_ERR_NULL_ARG;
+    }
+    let entry = match lookup_receiver(handle) {
+        Ok(e) => e,
+        Err(rc) => return rc,
+    };
+    let csv = match cstr_to_str(codecs_csv) {
+        Ok(s) => s,
+        Err(rc) => return rc,
+    };
+    let mut parsed = Vec::new();
+    for token in csv.split(',') {
+        let normalized = token.trim().to_ascii_lowercase();
+        if !normalized.is_empty() && !parsed.contains(&normalized) {
+            parsed.push(normalized);
+        }
+    }
+    if parsed.is_empty() {
+        return QS_ERR_INVALID_INPUT;
+    }
+
+    shared_runtime().block_on(async {
+        let guard = entry.server.read().await;
+        let Some(server) = guard.as_ref() else {
+            return QS_ERR_CLOSED;
+        };
+        server.set_supported_codecs(parsed).await;
+        QS_OK
+    })
+}
+
 /// Marks or clears an external active caster (e.g. AirPlay) for pre-WELCOME `FirstLocked` admission.
 ///
 /// # Safety

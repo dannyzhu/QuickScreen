@@ -202,6 +202,17 @@ public final class RustCoreLoopbackReceiver: @unchecked Sendable {
         }
     }
 
+    @discardableResult
+    public func setSupportedCodecs(_ codecs: [VideoCodec]) -> Bool {
+        guard let h = lock.withLock({ handle }) else { return false }
+        let csv = codecs.map(\.rawValue).joined(separator: ",")
+        guard !csv.isEmpty else { return false }
+        let status = csv.withCString { cCsv in
+            qs_receiver_set_supported_codecs(h, cCsv)
+        }
+        return status == QS_OK
+    }
+
     public func pollVideoFrame(timeoutMs: UInt32 = 1000) -> ReceivedMediaFrame? {
         guard let h = lock.withLock({ handle }) else { return nil }
         var frame = QsMediaFrame()

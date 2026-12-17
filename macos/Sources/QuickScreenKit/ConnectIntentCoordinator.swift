@@ -6,6 +6,7 @@ public struct BootstrapProbeMetadata: Sendable, Equatable, Decodable {
     public let room_name: String?
     public let max_res: String?
     public let codec_caps: String?
+    public let supported_codecs: [String]?
     public let max_wallpaper_width: Int?
     public let max_wallpaper_height: Int?
 
@@ -14,6 +15,7 @@ public struct BootstrapProbeMetadata: Sendable, Equatable, Decodable {
         room_name: String? = nil,
         max_res: String? = nil,
         codec_caps: String? = nil,
+        supported_codecs: [String]? = nil,
         max_wallpaper_width: Int? = nil,
         max_wallpaper_height: Int? = nil
     ) {
@@ -21,6 +23,7 @@ public struct BootstrapProbeMetadata: Sendable, Equatable, Decodable {
         self.room_name = room_name
         self.max_res = max_res
         self.codec_caps = codec_caps
+        self.supported_codecs = supported_codecs
         self.max_wallpaper_width = max_wallpaper_width
         self.max_wallpaper_height = max_wallpaper_height
     }
@@ -43,15 +46,48 @@ public struct BootstrapProbeMetadata: Sendable, Equatable, Decodable {
             maxRes = "1920x1080@60"
         }
 
-        return DiscoveredDevice(
+        var parsedCodecs: [VideoCodec] = []
+        if let rawCodecs = parsed.supported_codecs {
+            for raw in rawCodecs {
+                let normalized = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let codec: VideoCodec?
+                switch normalized {
+                case "h265", "hevc":
+                    codec = .h265
+                case "h264", "avc":
+                    codec = .h264
+                default:
+                    codec = VideoCodec(rawValue: normalized)
+                }
+                if let codec, !parsedCodecs.contains(codec) {
+                    parsedCodecs.append(codec)
+                }
+            }
+        }
+
+        let probeDevice = DiscoveredDevice(
             id: trimmedID.isEmpty ? "manual-\(endpoint.host)-\(endpoint.port)" : trimmedID,
             roomName: trimmedRoom.isEmpty ? endpoint.host : trimmedRoom,
             organizationName: endpoint.source == .quickCode ? "快连码直连" : "IP 直连",
             host: endpoint.host,
             port: endpoint.port,
+            supportedCodecs: parsedCodecs.isEmpty ? [.h265, .h264] : parsedCodecs,
             maxResolution: maxRes,
             codecCapabilities: trimmedCodecCaps
         )
+        if parsedCodecs.isEmpty && !probeDevice.parsedCodecCapabilities.isEmpty {
+            return DiscoveredDevice(
+                id: probeDevice.id,
+                roomName: probeDevice.roomName,
+                organizationName: probeDevice.organizationName,
+                host: probeDevice.host,
+                port: probeDevice.port,
+                supportedCodecs: probeDevice.effectiveSupportedCodecs,
+                maxResolution: probeDevice.maxResolution,
+                codecCapabilities: probeDevice.codecCapabilities
+            )
+        }
+        return probeDevice
     }
 }
 

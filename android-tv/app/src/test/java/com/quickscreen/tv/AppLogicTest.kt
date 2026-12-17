@@ -33,6 +33,7 @@ import com.quickscreen.tv.service.formatCodecCapabilities
 import com.quickscreen.tv.service.intersectDisplayAndDecoderCapabilities
 import com.quickscreen.tv.service.resolvePerCodecCapabilities
 import com.quickscreen.tv.service.resolveSingleCodecCapability
+import com.quickscreen.tv.service.resolveSupportedCodecOrder
 import com.quickscreen.tv.ui.ConnectTargetLines
 import com.quickscreen.tv.ui.PixelShiftOffset
 import com.quickscreen.tv.ui.QuickScreenUiState
@@ -1170,6 +1171,70 @@ class AppLogicTest {
             "h265:3840x2160@60,h264:1920x1080@60",
             formatCodecCapabilities(resolvePerCodecCapabilities(3840, 2160, 60, fireTvCaps)),
         )
+    }
+
+    @Test
+    fun resolveSupportedCodecOrderAndCoreBridgeSyncHardwareCodecs() {
+        // S1/R4: AVC-only TV must advertise only ["h264"], never ["h265", "h264"]
+        val avcOnlyPerCodec = resolvePerCodecCapabilities(
+            displayWidth = 3840,
+            displayHeight = 2160,
+            displayRefreshHz = 60,
+            decoderCaps = listOf(
+                HardwareVideoCodecCap("h264", maxWidth = 3840, maxHeight = 2160, maxFpsAt4K = 60, maxFpsAt1080p = 60),
+            ),
+        )
+        assertEquals(listOf("h264"), resolveSupportedCodecOrder(avcOnlyPerCodec))
+
+        // HEVC-only TV advertises only ["h265"]
+        val hevcOnlyPerCodec = resolvePerCodecCapabilities(
+            displayWidth = 3840,
+            displayHeight = 2160,
+            displayRefreshHz = 60,
+            decoderCaps = listOf(
+                HardwareVideoCodecCap("h265", maxWidth = 3840, maxHeight = 2160, maxFpsAt4K = 60, maxFpsAt1080p = 60),
+            ),
+        )
+        assertEquals(listOf("h265"), resolveSupportedCodecOrder(hevcOnlyPerCodec))
+
+        // Dual hardware decoders prefer h265 before h264 regardless of map insertion order
+        assertEquals(
+            listOf("h265", "h264"),
+            resolveSupportedCodecOrder(
+                linkedMapOf(
+                    "h264" to Triple(3840, 2160, 60),
+                    "h265" to Triple(1920, 1080, 60),
+                ),
+            ),
+        )
+
+        // Empty hardware probe falls back safely to universal baseline ["h264"]
+        assertEquals(listOf("h264"), resolveSupportedCodecOrder(emptyMap()))
+
+        // QuickScreenCoreBridge caches normalized codecs and forwards CSV to JNI hook
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val coordinator = CastSessionCoordinator(QuickScreenConfig(), scope)
+            val bridge = QuickScreenCoreBridge(coordinator, LowLatencySurfaceDecoder(), LowLatencyAudioSink())
+            val pushedCsvs = mutableListOf<String>()
+            bridge.setSupportedCodecsHookForTest = { csv ->
+                pushedCsvs += csv
+                0
+            }
+
+            assertTrue(bridge.setSupportedCodecs(listOf(" H264 ", "h264")))
+            assertEquals(listOf("h264"), bridge.cachedSupportedCodecsForTest())
+            assertEquals(listOf("h264"), pushedCsvs)
+
+            assertFalse(bridge.setSupportedCodecs(emptyList()))
+            assertEquals(listOf("h264"), bridge.cachedSupportedCodecsForTest())
+
+            assertTrue(bridge.setSupportedCodecs(listOf("h265", "h264")))
+            assertEquals(listOf("h265", "h264"), bridge.cachedSupportedCodecsForTest())
+            assertEquals(listOf("h264", "h265,h264"), pushedCsvs)
+        } finally {
+            scope.cancel()
+        }
     }
 
     @Test

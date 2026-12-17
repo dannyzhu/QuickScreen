@@ -28,6 +28,7 @@ public final class ScreenCaptureEngine: NSObject, ScreenCapturing, SCStreamOutpu
     private let audioSampleQueue = DispatchQueue(label: "com.quickscreen.capture.audio", qos: .userInteractive)
     private let lock = NSLock()
     private let sessionClock: SessionMediaClock
+    private var streamGeneration: UInt64 = 0
     private var stream: SCStream?
     private var encoder: VideoToolboxEncoder?
     private var windowClosedHandler: (@Sendable () -> Void)?
@@ -36,6 +37,10 @@ public final class ScreenCaptureEngine: NSObject, ScreenCapturing, SCStreamOutpu
     public init(sessionClock: SessionMediaClock = SessionMediaClock()) {
         self.sessionClock = sessionClock
         super.init()
+    }
+
+    private func isGenerationCurrent(_ gen: UInt64) -> Bool {
+        lock.withLock { streamGeneration == gen }
     }
 
     public func currentPTSMilliseconds() -> UInt32 {
@@ -138,7 +143,26 @@ public final class ScreenCaptureEngine: NSObject, ScreenCapturing, SCStreamOutpu
         onFrame: @escaping @Sendable (EncodedVideoFrame) -> Void,
         onFallbackAudioPacket: (@Sendable (EncodedAudioPacket) -> Void)?
     ) async throws {
-        await stopCapture()
+        // Atomically claim a new stream generation and detach any prior stream/encoder
+        // so concurrent startCapture/stopCapture calls cannot overwrite each other.
+        let (myGen, previousStream, previousEncoder) = lock.withLock { () -> (UInt64, SCStream?, VideoToolboxEncoder?) in
+            streamGeneration &+= 1
+            let gen = streamGeneration
+            let s = stream
+            let e = encoder
+            stream = nil
+            encoder = nil
+            windowClosedHandler = nil
+            fallbackAudioHandler = nil
+            return (gen, s, e)
+        }
+
+        if let previousStream {
+            try? await previousStream.stopCapture()
+        }
+        previousEncoder?.invalidate()
+
+        guard isGenerationCurrent(myGen) else { return }
 
         let filter: SCContentFilter
         let config: SCStreamConfiguration
@@ -151,7 +175,10 @@ public final class ScreenCaptureEngine: NSObject, ScreenCapturing, SCStreamOutpu
                 displayID: displayID,
                 pollInterval: .milliseconds(50),
                 timeout: .milliseconds(5000),
-                fetchDisplayIDs: {
+                fetchDisplayIDs: { [weak self] in
+                    guard let self, self.isGenerationCurrent(myGen) else {
+                        throw CancellationError()
+                    }
                     do {
                         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
                         return content.displays
@@ -164,6 +191,8 @@ public final class ScreenCaptureEngine: NSObject, ScreenCapturing, SCStreamOutpu
                 },
                 extractID: { $0.displayID }
             )
+
+            guard isGenerationCurrent(myGen) else { return }
 
             filter = SCContentFilter(display: scDisplay, excludingWindows: [])
             config = Self.makeStreamConfiguration(
@@ -182,8 +211,11 @@ public final class ScreenCaptureEngine: NSObject, ScreenCapturing, SCStreamOutpu
             do {
                 content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: false)
             } catch {
+                guard isGenerationCurrent(myGen) else { return }
                 throw ScreenCaptureError.permissionDenied
             }
+
+            guard isGenerationCurrent(myGen) else { return }
 
             guard let scWindow = content.windows.first(where: { $0.windowID == windowID }) else {
                 throw ScreenCaptureError.windowNotFound(windowID)
@@ -202,6 +234,8 @@ public final class ScreenCaptureEngine: NSObject, ScreenCapturing, SCStreamOutpu
             fallbackAudio = onFallbackAudioPacket
         }
 
+        guard isGenerationCurrent(myGen) else { return }
+
         let vtEncoder = try VideoToolboxEncoder(
             width: width,
             height: height,
@@ -219,19 +253,61 @@ public final class ScreenCaptureEngine: NSObject, ScreenCapturing, SCStreamOutpu
         )
 
         let scStream = SCStream(filter: filter, configuration: config, delegate: self)
-        try scStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: sampleQueue)
-        if fallbackAudio != nil {
-            try scStream.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioSampleQueue)
+        do {
+            try scStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: sampleQueue)
+            if fallbackAudio != nil {
+                try scStream.addStreamOutput(self, type: .audio, sampleHandlerQueue: audioSampleQueue)
+            }
+        } catch {
+            vtEncoder.invalidate()
+            throw error
         }
 
-        lock.withLock {
+        let installed = lock.withLock { () -> Bool in
+            guard streamGeneration == myGen else { return false }
             self.encoder = vtEncoder
             self.stream = scStream
             self.windowClosedHandler = closedHandler
             self.fallbackAudioHandler = fallbackAudio
+            return true
+        }
+        guard installed else {
+            vtEncoder.invalidate()
+            return
         }
 
-        try await scStream.startCapture()
+        do {
+            try await scStream.startCapture()
+        } catch {
+            lock.withLock {
+                if self.stream === scStream {
+                    self.stream = nil
+                    self.encoder = nil
+                    self.windowClosedHandler = nil
+                    self.fallbackAudioHandler = nil
+                }
+            }
+            vtEncoder.invalidate()
+            guard isGenerationCurrent(myGen) else { return }
+            throw error
+        }
+
+        let stillCurrent = lock.withLock { () -> Bool in
+            guard streamGeneration == myGen, self.stream === scStream else {
+                if self.stream === scStream {
+                    self.stream = nil
+                    self.encoder = nil
+                    self.windowClosedHandler = nil
+                    self.fallbackAudioHandler = nil
+                }
+                return false
+            }
+            return true
+        }
+        if !stillCurrent {
+            try? await scStream.stopCapture()
+            vtEncoder.invalidate()
+        }
     }
 
     public func updateEncodingQuality(bitrateKbps: Int, quality: Float) {
@@ -246,6 +322,7 @@ public final class ScreenCaptureEngine: NSObject, ScreenCapturing, SCStreamOutpu
 
     public func stopCapture() async {
         let (activeStream, activeEncoder) = lock.withLock { () -> (SCStream?, VideoToolboxEncoder?) in
+            streamGeneration &+= 1
             let s = stream
             let e = encoder
             stream = nil
@@ -269,13 +346,19 @@ public final class ScreenCaptureEngine: NSObject, ScreenCapturing, SCStreamOutpu
         switch type {
         case .screen:
             guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-            let activeEncoder = lock.withLock { encoder }
+            let activeEncoder: VideoToolboxEncoder? = lock.withLock {
+                guard self.stream === stream else { return nil }
+                return encoder
+            }
             guard let activeEncoder else { return }
             let ptsMs = sessionClock.ptsMilliseconds()
             try? activeEncoder.encode(pixelBuffer: pixelBuffer, ptsMs: ptsMs)
 
         case .audio:
-            let handler = lock.withLock { fallbackAudioHandler }
+            let handler: (@Sendable (EncodedAudioPacket) -> Void)? = lock.withLock {
+                guard self.stream === stream else { return nil }
+                return fallbackAudioHandler
+            }
             guard let handler else { return }
             guard let pcmData = Self.extractInt16StereoPCM(from: sampleBuffer), !pcmData.isEmpty else { return }
             let ptsMs = sessionClock.ptsMilliseconds()

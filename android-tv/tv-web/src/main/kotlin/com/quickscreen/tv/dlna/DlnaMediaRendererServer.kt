@@ -65,6 +65,168 @@ internal fun resolveDlnaControllerIdentity(remoteIp: String, headers: Map<String
     return "$normalizedIp|$clientToken"
 }
 
+private val GENA_CALLBACK_BRACKET_REGEX = Regex("<([^>]+)>")
+
+internal fun parseLiteralIpAddress(rawHost: String): InetAddress? {
+    var host = rawHost.trim()
+    if (host.isEmpty()) return null
+    val isBracketed = host.startsWith("[") && host.endsWith("]")
+    if (isBracketed) {
+        host = host.substring(1, host.length - 1)
+    }
+    val zoneIdx = host.indexOf('%')
+    if (zoneIdx >= 0) {
+        if (!host.contains(':')) return null
+        val zone = host.substring(zoneIdx + 1)
+        if (zone.isEmpty()) return null
+        host = host.substring(0, zoneIdx)
+    }
+    if (host.isEmpty()) return null
+
+    return if (host.contains(':')) {
+        parseIpv6LiteralBytes(host)?.let { bytes ->
+            runCatching { InetAddress.getByAddress(bytes) }.getOrNull()
+        }
+    } else {
+        if (isBracketed) return null
+        parseIpv4LiteralBytes(host)?.let { bytes ->
+            runCatching { InetAddress.getByAddress(bytes) }.getOrNull()
+        }
+    }
+}
+
+private fun parseIpv4LiteralBytes(host: String): ByteArray? {
+    val parts = host.split('.')
+    if (parts.size != 4) return null
+    val bytes = ByteArray(4)
+    for (i in 0 until 4) {
+        val part = parts[i]
+        if (part.isEmpty() || part.length > 3) return null
+        if (part.length > 1 && part[0] == '0') return null
+        var value = 0
+        for (ch in part) {
+            if (ch !in '0'..'9') return null
+            value = value * 10 + (ch - '0')
+        }
+        if (value !in 0..255) return null
+        bytes[i] = value.toByte()
+    }
+    return bytes
+}
+
+private fun parseIpv6LiteralBytes(host: String): ByteArray? {
+    if (host.contains(":::")) return null
+    val doubleColonIdx = host.indexOf("::")
+    if (doubleColonIdx >= 0 && host.indexOf("::", doubleColonIdx + 2) >= 0) return null
+
+    val leftStr: String
+    val rightStr: String
+    if (doubleColonIdx >= 0) {
+        leftStr = host.substring(0, doubleColonIdx)
+        rightStr = host.substring(doubleColonIdx + 2)
+    } else {
+        leftStr = host
+        rightStr = ""
+    }
+
+    val leftGroups = if (leftStr.isEmpty()) emptyList() else leftStr.split(':')
+    val rightGroups = if (rightStr.isEmpty()) emptyList() else rightStr.split(':')
+    if (leftGroups.any { it.isEmpty() } || rightGroups.any { it.isEmpty() }) return null
+
+    var embeddedIpv4: ByteArray? = null
+    val leftHexGroups: List<String>
+    val rightHexGroups: List<String>
+    if (rightGroups.isNotEmpty() && rightGroups.last().contains('.')) {
+        embeddedIpv4 = parseIpv4LiteralBytes(rightGroups.last()) ?: return null
+        leftHexGroups = leftGroups
+        rightHexGroups = rightGroups.dropLast(1)
+    } else if (doubleColonIdx < 0 && leftGroups.isNotEmpty() && leftGroups.last().contains('.')) {
+        embeddedIpv4 = parseIpv4LiteralBytes(leftGroups.last()) ?: return null
+        leftHexGroups = leftGroups.dropLast(1)
+        rightHexGroups = emptyList()
+    } else {
+        leftHexGroups = leftGroups
+        rightHexGroups = rightGroups
+    }
+
+    fun parseHexGroup(group: String): Int? {
+        if (group.isEmpty() || group.length > 4) return null
+        var v = 0
+        for (ch in group) {
+            val d = when (ch) {
+                in '0'..'9' -> ch - '0'
+                in 'a'..'f' -> ch - 'a' + 10
+                in 'A'..'F' -> ch - 'A' + 10
+                else -> return null
+            }
+            v = (v shl 4) or d
+        }
+        return v
+    }
+
+    val leftVals = leftHexGroups.map { parseHexGroup(it) ?: return null }
+    val rightVals = rightHexGroups.map { parseHexGroup(it) ?: return null }
+    val ipv4GroupCount = if (embeddedIpv4 != null) 2 else 0
+    val totalExplicitGroups = leftVals.size + rightVals.size + ipv4GroupCount
+
+    if (doubleColonIdx >= 0) {
+        if (totalExplicitGroups >= 8) return null
+    } else {
+        if (totalExplicitGroups != 8) return null
+    }
+
+    val zeroGroups = 8 - totalExplicitGroups
+    val bytes = ByteArray(16)
+    var pos = 0
+    for (v in leftVals) {
+        bytes[pos++] = (v ushr 8).toByte()
+        bytes[pos++] = (v and 0xFF).toByte()
+    }
+    pos += zeroGroups * 2
+    for (v in rightVals) {
+        bytes[pos++] = (v ushr 8).toByte()
+        bytes[pos++] = (v and 0xFF).toByte()
+    }
+    if (embeddedIpv4 != null) {
+        System.arraycopy(embeddedIpv4, 0, bytes, pos, 4)
+    }
+    return bytes
+}
+
+internal fun isAllowedLanOrLoopbackAddress(addr: InetAddress): Boolean {
+    if (addr.isAnyLocalAddress || addr.isMulticastAddress) return false
+    if (addr.isLoopbackAddress || addr.isSiteLocalAddress || addr.isLinkLocalAddress) return true
+    val bytes = addr.address
+    // RFC 4193 IPv6 Unique Local Address (fc00::/7)
+    if (bytes.size == 16 && (bytes[0].toInt() and 0xFE) == 0xFC) return true
+    return false
+}
+
+internal fun validateSafeGenaCallbackUrls(rawHeader: String, subscriberRemoteIp: String): List<URI>? {
+    val remoteAddr = parseLiteralIpAddress(subscriberRemoteIp) ?: return null
+    if (!isAllowedLanOrLoopbackAddress(remoteAddr)) return null
+
+    val matches = GENA_CALLBACK_BRACKET_REGEX.findAll(rawHeader).toList()
+    if (matches.isEmpty()) return null
+    if (GENA_CALLBACK_BRACKET_REGEX.replace(rawHeader, "").trim().isNotEmpty()) return null
+
+    val uris = mutableListOf<URI>()
+    for (match in matches) {
+        val candidate = match.groupValues[1].trim()
+        val uri = runCatching { URI(candidate) }.getOrNull() ?: return null
+        if (!uri.scheme.equals("http", ignoreCase = true)) return null
+        if (uri.rawUserInfo != null) return null
+        val rawHost = uri.host ?: return null
+        val effectivePort = if (uri.port == -1) 80 else uri.port
+        if (effectivePort !in 1..65535) return null
+        val callbackAddr = parseLiteralIpAddress(rawHost) ?: return null
+        if (!isAllowedLanOrLoopbackAddress(callbackAddr)) return null
+        if (callbackAddr != remoteAddr) return null
+        uris += uri
+    }
+    return if (uris.isEmpty()) null else uris
+}
+
 /**
  * Dependency-free UPnP / DLNA MediaRenderer:1 (DMR-1.50) receiver.
  *
@@ -105,7 +267,7 @@ class DlnaMediaRendererServer(
         val callbackUrls: List<URI>,
         var expiresAtMs: Long,
         var seq: Long = 0L,
-        val boundSessionId: String?,
+        var boundSessionId: String?,
     )
 
     private data class GenaNotifyTask(
@@ -625,20 +787,6 @@ class DlnaMediaRendererServer(
         return parsed.coerceIn(MIN_GENA_TIMEOUT_SEC, MAX_GENA_TIMEOUT_SEC)
     }
 
-    private fun parseGenaCallbackUrls(rawHeader: String): List<URI>? {
-        val matches = GENA_CALLBACK_URL_REGEX.findAll(rawHeader).toList()
-        if (matches.isEmpty()) return null
-        val uris = mutableListOf<URI>()
-        for (match in matches) {
-            val candidate = match.groupValues[1].trim()
-            val uri = runCatching { URI(candidate) }.getOrNull() ?: continue
-            if (uri.scheme.equals("http", ignoreCase = true) && !uri.host.isNullOrBlank()) {
-                uris += uri
-            }
-        }
-        return if (uris.isEmpty()) null else uris
-    }
-
     private fun pruneExpiredSubscriptionsLocked(nowMs: Long) {
         val iterator = subscriptions.entries.iterator()
         while (iterator.hasNext()) {
@@ -655,9 +803,7 @@ class DlnaMediaRendererServer(
         if (snap.state != CastState.CASTING_AP_VIDEO || snap.activeMode != "dlna_video" || snap.sessionId != activeSid) {
             return false
         }
-        if (sub.boundSessionId != null && sub.boundSessionId == activeSid) return true
-        val ownerIdentity = ownedControllerIdentity ?: return false
-        return sub.controllerIdentity != null && sub.controllerIdentity == ownerIdentity
+        return sub.boundSessionId != null && sub.boundSessionId == activeSid
     }
 
     private fun handleGenaSubscribe(req: HttpRequest): ByteArray {
@@ -713,7 +859,7 @@ class DlnaMediaRendererServer(
         }
         val callbackHeader = req.headers["callback"]
         val callbackUrls = if (callbackHeader != null) {
-            parseGenaCallbackUrls(callbackHeader)
+            validateSafeGenaCallbackUrls(callbackHeader, req.remoteIp)
                 ?: return buildHttpResponse(412, "Precondition Failed", null, "")
         } else {
             emptyList()
@@ -798,9 +944,13 @@ class DlnaMediaRendererServer(
         }
     }
 
-    private fun buildGenaEventBodyLocked(servicePath: String): String = when (servicePath) {
+    private fun buildGenaEventBodyLocked(
+        servicePath: String,
+        includeMediaUri: Boolean = false,
+    ): String = when (servicePath) {
         EVENT_AVTRANSPORT_PATH -> {
-            val lastChange = """<Event xmlns="urn:schemas-upnp-org:metadata-1-0/AVT/"><InstanceID val="0"><TransportState val="$transportState"/><TransportStatus val="OK"/><CurrentTrackURI val="${xmlEscape(currentUri)}"/><AVTransportURI val="${xmlEscape(currentUri)}"/><CurrentTrackDuration val="${formatDlnaTime(durationMs)}"/><CurrentMediaDuration val="${formatDlnaTime(durationMs)}"/></InstanceID></Event>"""
+            val exposedUri = if (includeMediaUri) currentUri else ""
+            val lastChange = """<Event xmlns="urn:schemas-upnp-org:metadata-1-0/AVT/"><InstanceID val="0"><TransportState val="$transportState"/><TransportStatus val="OK"/><CurrentTrackURI val="${xmlEscape(exposedUri)}"/><AVTransportURI val="${xmlEscape(exposedUri)}"/><CurrentTrackDuration val="${formatDlnaTime(durationMs)}"/><CurrentMediaDuration val="${formatDlnaTime(durationMs)}"/></InstanceID></Event>"""
             """<?xml version="1.0" encoding="utf-8"?>
 <e:propertyset xmlns:e="urn:schemas-upnp-org:event-1-0">
   <e:property>
@@ -835,11 +985,12 @@ class DlnaMediaRendererServer(
         if (executor == null || executor.isShutdown || sub.callbackUrls.isEmpty()) return
         val seq = sub.seq
         sub.seq = if (seq >= 4_294_967_295L) 1L else seq + 1L
+        val includeMediaUri = isSubscriptionOwnedByActiveSessionLocked(sub)
         val task = GenaNotifyTask(
             sid = sub.sid,
             seq = seq,
             callbackUrls = sub.callbackUrls,
-            bodyXml = buildGenaEventBodyLocked(sub.servicePath),
+            bodyXml = buildGenaEventBodyLocked(sub.servicePath, includeMediaUri = includeMediaUri),
         )
         runCatching { executor.execute { sendGenaNotify(task) } }
     }
@@ -851,8 +1002,9 @@ class DlnaMediaRendererServer(
         pruneExpiredSubscriptionsLocked(now)
         val targets = subscriptions.values.filter { it.servicePath == servicePath && it.callbackUrls.isNotEmpty() }
         if (targets.isEmpty()) return
-        val bodyXml = buildGenaEventBodyLocked(servicePath)
         for (sub in targets) {
+            val includeMediaUri = isSubscriptionOwnedByActiveSessionLocked(sub)
+            val bodyXml = buildGenaEventBodyLocked(servicePath, includeMediaUri = includeMediaUri)
             val seq = sub.seq
             sub.seq = if (seq >= 4_294_967_295L) 1L else seq + 1L
             val task = GenaNotifyTask(
@@ -869,14 +1021,17 @@ class DlnaMediaRendererServer(
         if (!running.get()) return
         val bodyBytes = task.bodyXml.toByteArray(StandardCharsets.UTF_8)
         for (uri in task.callbackUrls) {
-            val host = uri.host ?: continue
-            val port = if (uri.port > 0) uri.port else 80
+            val rawHost = uri.host ?: continue
+            val resolvedAddr = parseLiteralIpAddress(rawHost) ?: continue
+            if (!isAllowedLanOrLoopbackAddress(resolvedAddr)) continue
+            val port = if (uri.port == -1) 80 else uri.port
+            if (port !in 1..65535) continue
             val rawPath = uri.rawPath?.takeIf { it.isNotEmpty() } ?: "/"
             val target = if (!uri.rawQuery.isNullOrEmpty()) "$rawPath?${uri.rawQuery}" else rawPath
-            val hostHeader = if (uri.port > 0) "$host:$port" else host
+            val hostHeader = if (uri.port > 0) "$rawHost:$port" else rawHost
             val delivered = runCatching {
                 Socket().use { sock ->
-                    sock.connect(InetSocketAddress(host, port), GENA_SOCKET_TIMEOUT_MS)
+                    sock.connect(InetSocketAddress(resolvedAddr, port), GENA_SOCKET_TIMEOUT_MS)
                     sock.soTimeout = GENA_SOCKET_TIMEOUT_MS
                     val headerText = buildString {
                         append("NOTIFY ").append(target).append(" HTTP/1.1\r\n")
@@ -983,6 +1138,14 @@ class DlnaMediaRendererServer(
                                 pausedByRemoteClient = false
                                 pausedByRemoteAtMs = 0L
                                 ownerUnsubscribedAtMs = 0L
+                                pruneExpiredSubscriptionsLocked(now)
+                                if (reqIdentity != null) {
+                                    for (sub in subscriptions.values) {
+                                        if (sub.boundSessionId == null && sub.controllerIdentity == reqIdentity) {
+                                            sub.boundSessionId = admission.sessionId
+                                        }
+                                    }
+                                }
                                 enqueueServiceNotifyLocked(EVENT_AVTRANSPORT_PATH)
                             }
                         }
@@ -1643,7 +1806,6 @@ class DlnaMediaRendererServer(
             "http-get:*:video/mp4:*,http-get:*:application/vnd.apple.mpegurl:*,http-get:*:application/x-mpegURL:*,http-get:*:video/mpeg:*,http-get:*:audio/mpeg:*,http-get:*:*"
 
         private val XML_ENTITY_REGEX = Regex("&(#x[0-9a-fA-F]+|#[0-9]+|amp|lt|gt|quot|apos);")
-        private val GENA_CALLBACK_URL_REGEX = Regex("<([^>]+)>")
         private val SOAP_BODY_ACTION_REGEX = Regex(
             "<(?:[A-Za-z0-9_.-]+:)?Body[^>]*>\\s*<(?:[A-Za-z0-9_.-]+:)?([A-Za-z0-9_]+)",
             setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE),
