@@ -1140,6 +1140,47 @@ pub unsafe extern "C" fn qs_receiver_get_cert_sha256(
     write_cstr_out(&entry.cert_sha256, out_buf, buf_len)
 }
 
+/// Copies the active receiver session diagnostics JSON into `out_json_buf` (`1` = written, `0` = no active session, `< 0` = error).
+///
+/// # Safety
+/// `handle` must be a receiver handle from `qs_receiver_start*`, and `out_json_buf` must be writable
+/// for at least `buf_len` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn qs_receiver_get_stats_json(
+    handle: *mut QsReceiverHandle,
+    out_json_buf: *mut c_char,
+    buf_len: usize,
+) -> i32 {
+    if out_json_buf.is_null() {
+        return QS_ERR_NULL_ARG;
+    }
+    let entry = match lookup_receiver(handle) {
+        Ok(e) => e,
+        Err(rc) => return rc,
+    };
+    let stats_opt = shared_runtime().block_on(async {
+        let guard = entry.server.read().await;
+        let Some(server) = guard.as_ref() else {
+            return Err(QS_ERR_CLOSED);
+        };
+        Ok(server.session_stats().await)
+    });
+    let stats = match stats_opt {
+        Ok(Some(s)) => s,
+        Ok(None) => return 0,
+        Err(rc) => return rc,
+    };
+    let Ok(json_str) = serde_json::to_string(&stats) else {
+        return QS_ERR_IO;
+    };
+    let rc = write_cstr_out(&json_str, out_json_buf, buf_len);
+    if rc == QS_OK {
+        1
+    } else {
+        rc
+    }
+}
+
 /// Polls the next receiver lifecycle JSON event (`1` = written, `0` = timeout, `< 0` = error/closed).
 ///
 /// # Safety

@@ -776,6 +776,7 @@ function applyConfigToUi(cfg, { preserveFocused = false } = {}) {
   setCheckboxIfNotFocused('toggle-autostart', cfg.system.auto_start_on_boot, preserveFocused);
   setCheckboxIfNotFocused('toggle-keep-screen', cfg.system.keep_screen_on, preserveFocused);
   setCheckboxIfNotFocused('toggle-oled-shift', cfg.system.oled_pixel_shift, preserveFocused);
+  setCheckboxIfNotFocused('toggle-diagnostics-hud', Boolean(cfg.system.show_diagnostics_hud), preserveFocused);
 }
 
 function setSegmentActive(containerId, attr, value) {
@@ -1292,6 +1293,9 @@ function bindEvents() {
   );
   $('toggle-oled-shift').addEventListener('change', () =>
     patchConfig({ system: { oled_pixel_shift: $('toggle-oled-shift').checked } })
+  );
+  $('toggle-diagnostics-hud').addEventListener('change', () =>
+    patchConfig({ system: { show_diagnostics_hud: $('toggle-diagnostics-hud').checked } })
   );
 
   // Backup Export / Import

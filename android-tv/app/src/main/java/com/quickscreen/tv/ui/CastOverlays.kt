@@ -52,11 +52,12 @@ fun CastVideoSurfaceScreen(
     isGracePeriod: Boolean,
     graceRemainingSec: Int,
     hasFirstFrame: Boolean,
-    activeCaster: String?,
+    sessionId: String?,
     onRequestKeyframeRetry: () -> Unit,
     onReturnToStandby: () -> Unit,
     onSurfaceAvailable: (Surface) -> Unit,
     onSurfaceDestroyed: () -> Unit,
+    diagnosticsHudVisible: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     val latestOnAvailable = rememberUpdatedState(onSurfaceAvailable)
@@ -67,11 +68,11 @@ fun CastVideoSurfaceScreen(
         16f / 9f
     }
 
-    var showFirstFrameStallActions by remember(activeCaster) { mutableStateOf(false) }
-    var showPlayingPill by remember(activeCaster) { mutableStateOf(false) }
+    var showFirstFrameStallActions by remember(sessionId) { mutableStateOf(false) }
+    var showPlayingPill by remember(sessionId) { mutableStateOf(false) }
     val retryFocusRequester = remember { FocusRequester() }
 
-    LaunchedEffect(hasFirstFrame, isGracePeriod, activeCaster) {
+    LaunchedEffect(hasFirstFrame, isGracePeriod, sessionId) {
         if (!hasFirstFrame && !isGracePeriod) {
             showFirstFrameStallActions = false
             delay(6_000L)
@@ -150,13 +151,6 @@ fun CastVideoSurfaceScreen(
                     fontSize = 20.sp,
                     fontWeight = FontWeight.SemiBold,
                 )
-                if (!activeCaster.isNullOrBlank()) {
-                    Text(
-                        text = "发送端：$activeCaster",
-                        color = Color(0xFF94A3B8),
-                        fontSize = 14.sp,
-                    )
-                }
                 if (showFirstFrameStallActions) {
                     Text(
                         text = "等待画面超时，可请求关键帧重试或返回待机",
@@ -187,8 +181,12 @@ fun CastVideoSurfaceScreen(
             enter = fadeIn(),
             exit = fadeOut(),
             modifier = Modifier
-                .align(Alignment.TopStart)
-                .padding(top = 28.dp, start = 32.dp),
+                .align(if (diagnosticsHudVisible) Alignment.TopEnd else Alignment.TopStart)
+                .padding(
+                    top = 28.dp,
+                    start = if (diagnosticsHudVisible) 0.dp else 32.dp,
+                    end = if (diagnosticsHudVisible) 32.dp else 0.dp,
+                ),
         ) {
             Row(
                 modifier = Modifier

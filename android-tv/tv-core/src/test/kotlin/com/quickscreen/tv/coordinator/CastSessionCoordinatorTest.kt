@@ -280,10 +280,10 @@ class CastSessionCoordinatorTest {
         assertTrue(sink.events.contains("stop_ap_video:preempted_by_qsd"))
 
         // 5. AirPlay RAOP Audio preempts QSD, then forceDisconnect returns to IDLE
-        val apAudio = coordinator.requestAirPlayAudio("iPhone Music", AudioTrackMetadata("Track 1", "Artist"))
+        val apAudio = coordinator.requestAirPlayAudio("iPhone Music")
         assertTrue(apAudio is SessionAdmission.Admitted)
         assertEquals(CastState.CASTING_AP_AUDIO, coordinator.state.value.state)
-        assertEquals("Track 1", coordinator.state.value.audioMetadata?.title)
+        assertEquals("airplay_audio", coordinator.state.value.activeMode)
 
         coordinator.forceDisconnect()
         assertEquals(CastState.IDLE, coordinator.state.value.state)

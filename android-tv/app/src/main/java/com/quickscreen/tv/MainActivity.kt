@@ -41,6 +41,7 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.Lifecycle
 import com.quickscreen.tv.airplay.AirPlayVideoPlayerScreen
+import com.quickscreen.tv.airplay.ExoVideoDiagnostics
 import com.quickscreen.tv.airplay.HlsRemoteCommand
 import com.quickscreen.tv.config.QuickConnectCode
 import com.quickscreen.tv.coordinator.CastState
@@ -51,11 +52,14 @@ import com.quickscreen.tv.service.ActiveRuntime
 import com.quickscreen.tv.service.QuickScreenForegroundService
 import com.quickscreen.tv.ui.AutoStartOverlayPermissionOverlay
 import com.quickscreen.tv.ui.CastVideoSurfaceScreen
+import com.quickscreen.tv.ui.DiagnosticsHudOverlay
 import com.quickscreen.tv.ui.ManagedPairingApprovalOverlay
 import com.quickscreen.tv.ui.QuickScreenUiState
 import com.quickscreen.tv.ui.RemoteAdminDrawer
 import com.quickscreen.tv.ui.StandbyScreen
 import com.quickscreen.tv.ui.TransientOsdToast
+import com.quickscreen.tv.ui.TvDiagnosticsCollector
+import com.quickscreen.tv.ui.TvDiagnosticsSnapshot
 import com.quickscreen.tv.ui.computeLissajousShift
 import com.quickscreen.tv.ui.computeRightRegionLuminance
 import com.quickscreen.tv.web.GitHubReleaseUpdateChecker
@@ -139,6 +143,9 @@ class MainActivity : ComponentActivity() {
                 }
                 var activeWallpaperFile by remember { mutableStateOf<String?>(cfg.wallpapers.items.firstOrNull()?.file) }
                 var sampledLuminance by remember { mutableStateOf(0.2f) }
+                val diagnosticsCollector = remember { TvDiagnosticsCollector(applicationContext) }
+                var diagnosticsSnapshot by remember { mutableStateOf<TvDiagnosticsSnapshot?>(null) }
+                var latestExoDiagnostics by remember { mutableStateOf<ExoVideoDiagnostics?>(null) }
 
                 // Auto-hide temporary QR after 60 seconds
                 LaunchedEffect(tempQr) {
@@ -317,19 +324,19 @@ class MainActivity : ComponentActivity() {
                 }
 
                 // 2.5-second transient OSD toast on cast session transitions
-                LaunchedEffect(session.state, session.activeCaster, session.activeMode) {
+                LaunchedEffect(session.state, session.sessionId, session.activeMode) {
                     val modeLabel = when (session.activeMode) {
                         "extend" -> "扩展副屏"
                         "app_window" -> "应用窗口共享"
                         else -> "镜像屏幕"
                     }
                     val msg = when (session.state) {
-                        CastState.CASTING_QSD -> "已连接 · ${session.activeCaster ?: "设备"} ($modeLabel)"
-                        CastState.CASTING_AP_MIRROR -> "AirPlay 镜像 · ${session.activeCaster ?: "Apple 设备"}"
+                        CastState.CASTING_QSD -> "已连接 · $modeLabel"
+                        CastState.CASTING_AP_MIRROR -> "AirPlay 镜像"
                         CastState.CASTING_AP_VIDEO -> if (session.activeMode == "dlna_video") {
-                            "DLNA 视频投屏 · ${session.activeCaster ?: "移动设备"}"
+                            "DLNA 视频投屏"
                         } else {
-                            "AirPlay 视频直投 · ${session.activeCaster ?: "Apple 设备"}"
+                            "AirPlay 视频直投"
                         }
                         else -> null
                     }
@@ -342,7 +349,8 @@ class MainActivity : ComponentActivity() {
                 val uiState = QuickScreenUiState(
                     config = cfg,
                     preview = preview,
-                    session = session,
+                    activePin = session.activePin,
+                    isBusy = session.isBusy,
                     lanIp = lanIp,
                     webPort = svc.webServer.actualPort,
                     directPort = boundDirectPort,
@@ -357,13 +365,40 @@ class MainActivity : ComponentActivity() {
                     temporaryShowQr = tempQr,
                     pixelShift = computeLissajousShift(shiftTick),
                     directCertSha256 = svc.coreBridge.certSha256,
-                    pendingPairingRequests = pendingPairingRequests,
-                    approvedPairingSessions = approvedPairingSessions,
+                    pairingExpirationsMs = approvedPairingSessions.map { it.expiresAtMs },
                     displayWidth = activeDisplaySpec.first,
                     displayHeight = activeDisplaySpec.second,
                     displayRefreshHz = activeDisplaySpec.third,
                     networkInfo = networkInfo,
                 )
+
+                val latestUiState = androidx.compose.runtime.rememberUpdatedState(uiState)
+                val latestExoState = androidx.compose.runtime.rememberUpdatedState(latestExoDiagnostics)
+
+                LaunchedEffect(session.state) {
+                    if (session.state != CastState.CASTING_AP_VIDEO) {
+                        latestExoDiagnostics = null
+                    }
+                }
+
+                // Zero-overhead diagnostics polling: only runs while show_diagnostics_hud is ON
+                LaunchedEffect(svc, cfg.system.showDiagnosticsHud) {
+                    if (!cfg.system.showDiagnosticsHud) {
+                        diagnosticsSnapshot = null
+                        return@LaunchedEffect
+                    }
+                    while (true) {
+                        val snap = withContext(Dispatchers.IO) {
+                            diagnosticsCollector.collect(
+                                service = svc,
+                                uiState = latestUiState.value,
+                                exoDiag = latestExoState.value,
+                            )
+                        }
+                        diagnosticsSnapshot = snap
+                        delay(1_000L)
+                    }
+                }
 
                 val negotiatedMime = when {
                     session.videoCodec.equals("h264", ignoreCase = true) ||
@@ -409,7 +444,7 @@ class MainActivity : ComponentActivity() {
                                 isGracePeriod = session.state == CastState.RECONNECT_GRACE,
                                 graceRemainingSec = session.graceRemainingSec,
                                 hasFirstFrame = session.hasFirstFrame,
-                                activeCaster = session.activeCaster,
+                                sessionId = session.sessionId,
                                 onRequestKeyframeRetry = {
                                     if (session.state == CastState.CASTING_QSD ||
                                         session.state == CastState.RECONNECT_GRACE
@@ -437,6 +472,7 @@ class MainActivity : ComponentActivity() {
                                     )
                                 },
                                 onSurfaceDestroyed = { svc.videoDecoder.release(clearCsd = false) },
+                                diagnosticsHudVisible = cfg.system.showDiagnosticsHud,
                             )
                         }
 
@@ -484,12 +520,36 @@ class MainActivity : ComponentActivity() {
                                     activeMode = boundMode,
                                     startPositionMs = (session.activeMediaStartPositionSec * 1_000.0).toLong().coerceAtLeast(0L),
                                     remoteCommands = mergedVideoCommands,
-                                    onPlaybackStateReport = { playing, posMs, durMs ->
-                                        if (boundMode == "dlna_video") {
-                                            svc.dlnaServer.reportPlaybackState(playing, posMs, durMs)
+                                    consumeInitialTransport = { sid ->
+                                        if (boundMode == "airplay_video") {
+                                            svc.uxPlayBridge.consumePendingHlsTransportState(sid)
                                         } else {
-                                            svc.uxPlayBridge.reportHlsPlayback(playing, posMs, durMs)
+                                            null
                                         }
+                                    },
+                                    onFirstFrameRendered = {
+                                        svc.coordinator.markFirstFrameRendered(true)
+                                    },
+                                    onPlaybackStateReport = { report ->
+                                        if (boundMode == "dlna_video") {
+                                            svc.dlnaServer.reportPlaybackState(
+                                                report.isPlaying,
+                                                report.positionMs,
+                                                report.durationMs,
+                                            )
+                                        } else {
+                                            svc.uxPlayBridge.reportHlsPlayback(
+                                                playWhenReady = report.playWhenReady,
+                                                isPlaying = report.isPlaying,
+                                                isReady = report.isReady,
+                                                isBuffering = report.isBuffering,
+                                                positionMs = report.positionMs,
+                                                durationMs = report.durationMs,
+                                            )
+                                        }
+                                    },
+                                    onDiagnosticsReport = { diag ->
+                                        latestExoDiagnostics = diag
                                     },
                                     onExit = { reason, errorToast ->
                                         if (!errorToast.isNullOrBlank()) {
@@ -522,6 +582,12 @@ class MainActivity : ComponentActivity() {
                             )
                         }
                     }
+
+                    DiagnosticsHudOverlay(
+                        snapshot = diagnosticsSnapshot,
+                        visible = cfg.system.showDiagnosticsHud,
+                        modifier = Modifier.align(Alignment.TopStart),
+                    )
 
                     TransientOsdToast(
                         message = uiState.osdToastMessage,
@@ -567,6 +633,12 @@ class MainActivity : ComponentActivity() {
                                 it.copy(system = it.system.copy(oledPixelShift = enabled))
                             }
                         },
+                        onToggleDiagnosticsHud = { enabled ->
+                            svc.configRepository.update {
+                                it.copy(system = it.system.copy(showDiagnosticsHud = enabled))
+                            }
+                            osdToast = if (enabled) "已开启左上角性能调试浮层" else "已关闭左上角性能调试浮层"
+                        },
                         onToggleWallpaperMotion = { enabled ->
                             svc.configRepository.update {
                                 it.copy(wallpapers = it.wallpapers.copy(dynamicMotion = enabled))
@@ -610,17 +682,22 @@ class MainActivity : ComponentActivity() {
                         },
                     )
 
-                    ManagedPairingApprovalOverlay(
-                        request = pendingPairingRequests.firstOrNull(),
-                        onApprove = { req ->
-                            svc.pairingRegistry.approveRequest(req.requestId)
-                            osdToast = "已批准「${req.clientLabel}」管理授权 (30分钟)"
-                        },
-                        onReject = { req ->
-                            svc.pairingRegistry.rejectRequest(req.requestId)
-                            osdToast = "已拒绝「${req.clientLabel}」的管理授权请求"
-                        },
-                    )
+                    pendingPairingRequests.firstOrNull()?.let { req ->
+                        key(req.requestId) {
+                            ManagedPairingApprovalOverlay(
+                                verificationCode = req.verificationCode,
+                                expiresAtMs = req.expiresAtMs,
+                                onApprove = {
+                                    svc.pairingRegistry.approveRequest(req.requestId)
+                                    osdToast = "已批准网页管理授权（30 分钟）"
+                                },
+                                onReject = {
+                                    svc.pairingRegistry.rejectRequest(req.requestId)
+                                    osdToast = "已拒绝网页管理授权请求"
+                                },
+                            )
+                        }
+                    }
                 }
             }
         }

@@ -101,6 +101,7 @@ struct raop_s {
 };
 
 struct raop_conn_s {
+    void *media_cls;
     raop_t *raop;
     raop_ntp_t *raop_ntp;
     raop_rtp_t *raop_rtp;
@@ -229,6 +230,14 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
         return;
     }
 
+    // Apple senders can open a second capability connection during mirror startup.
+    // Keep it unclaimed until a stateful request arrives. A read-only query must
+    // never trigger nohold or stop the current RTP workers.
+    const bool capability_query = !strcmp(protocol, "RTSP/1.0") &&
+        (!strcmp(method, "OPTIONS") ||
+         (!strcmp(method, "GET") && !strncmp(url, "/info", 5) &&
+          (url[5] == 0 || url[5] == '?')));
+
 #define MAX_HDR_FIELDS 20
 #define MAX_HDR_FIELD_LEN 64
 #define MAX_HDR_VALUE_LEN 1024
@@ -273,18 +282,28 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
 
     const char *client_session_id = http_request_get_header(request, "X-Apple-Session-ID");
     if (client_session_id) {
-        if (cseq || ble || (conn->client_session_id && strcmp(client_session_id, conn->client_session_id))) {
+        if (cseq || ble) {
             logger_log(raop->logger, LOGGER_ERR, "rejecting request with unexpected X-Apple-Session-ID header");
             *response = http_response_create();
             http_response_init(*response, protocol, 400, "Bad Request");
             goto finish;
+        }
+        if (conn->client_session_id && strcmp(client_session_id, conn->client_session_id) != 0) {
+            logger_log(raop->logger, LOGGER_INFO, "AirPlay connection rotating X-Apple-Session-ID");
+            size_t sid_len = strlen(client_session_id);
+            char *next_sid = (char *) calloc(sid_len + 1, sizeof(char));
+            assert(next_sid);
+            memcpy(next_sid, client_session_id, sid_len);
+            free(conn->client_session_id);
+            conn->client_session_id = next_sid;
+            raop->hls_pending = true;
         }
     }
 
     const char *host = http_request_get_header(request, "Host");
     hls_request =  (host && !cseq && !client_session_id);
 
-    if (conn->connection_type == CONNECTION_TYPE_UNKNOWN) {
+    if (conn->connection_type == CONNECTION_TYPE_UNKNOWN && !capability_query) {
         if (cseq || ble) {
             if (httpd_count_connection_type(raop->httpd, CONNECTION_TYPE_RAOP)) {
                 char ipaddr[40] = { '\0' };
@@ -307,6 +326,7 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
             conn->connection_type = CONNECTION_TYPE_RAOP;
         } else if (client_session_id) {
             logger_log(raop->logger, LOGGER_DEBUG, "New connection %p identified as Connection type AirPlay", ptr);            
+            raop->hls_pending = true;
             httpd_set_connection_type(raop->httpd, ptr, CONNECTION_TYPE_AIRPLAY);
             conn->connection_type = CONNECTION_TYPE_AIRPLAY;
             conn->client_session_id = (char *) calloc(strlen(client_session_id) + 1, sizeof(char));
@@ -507,6 +527,17 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
     http_response_finish(*response, response_data, response_datalen);
     int len = 0;
     const char *data = http_response_get_data(*response, &len);
+    // Log only known protocol stages and the numeric response, never headers or sender data.
+    if (data && !strcmp(protocol, "RTSP/1.0")) {
+        const char *stage = capability_query ? "capabilities" :
+            !strcmp(method, "SETUP") ? "setup" :
+            !strcmp(method, "RECORD") ? "record" :
+            !strcmp(method, "TEARDOWN") ? "teardown" :
+            !strncmp(url, "/pair-", 6) ? "pairing" : NULL;
+        if (stage && len >= 12 && !strncmp(data, "RTSP/1.0 ", 9)) {
+            logger_log(raop->logger, LOGGER_INFO, "RTSP stage=%s result=%.3s", stage, data + 9);
+        }
+    }
     if (response_data && response_datalen > 0) {
         len -= response_datalen;
     } else {

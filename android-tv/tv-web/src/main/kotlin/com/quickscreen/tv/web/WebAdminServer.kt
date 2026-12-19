@@ -221,7 +221,7 @@ class WebAdminServer(
                             roomName = cfg.room.roomName,
                             authRequired = !cfg.security.adminPasswordHash.isNullOrBlank(),
                             castState = snap.state.name,
-                            activeCaster = snap.activeCaster,
+                            activeCaster = null, // Public discovery never includes sender identity.
                             activeMode = snap.activeMode,
                             lanIp = lanIp,
                             webPort = actualPort,
@@ -1103,6 +1103,7 @@ class WebAdminServer(
                 autoStartOnBoot = sys.autoStartOnBoot ?: cfg.system.autoStartOnBoot,
                 keepScreenOn = sys.keepScreenOn ?: cfg.system.keepScreenOn,
                 oledPixelShift = sys.oledPixelShift ?: cfg.system.oledPixelShift,
+                showDiagnosticsHud = sys.showDiagnosticsHud ?: cfg.system.showDiagnosticsHud,
                 webPort = sys.webPort ?: cfg.system.webPort,
                 controlPort = sys.controlPort ?: cfg.system.controlPort,
             )

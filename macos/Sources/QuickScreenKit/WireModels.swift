@@ -449,6 +449,7 @@ public struct DiscoveredDevice: Sendable, Equatable, Identifiable, Hashable, Cod
     public var organizationName: String
     public var host: String
     public var port: UInt16
+    public var webPort: UInt16?
     public var supportedCodecs: [VideoCodec]
     public var maxResolution: String
     public var codecCapabilities: String
@@ -464,6 +465,7 @@ public struct DiscoveredDevice: Sendable, Equatable, Identifiable, Hashable, Cod
         case organizationName
         case host
         case port
+        case webPort
         case supportedCodecs
         case maxResolution
         case codecCapabilities
@@ -480,6 +482,7 @@ public struct DiscoveredDevice: Sendable, Equatable, Identifiable, Hashable, Cod
         organizationName: String = "",
         host: String,
         port: UInt16 = QuickScreenDefaults.controlPort,
+        webPort: UInt16? = nil,
         supportedCodecs: [VideoCodec] = [.h265, .h264],
         maxResolution: String = "3840x2160@60",
         codecCapabilities: String = "",
@@ -494,6 +497,7 @@ public struct DiscoveredDevice: Sendable, Equatable, Identifiable, Hashable, Cod
         self.organizationName = organizationName
         self.host = host
         self.port = port
+        self.webPort = webPort
         self.supportedCodecs = supportedCodecs
         self.maxResolution = maxResolution
         self.codecCapabilities = codecCapabilities
@@ -511,6 +515,7 @@ public struct DiscoveredDevice: Sendable, Equatable, Identifiable, Hashable, Cod
         self.organizationName = try container.decodeIfPresent(String.self, forKey: .organizationName) ?? ""
         self.host = try container.decode(String.self, forKey: .host)
         self.port = try container.decode(UInt16.self, forKey: .port)
+        self.webPort = try container.decodeIfPresent(UInt16.self, forKey: .webPort)
         self.supportedCodecs = try container.decodeIfPresent([VideoCodec].self, forKey: .supportedCodecs) ?? [.h265, .h264]
         self.maxResolution = try container.decodeIfPresent(String.self, forKey: .maxResolution) ?? "1920x1080@60"
         self.codecCapabilities = try container.decodeIfPresent(String.self, forKey: .codecCapabilities) ?? ""
@@ -675,6 +680,7 @@ public struct DiscoveredDevice: Sendable, Equatable, Identifiable, Hashable, Cod
             organizationName: org,
             host: trimmedHost,
             port: port,
+            webPort: txtRecord["web_port"].flatMap(UInt16.init),
             supportedCodecs: codecs,
             maxResolution: maxRes,
             codecCapabilities: codecCaps,

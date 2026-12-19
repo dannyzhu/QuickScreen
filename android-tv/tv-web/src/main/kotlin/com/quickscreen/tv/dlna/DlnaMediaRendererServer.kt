@@ -43,6 +43,21 @@ sealed interface DlnaRemoteCommand {
     data class Stop(override val sessionId: String) : DlnaRemoteCommand
 }
 
+internal fun inferDlnaPlatformFromHeaders(headers: Map<String, String>): String {
+    val ua = headers.entries.firstOrNull { it.key.equals("user-agent", ignoreCase = true) }?.value.orEmpty()
+    val av = headers.entries.firstOrNull { it.key.equals("x-av-client-info", ignoreCase = true) }?.value.orEmpty()
+    val combined = "$ua $av".trim()
+    val lower = combined.lowercase(Locale.US)
+    return when {
+        lower.contains("iphone") || lower.contains("ipad") || lower.contains("ios") || lower.contains("cfnetwork") || lower.contains("darwin") -> "iOS (DLNA)"
+        lower.contains("harmony") || lower.contains("hms") -> "HarmonyOS (DLNA)"
+        lower.contains("android") -> "Android (DLNA)"
+        lower.contains("windows") -> "Windows (DLNA)"
+        lower.contains("macintosh") || lower.contains("mac os") -> "macOS (DLNA)"
+        else -> "DLNA 客户端"
+    }
+}
+
 internal fun resolveDlnaControllerIdentity(remoteIp: String, headers: Map<String, String>): String? {
     val ip = remoteIp.trim()
     if (ip.isEmpty()) return null
@@ -308,6 +323,14 @@ class DlnaMediaRendererServer(
 
     internal var beforeStopLockHookForTest: ((String) -> Unit)? = null
 
+    @Volatile
+    var activeControllerIp: String? = null
+        private set
+
+    @Volatile
+    var activeControllerPlatform: String? = null
+        private set
+
     private val _remoteCommands = MutableSharedFlow<DlnaRemoteCommand>(extraBufferCapacity = 32)
     val remoteCommands: SharedFlow<DlnaRemoteCommand> = _remoteCommands.asSharedFlow()
 
@@ -385,6 +408,8 @@ class DlnaMediaRendererServer(
             ownedMediaGeneration = 0L
             ownedPlaybackEpoch += 1L
             ownedControllerIdentity = null
+            activeControllerIp = null
+            activeControllerPlatform = null
             currentUri = ""
             currentUriMetaData = ""
             transportState = "STOPPED"
@@ -455,6 +480,8 @@ class DlnaMediaRendererServer(
             ownedMediaGeneration = 0L
             ownedPlaybackEpoch += 1L
             ownedControllerIdentity = null
+            activeControllerIp = null
+            activeControllerPlatform = null
             currentUri = ""
             currentUriMetaData = ""
             transportState = "STOPPED"
@@ -485,6 +512,8 @@ class DlnaMediaRendererServer(
             ownedMediaGeneration = 0L
             ownedPlaybackEpoch += 1L
             ownedControllerIdentity = null
+            activeControllerIp = null
+            activeControllerPlatform = null
             currentUri = ""
             currentUriMetaData = ""
             transportState = "STOPPED"
@@ -1129,6 +1158,8 @@ class DlnaMediaRendererServer(
                                 ownedMediaGeneration = admission.mediaGeneration
                                 ownedPlaybackEpoch += 1L
                                 ownedControllerIdentity = reqIdentity
+                                activeControllerIp = req.remoteIp.trim().takeIf { it.isNotBlank() }
+                                activeControllerPlatform = inferDlnaPlatformFromHeaders(req.headers)
                                 currentUri = mediaUrl
                                 currentUriMetaData = metaData
                                 transportState = "TRANSITIONING"
@@ -1803,7 +1834,18 @@ class DlnaMediaRendererServer(
         private const val XML_CONTENT_TYPE = "text/xml; charset=\"utf-8\""
         private const val SERVER_HEADER = "Linux/5.0 UPnP/1.0 QuickScreen/1.0"
         private const val SINK_PROTOCOL_INFO =
-            "http-get:*:video/mp4:*,http-get:*:application/vnd.apple.mpegurl:*,http-get:*:application/x-mpegURL:*,http-get:*:video/mpeg:*,http-get:*:audio/mpeg:*,http-get:*:*"
+            "http-get:*:video/mp4:*," +
+                "http-get:*:application/vnd.apple.mpegurl:*," +
+                "http-get:*:application/x-mpegURL:*," +
+                "http-get:*:video/mpeg:*," +
+                "http-get:*:audio/mpeg:*," +
+                "http-get:*:audio/mpegurl:*," +
+                "http-get:*:audio/x-mpegurl:*," +
+                "http-get:*:video/x-flv:*," +
+                "http-get:*:video/flv:*," +
+                "http-get:*:video/mp2t:*," +
+                "http-get:*:application/dash+xml:*," +
+                "http-get:*:*:*"
 
         private val XML_ENTITY_REGEX = Regex("&(#x[0-9a-fA-F]+|#[0-9]+|amp|lt|gt|quot|apos);")
         private val SOAP_BODY_ACTION_REGEX = Regex(

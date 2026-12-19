@@ -3,6 +3,7 @@
 #include <android/log.h>
 #include <assert.h>
 #include <pthread.h>
+#include <openssl/sha.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -145,10 +146,34 @@ static int build_airplay_txt(dnssd_t *dnssd_public) {
     if (dnssd_public->pk && dnssd_public->pk[0] != '\0') {
         rc |= txt_buf_add(&priv->airplay_record, "pk", dnssd_public->pk);
     }
-    rc |= txt_buf_add(&priv->airplay_record, "pi", AIRPLAY_PI);
+    rc |= txt_buf_add(&priv->airplay_record, "pi", dnssd_public->pairing_id);
     rc |= txt_buf_add(&priv->airplay_record, "srcvers", AIRPLAY_SRCVERS);
     rc |= txt_buf_add(&priv->airplay_record, "vv", AIRPLAY_VV);
     return rc;
+}
+
+// UUIDv5 over the receiver's existing virtual deviceID. The old shared pi is
+// used only as a namespace. Renaming the room must not change the pairing ID.
+static int prepare_pairing_id(dnssd_t *receiver) {
+    static const unsigned char ns[16] = {
+        0x2e, 0x38, 0x80, 0x06, 0x13, 0xba, 0x40, 0x41,
+        0x9a, 0x67, 0x25, 0xdd, 0x4a, 0x43, 0xd5, 0x36
+    };
+    unsigned char input[sizeof(ns) + 3 * MAX_HWADDR_LEN] = {0};
+    memcpy(input, ns, sizeof(ns));
+    char *name = (char *)input + sizeof(ns);
+    if (utils_hwaddr_airplay(name, 3 * MAX_HWADDR_LEN, receiver->hw_addr, receiver->hw_addr_len) < 0) {
+        return -1;
+    }
+    unsigned char id[SHA_DIGEST_LENGTH];
+    if (!SHA1(input, sizeof(ns) + strlen(name), id)) return -1;
+    id[6] = (id[6] & 0x0f) | 0x50;
+    id[8] = (id[8] & 0x3f) | 0x80;
+    snprintf(receiver->pairing_id, sizeof(receiver->pairing_id),
+             "%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+             id[0], id[1], id[2], id[3], id[4], id[5], id[6], id[7],
+             id[8], id[9], id[10], id[11], id[12], id[13], id[14], id[15]);
+    return 0;
 }
 
 static int prepare_names(dnssd_private_t *priv, dnssd_t *dnssd_public) {
@@ -198,7 +223,7 @@ void *dnssd_private_init(dnssd_t *dnssd_public, int *error) {
         if (error) *error = DNSSD_ERROR_OUTOFMEM;
         return NULL;
     }
-    if (prepare_names(priv, dnssd_public) != 0) {
+    if (prepare_names(priv, dnssd_public) != 0 || prepare_pairing_id(dnssd_public) != 0) {
         free(priv);
         if (error) *error = DNSSD_ERROR_HWADDRLEN;
         return NULL;

@@ -360,6 +360,21 @@ httpd_remove_connections_by_type(httpd_t *httpd, connection_type_t type) {
     }
 }
 
+void
+httpd_supersede_connections_by_type(httpd_t *httpd, connection_type_t type, void *keep_user_data) {
+    for (int i = 0; i < httpd->max_connections; i++) {
+        http_connection_t *connection = &httpd->connections[i];
+        if (!connection->connected || connection->type != type || connection->user_data == keep_user_data) {
+            continue;
+        }
+        logger_log(httpd->logger, LOGGER_INFO,
+                   "httpd superseding stale %s connection on socket %d conn %p",
+                   typename[connection->type], connection->socket_fd, connection->user_data);
+        connection->pending_remove = 1;
+        connection->type = CONNECTION_TYPE_UNKNOWN;
+    }
+}
+
 static THREAD_RETVAL
 httpd_thread(void *arg)
 {
@@ -463,7 +478,7 @@ httpd_thread(void *arg)
             int recv_datalen = 0;
             http_connection_t *connection = &httpd->connections[i];
 
-            if (!connection->connected) {
+            if (!connection->connected || connection->pending_remove) {
                 continue;
             }
             if (!FD_ISSET(connection->socket_fd, &rfds)) {

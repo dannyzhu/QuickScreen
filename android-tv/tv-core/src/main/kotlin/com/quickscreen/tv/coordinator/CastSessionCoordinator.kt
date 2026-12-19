@@ -22,12 +22,6 @@ enum class CastState {
     RECONNECT_GRACE,
 }
 
-data class AudioTrackMetadata(
-    val title: String,
-    val artist: String = "",
-    val album: String = "",
-)
-
 data class IncomingQsdSession(
     val clientId: String,
     val clientName: String,
@@ -85,7 +79,6 @@ data class CastSessionSnapshot(
     val fps: Int = 0,
     val audioEnabled: Boolean = true,
     val activeMediaUrl: String? = null,
-    val audioMetadata: AudioTrackMetadata? = null,
     val graceRemainingSec: Int = 0,
     val activePin: String? = null,
     val videoCodec: String? = null,
@@ -565,16 +558,20 @@ class CastSessionCoordinator(
         codec: String = "h264",
         width: Int = 0,
         height: Int = 0,
+        upgradingAudioSession: String? = null,
     ): SessionAdmission {
         val (admission, effects) = synchronized(lock) {
             val current = _state.value
-            if (current.isBusy && config.security.preemptionPolicy == "first_locked") {
+            // Audio and video from the same SETUP must not tear down their own RTP connection.
+            val upgrading = current.state == CastState.CASTING_AP_AUDIO &&
+                upgradingAudioSession != null && current.sessionId == upgradingAudioSession
+            if (!upgrading && current.isBusy && config.security.preemptionPolicy == "first_locked") {
                 return@synchronized SessionAdmission.Rejected(
                     code = "BUSY_LOCKED",
                     currentCaster = current.activeCaster,
                 ) to PendingSideEffects()
             }
-            val displaced = displaceActiveLocked(
+            val displaced = if (upgrading) PendingSideEffects() else displaceActiveLocked(
                 newCaster = deviceName,
                 reasonForAirPlay = "preempted_by_ap_mirror",
                 clearExternalBusyOnAirPlayStop = false,
@@ -770,7 +767,6 @@ class CastSessionCoordinator(
 
     fun requestAirPlayAudio(
         deviceName: String,
-        metadata: AudioTrackMetadata = AudioTrackMetadata(title = "AirPlay Audio"),
     ): SessionAdmission {
         val (admission, effects) = synchronized(lock) {
             val current = _state.value
@@ -794,7 +790,6 @@ class CastSessionCoordinator(
                 sessionId = sessionId,
                 activeCaster = deviceName,
                 activeMode = "airplay_audio",
-                audioMetadata = metadata,
                 activePin = currentRequiredPinLocked(),
                 engineHealth = _engineHealth.value,
                 hasFirstFrame = false,

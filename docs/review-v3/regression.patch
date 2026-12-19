@@ -1,0 +1,170 @@
+--- a/android-tv/app/src/test/java/com/quickscreen/tv/AppLogicTest.kt
++++ b/android-tv/app/src/test/java/com/quickscreen/tv/AppLogicTest.kt
+@@ -866,6 +866,45 @@
+         }
+     }
+ 
++
++    @Test fun reviewAudioLastWins() = withAudioBridge { bridge, coordinator ->
++        coordinator.requestQsdSession(com.quickscreen.tv.coordinator.IncomingQsdSession("id","PC",listOf("h264"),"mirror"))
++        assertEquals(CastState.CASTING_QSD,coordinator.state.value.state)
++        bridge.onNativeRaopAudio(1,byteArrayOf(0,0,0,0),0,1)
++        assertEquals(CastState.CASTING_AP_AUDIO,coordinator.state.value.state)
++    }
++    @Test fun reviewAudioFirst() {
++        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
++        val decoder = LowLatencySurfaceDecoder()
++        try {
++            val coordinator = CastSessionCoordinator(QuickScreenConfig(security=SecurityConfig(preemptionPolicy="first_locked")), scope)
++            val bridge = UxPlayBridge(coordinator,decoder,LowLatencyAudioSink(),null,{_,_->})
++            bridge.onNativeRaopAudio(8,byteArrayOf(1),0,1)
++            assertEquals(CastState.CASTING_AP_AUDIO,coordinator.state.value.state)
++            assertTrue("same sender mirror should start", bridge.onNativeMirrorStart("phone"))
++        } finally { decoder.release(clearCsd=true); scope.cancel() }
++    }
++    @Test fun reviewLateEnd() {
++        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
++        val decoder = LowLatencySurfaceDecoder(surfaceValidator={true}).apply {
++            decoderCodecFactoryForTest={FakeDecoderCodec(failEnhanced=false,failBaseline=false)}
++        }
++        try {
++            val coordinator = CastSessionCoordinator(QuickScreenConfig(),scope)
++            val bridge = UxPlayBridge(coordinator,decoder,LowLatencyAudioSink(),null,{_,_->})
++            decoder.attachSurfaceForTest(allocateStubSurface())
++            assertTrue(bridge.onNativeMirrorStartWithFormat("phone",false,1920,1080))
++            bridge.onNativeVideoFormat(false,1920,1080)
++            coordinator.requestQsdSession(com.quickscreen.tv.coordinator.IncomingQsdSession("id","PC",listOf("h264"),"mirror"))
++            assertEquals(CastState.CASTING_QSD,coordinator.state.value.state)
++            bridge.disconnectCurrent("preempted_by_qsd")
++            decoder.updateStreamFormat("video/avc",1280,720)
++            assertTrue("QSD decoder started",decoder.isRunning)
++            bridge.onNativeMirrorEnded("late...")
++            assertEquals(CastState.CASTING_QSD,coordinator.state.value.state)
++            assertTrue("QSD decoder should keep running",decoder.isRunning)
++        } finally { decoder.release(clearCsd=true); scope.cancel() }
++    }
+     @Test
+     fun uxPlayBridgeStandaloneMirrorEndedTransitionsCoordinatorToIdle() {
+         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+--- a/macos/Tests/QuickScreenKitTests/CastControllerTests.swift
++++ b/macos/Tests/QuickScreenKitTests/CastControllerTests.swift
+@@ -645,6 +645,31 @@
+         XCTAssertEqual(session.windowID, 502)
+     }
+ 
++
++    func testReviewSwitchThenAudio() async throws {
++        let (controller, _, capture, audio, transport) = makeController()
++        controller.selectedMode = .mirror
++        controller.selectedPreset = .hd1080p60
++        controller.audioToTVEnabled = false
++        await controller.refreshShareableWindows()
++        await controller.connect(to: sampleTV)
++        await controller.selectShareableWindow(sampleWindows[0])
++        capture.pauseStart = true
++        let task = Task { @MainActor in await controller.switchMode(to: .appWindow) }
++        var it = capture.startGate.stream.makeAsyncIterator()
++        let paused = await it.next()
++        await controller.setAudioToTV(true)
++        if audio.startScopes.last == .systemGlobal {
++            audio.emitPacket?(EncodedAudioPacket(ptsMs: 10, sampleRate: 48_000, channels: 2, payload: Data([1, 2, 3, 4])))
++        }
++        try? await Task.sleep(for: .milliseconds(120))
++        XCTAssertFalse(audio.startScopes.contains(.systemGlobal), "system audio capture started while switching to window")
++        XCTAssertEqual(transport.sentAudioPackets.count, 0, "desktop audio sent to transport")
++        paused?.resume()
++        await task.value
++        await controller.disconnect()
++    }
++
+     func testHotSwitchFromExtendToAppWindowDestroysVirtualDisplayAndScopesAudioToPID() async throws {
+         let (controller, vdisplay, capture, audio, transport) = makeController()
+         controller.selectedMode = .extend
+--- a/windows/crates/quickscreen-win-kit/tests/controller_e2e_tests.rs
++++ b/windows/crates/quickscreen-win-kit/tests/controller_e2e_tests.rs
+@@ -124,6 +124,9 @@
+ }
+ 
+ struct MockCapture {
++    review_pause: AtomicBool,
++    review_started: tokio::sync::Notify,
++    review_resume: tokio::sync::Notify,
+     starts: Mutex<Vec<VideoCaptureConfig>>,
+     stop_count: AtomicUsize,
+     keyframe_requests: AtomicUsize,
+@@ -134,6 +137,9 @@
+ impl MockCapture {
+     fn new() -> Arc<Self> {
+         Arc::new(Self {
++            review_pause: AtomicBool::new(false),
++            review_started: tokio::sync::Notify::new(),
++            review_resume: tokio::sync::Notify::new(),
+             starts: Mutex::new(Vec::new()),
+             stop_count: AtomicUsize::new(0),
+             keyframe_requests: AtomicUsize::new(0),
+@@ -152,6 +158,10 @@
+         on_frame: VideoFrameCallback,
+     ) -> Result<(), CaptureBackendError> {
+         if let CaptureTarget::Window { on_closed, .. } = target {
++            if self.review_pause.load(Ordering::SeqCst) {
++                self.review_started.notify_one();
++                self.review_resume.notified().await;
++            }
+             *self.window_closed_cb.lock().unwrap() = Some(on_closed);
+         } else {
+             *self.window_closed_cb.lock().unwrap() = None;
+@@ -627,6 +637,54 @@
+     ctrl.clear_preempted_notice();
+     assert_eq!(ctrl.state(), CastSessionState::Idle);
+     server.shutdown().await;
++}
++
++#[tokio::test]
++async fn review_switch_then_audio() {
++    let dir = TempDir::new().unwrap();
++    let cert_store = Arc::new(TrustedDeviceCertStore::with_path(
++        dir.path().join("certs.json"),
++    ));
++    let server = start_receiver(
++        None,
++        CorePreemptionPolicy::LastWins,
++        Duration::from_secs(5),
++        None,
++    )
++    .await;
++
++    let cap = MockCapture::new();
++    let audio = MockAudio::new(false);
++
++    let ctrl = CastController::new(
++        MockVdd::installed(),
++        cap.clone(),
++        audio.clone(),
++        Arc::new(CoreSenderTransport::new(Arc::clone(&cert_store))),
++        Some(Arc::clone(&cert_store)),
++        make_displays(),
++        make_windows(),
++        SessionMediaClock::new(),
++        CastControllerConfig::default(),
++    );
++
++
++    ctrl.refresh_shareable_windows().await;
++    ctrl.select_shareable_window_by_id(777).await;
++    ctrl.switch_mode(CastMode::Mirror).await;
++    ctrl.connect(device_for_server("tv-test", &server, "1920x1080@60")).await;
++    assert!(matches!(ctrl.state(), CastSessionState::Streaming { .. }));
++    assert!(audio.started_scopes.lock().unwrap().is_empty());
++    cap.review_pause.store(true, Ordering::SeqCst);
++    let switch = ctrl.switch_mode(CastMode::AppWindow);
++    let toggle = async {
++        tokio::time::timeout(Duration::from_secs(2), cap.review_started.notified()).await.unwrap();
++        ctrl.set_audio_to_tv(true).await;
++        cap.review_resume.notify_one();
++    };
++    tokio::join!(switch, toggle);
++    let scopes = audio.started_scopes.lock().unwrap().clone();
++    assert!(!scopes.contains(&AudioCaptureScope::SystemGlobal), "captured {scopes:?}");
+ }
+ 
+ #[tokio::test]

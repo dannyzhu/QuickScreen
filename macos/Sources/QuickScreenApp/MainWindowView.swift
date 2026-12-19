@@ -12,15 +12,19 @@ struct MainWindowView: View {
         Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0.0"
     }
 
+    private var resolvedTargetDevice: DiscoveredDevice? {
+        if container.isSelectedDeviceOffline {
+            return nil
+        }
+        return container.selectedDevice
+            ?? (container.selectedDeviceID == nil && discovery.devices.count == 1 ? discovery.devices.first : nil)
+    }
+
     private var effectiveCapabilityDevice: DiscoveredDevice? {
         if let active = castController.activeTargetDevice {
             return discovery.resolveLockedDevice(id: active.id) ?? active
         }
-        if !container.isSelectedDeviceOffline {
-            return container.selectedDevice
-                ?? (container.selectedDeviceID == nil && discovery.devices.count == 1 ? discovery.devices.first : nil)
-        }
-        return nil
+        return resolvedTargetDevice
     }
 
     private var allowedExtendPresets: [VirtualDisplayPreset] {
@@ -145,47 +149,55 @@ struct MainWindowView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView {
-                    LazyVStack(spacing: 10) {
-                        ForEach(discovery.devices) { device in
-                            DeviceCardRow(
-                                device: device,
-                                isSelected: container.selectedDevice?.id == device.id,
-                                isFavorite: discovery.isFavorite(device.id),
-                                isActiveTarget: activeDeviceID == device.id,
-                                onSelect: {
-                                    container.uiAlertMessage = nil
-                                    container.selectedDeviceID = device.id
-                                    castController.clampPresets(for: device)
-                                },
-                                onToggleFavorite: { discovery.toggleFavorite(deviceID: device.id) }
-                            )
+                    VStack(spacing: 10) {
+                        if !discovery.devices.isEmpty {
+                            VStack(spacing: 10) {
+                                ForEach(discovery.devices) { device in
+                                    DeviceCardRow(
+                                        device: device,
+                                        isSelected: resolvedTargetDevice?.id == device.id,
+                                        isFavorite: discovery.isFavorite(device.id),
+                                        isActiveTarget: activeDeviceID == device.id,
+                                        onSelect: {
+                                            container.uiAlertMessage = nil
+                                            container.selectedDeviceID = device.id
+                                            castController.clampPresets(for: device)
+                                        },
+                                        onToggleFavorite: { discovery.toggleFavorite(deviceID: device.id) }
+                                    )
+                                    .id("online-\(device.id)")
+                                }
+                            }
                         }
 
                         if !discovery.offlineFavorites.isEmpty {
-                            HStack {
-                                Text("离线收藏")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(.secondary)
-                                Spacer()
-                            }
-                            .padding(.top, 6)
+                            VStack(spacing: 10) {
+                                HStack {
+                                    Text("离线收藏")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(.secondary)
+                                    Spacer()
+                                }
+                                .padding(.top, 6)
 
-                            ForEach(discovery.offlineFavorites) { fav in
-                                OfflineFavoriteRow(
-                                    record: fav,
-                                    onRetry: {
-                                        container.uiAlertMessage = nil
-                                        let retryDevice = fav.toDiscoveredDevice()
-                                        castController.clampPresets(for: retryDevice)
-                                        if castController.selectedMode == .appWindow && castController.selectedWindow == nil {
-                                            container.selectedDeviceID = fav.id
-                                            container.openWindowPicker(autoStartCast: true, targetDeviceID: fav.id)
-                                        } else {
-                                            Task { await container.connect(to: retryDevice) }
-                                        }
-                                    },
-                                    onUnfavorite: { discovery.toggleFavorite(deviceID: fav.id) }
-                                )
+                                ForEach(discovery.offlineFavorites) { fav in
+                                    OfflineFavoriteRow(
+                                        record: fav,
+                                        onRetry: {
+                                            container.uiAlertMessage = nil
+                                            let retryDevice = fav.toDiscoveredDevice()
+                                            castController.clampPresets(for: retryDevice)
+                                            if castController.selectedMode == .appWindow && castController.selectedWindow == nil {
+                                                container.selectedDeviceID = fav.id
+                                                container.openWindowPicker(autoStartCast: true, targetDeviceID: fav.id)
+                                            } else {
+                                                Task { await container.connect(to: retryDevice) }
+                                            }
+                                        },
+                                        onUnfavorite: { discovery.toggleFavorite(deviceID: fav.id) }
+                                    )
+                                    .id("offline-\(fav.id)")
+                                }
                             }
                         }
                     }
@@ -499,7 +511,7 @@ struct MainWindowView: View {
 
     private var idleHeaderTint: Color {
         if container.isSelectedDeviceOffline { return .orange }
-        if let target = container.selectedDevice, target.isBusy {
+        if let target = resolvedTargetDevice, target.isBusy {
             return target.preemptionPolicy == .firstLocked ? .red : .orange
         }
         return .blue
@@ -509,14 +521,14 @@ struct MainWindowView: View {
         if container.isSelectedDeviceOffline {
             return "所选目标电视已离线"
         }
-        return container.selectedDevice?.roomName ?? "未选择目标电视"
+        return resolvedTargetDevice?.roomName ?? "未选择目标电视"
     }
 
     private var idleHeaderSubtitle: String {
         if container.isSelectedDeviceOffline {
             return "原目标电视已不可达，请在左侧重新选择目标电视或使用快连码"
         }
-        guard let target = container.selectedDevice else {
+        guard let target = resolvedTargetDevice else {
             return "请从左侧选择电视或输入快连码"
         }
         let statusText: String
@@ -533,7 +545,7 @@ struct MainWindowView: View {
     }
 
     private var isTargetLockedBusy: Bool {
-        guard let target = container.selectedDevice else { return false }
+        guard let target = resolvedTargetDevice else { return false }
         return target.isBusy && target.preemptionPolicy == .firstLocked
     }
 
@@ -541,7 +553,7 @@ struct MainWindowView: View {
         if container.isSelectedDeviceOffline {
             return "目标已离线，请重选"
         }
-        guard let target = container.selectedDevice else {
+        guard let target = resolvedTargetDevice else {
             return "输入快连码连接"
         }
         if target.isBusy {
@@ -579,7 +591,7 @@ struct MainWindowView: View {
         } else {
             Button {
                 container.uiAlertMessage = nil
-                if let target = container.selectedDevice {
+                if let target = resolvedTargetDevice {
                     if castController.selectedMode == .appWindow && castController.selectedWindow == nil {
                         container.openWindowPicker(autoStartCast: true, targetDeviceID: target.id)
                     } else {
@@ -652,7 +664,7 @@ struct MainWindowView: View {
             Button(castController.selectedWindow == nil ? "选择应用窗口…" : "更换窗口…") {
                 container.openWindowPicker(
                     autoStartCast: false,
-                    targetDeviceID: container.selectedDeviceID,
+                    targetDeviceID: resolvedTargetDevice?.id ?? container.selectedDeviceID,
                     switchActiveSession: castController.isCasting
                 )
             }
@@ -873,11 +885,11 @@ private struct DeviceCardRow: View {
                 HStack(spacing: 6) {
                     Text(device.resolutionSpec.compactLabel)
                         .font(.caption2.weight(.medium).monospacedDigit())
-                        .foregroundStyle(device.resolutionSpec.supports4K ? .blue : .secondary)
+                        .foregroundStyle(device.resolutionSpec.supports4K ? .green : .secondary)
                         .padding(.horizontal, 5)
                         .padding(.vertical, 1)
                         .background(
-                            device.resolutionSpec.supports4K ? Color.blue.opacity(0.12) : Color.secondary.opacity(0.14),
+                            device.resolutionSpec.supports4K ? Color.green.opacity(0.15) : Color.secondary.opacity(0.14),
                             in: RoundedRectangle(cornerRadius: 4)
                         )
                         .fixedSize()
@@ -929,11 +941,29 @@ private struct DeviceCardRow: View {
         )
         .overlay(
             RoundedRectangle(cornerRadius: 10)
-                .strokeBorder(isSelected ? Color.accentColor : Color.secondary.opacity(0.15), lineWidth: isSelected ? 1.5 : 1)
+                .strokeBorder(borderColor, lineWidth: borderLineWidth)
         )
         .contentShape(Rectangle())
         .onTapGesture(perform: onSelect)
         .accessibilityAddTraits(.isButton)
+    }
+
+    private var isUsable: Bool {
+        !(device.isBusy && device.preemptionPolicy == .firstLocked)
+    }
+
+    private var borderColor: Color {
+        if isSelected {
+            return .accentColor
+        }
+        return isUsable ? Color.blue.opacity(0.55) : Color.red.opacity(0.35)
+    }
+
+    private var borderLineWidth: CGFloat {
+        if isSelected {
+            return 1.5
+        }
+        return isUsable ? 1.2 : 1
     }
 
     private var statusLabel: String {

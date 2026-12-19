@@ -6,12 +6,29 @@ import android.media.MediaCodec
 import android.media.MediaFormat
 import android.os.Build
 import android.view.Surface
+import androidx.annotation.OptIn
+import androidx.media3.common.MimeTypes
+import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory
 import com.quickscreen.tv.airplay.HlsRemoteCommand
+import com.quickscreen.tv.airplay.PendingHlsTransportState
 import com.quickscreen.tv.airplay.PlayerErrorOutcome
 import com.quickscreen.tv.airplay.QuickScreenCoreBridge
 import com.quickscreen.tv.airplay.UxPlayBridge
+import com.quickscreen.tv.airplay.VideoPlaybackStateReport
+import com.quickscreen.tv.airplay.buildVideoPlaybackStateReport
+import com.quickscreen.tv.airplay.canReuseVideoDecoderOnFormatChange
+import com.quickscreen.tv.airplay.computeEffectiveAirPlayRate
+import com.quickscreen.tv.airplay.defaultTsPayloadReaderFlags
+import com.quickscreen.tv.airplay.hasPostFirstFrameVideoFreeze
+import com.quickscreen.tv.airplay.inferInitialStreamMimeType
 import com.quickscreen.tv.airplay.resolvePlayerErrorOutcome
+import com.quickscreen.tv.airplay.sanitizeMediaUrlForLog
+import com.quickscreen.tv.airplay.selectSoftwareSafeVideoTrackIndices
 import com.quickscreen.tv.airplay.shouldAcceptVideoRemoteCommand
+import com.quickscreen.tv.airplay.shouldDisableSeamlessCodecAdaptation
+import com.quickscreen.tv.airplay.shouldUseSetOutputSurfaceWorkaround
 import com.quickscreen.tv.config.ConfigBounds
 import com.quickscreen.tv.config.DisplayConfig
 import com.quickscreen.tv.config.QuickScreenConfig
@@ -39,15 +56,21 @@ import com.quickscreen.tv.ui.PixelShiftOffset
 import com.quickscreen.tv.ui.QuickScreenUiState
 import com.quickscreen.tv.ui.TvNetworkConnectionInfo
 import com.quickscreen.tv.ui.TvNetworkTransport
+import com.quickscreen.tv.ui.WallpaperCrossfadeState
 import com.quickscreen.tv.ui.WallpaperMotionAxis
 import com.quickscreen.tv.ui.classifyWallpaperMotionAxis
 import com.quickscreen.tv.ui.computeContainRenderedImageBounds
 import com.quickscreen.tv.ui.computeLissajousShift
+import com.quickscreen.tv.ui.computeWallpaperCrossfadeAlphas
 import com.quickscreen.tv.ui.computeWallpaperMotionFrame
 import com.quickscreen.tv.ui.decodeOrientedImageBounds
 import com.quickscreen.tv.ui.formatCertFingerprintBlocks
 import com.quickscreen.tv.ui.isJpegHeader
+import com.quickscreen.tv.ui.reduceWallpaperFadeFinished
+import com.quickscreen.tv.ui.reduceWallpaperPendingReady
+import com.quickscreen.tv.ui.reduceWallpaperTargetChanged
 import com.quickscreen.tv.ui.resolveStandbyShiftOffsets
+import com.quickscreen.tv.ui.resolveWallpaperSlideSpec
 import com.quickscreen.tv.web.BrandStylePreview
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -744,6 +767,209 @@ class AppLogicTest {
     }
 
     @Test
+    fun uxPlayBridgeMirrorToYouTubeHlsHandoffReleasesDecoderAndIgnoresLateMirrorEnd() {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val created = mutableListOf<FakeDecoderCodec>()
+        val decoder = LowLatencySurfaceDecoder(surfaceValidator = { true }).apply {
+            decoderCodecFactoryForTest = {
+                FakeDecoderCodec(failEnhanced = false, failBaseline = false).also { created += it }
+            }
+        }
+        try {
+            val coordinator = CastSessionCoordinator(QuickScreenConfig(), scope)
+            val audioSink = LowLatencyAudioSink()
+            val hlsRequests = mutableListOf<Pair<String, Double>>()
+            var decoderRunningDuringHlsCallback = true
+            val bridge = UxPlayBridge(
+                coordinator = coordinator,
+                videoDecoder = decoder,
+                audioSink = audioSink,
+                nsdManager = null,
+                onHlsUrlRequested = { url, startPos ->
+                    decoderRunningDuringHlsCallback = decoder.isRunning
+                    hlsRequests += url to startPos
+                },
+            )
+
+            decoder.attachSurfaceForTest(allocateStubSurface())
+            assertTrue(bridge.onNativeMirrorStartWithFormat("Danny iPhone", isHevc = true, width = 1170, height = 2532))
+            bridge.onNativeVideoFormat(isHevc = true, width = 1170, height = 2532)
+            assertEquals(CastState.CASTING_AP_MIRROR, coordinator.state.value.state)
+            assertEquals(1, created.size)
+            assertTrue(decoder.isRunning)
+
+            val hlsUrl = "http://127.0.0.1:7000/master.m3u8"
+            assertTrue(bridge.onNativeHlsUrl("Danny iPhone", hlsUrl, 12.5))
+            val videoSessionId = coordinator.state.value.sessionId
+            assertEquals(CastState.CASTING_AP_VIDEO, coordinator.state.value.state)
+            assertEquals(hlsUrl, coordinator.state.value.activeMediaUrl)
+            assertFalse("Mirror hardware decoder must be stopped before ExoPlayer starts", decoderRunningDuringHlsCallback)
+            assertFalse(decoder.isRunning)
+            assertTrue(created[0].released)
+            assertTrue(decoder.hasAttachedSurface)
+            assertEquals(listOf(hlsUrl to 12.5), hlsRequests)
+
+            // Late mirror teardown/reset events must NOT kill the active YouTube HLS session
+            bridge.onNativeMirrorEnded("airplay_mirror_stopped")
+            bridge.onNativeMirrorEnded("airplay_mirror_reset")
+            assertEquals(CastState.CASTING_AP_VIDEO, coordinator.state.value.state)
+            assertEquals(videoSessionId, coordinator.state.value.sessionId)
+            assertEquals(hlsUrl, coordinator.state.value.activeMediaUrl)
+        } finally {
+            decoder.release(clearCsd = true)
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun raopTeardownReleasesAudioWhileControlConnectionStaysOpen() = withAudioBridge { bridge, coordinator ->
+        bridge.onNativeRaopAudio(2, byteArrayOf(1), 0, 11)
+        assertEquals(CastState.CASTING_AP_AUDIO, coordinator.state.value.state)
+        bridge.onNativeAudioFlush()
+        assertTrue(coordinator.state.value.isBusy)
+        bridge.onNativeRaopAudioEnded(11)
+        assertEquals(CastState.IDLE, coordinator.state.value.state)
+        assertNull(coordinator.state.value.activeCaster)
+        assertFalse(coordinator.state.value.isBusy)
+    }
+
+    @Test
+    fun raopTimeoutAndLateStopRespectTheCurrentStream() = withAudioBridge { bridge, coordinator ->
+        bridge.onNativeRaopAudio(2, byteArrayOf(1), 0, 11)
+        bridge.onNativeRaopAudio(2, byteArrayOf(2), 1, 12)
+        bridge.onNativeRaopAudioEnded(11)
+        bridge.expireIdleAudio(System.nanoTime())
+        assertEquals(CastState.CASTING_AP_AUDIO, coordinator.state.value.state)
+        bridge.expireIdleAudio(System.nanoTime() + 31_000_000_000L)
+        assertEquals(CastState.IDLE, coordinator.state.value.state)
+        bridge.onNativeRaopAudio(2, byteArrayOf(3), 2, 12)
+        assertEquals(CastState.CASTING_AP_AUDIO, coordinator.state.value.state)
+        assertTrue(bridge.onNativeMirrorStart("private sender"))
+        bridge.onNativeRaopAudioEnded(12)
+        assertEquals(CastState.CASTING_AP_MIRROR, coordinator.state.value.state)
+        assertTrue(bridge.onNativeHlsUrl("private sender", "https://example.org/live.m3u8", 0.0))
+        bridge.onNativeRaopAudioEnded(12)
+        bridge.expireIdleAudio(System.nanoTime() + 31_000_000_000L)
+        assertEquals(CastState.CASTING_AP_VIDEO, coordinator.state.value.state)
+    }
+
+    private fun withAudioBridge(test: (UxPlayBridge, CastSessionCoordinator) -> Unit) {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val decoder = LowLatencySurfaceDecoder()
+        try {
+            val coordinator = CastSessionCoordinator(QuickScreenConfig(), scope)
+            val bridge = UxPlayBridge(coordinator, decoder, LowLatencyAudioSink(), null, { _, _ -> })
+            test(bridge, coordinator)
+        } finally {
+            decoder.release(clearCsd = true)
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun earlyScreenAudioWaitsForVideoAndRetiredPacketsDoNotPreemptDirect() = withAudioBridge { bridge, coordinator ->
+        bridge.onNativeRaopAudio(8, byteArrayOf(1), 0, 2, mediaId = 12, usingScreen = true)
+        assertEquals(CastState.IDLE, coordinator.state.value.state)
+        assertTrue(bridge.onNativeMirrorStartWithFormat("phone", false, 0, 0, mediaId = 12))
+        bridge.onNativeRaopAudio(8, byteArrayOf(1), 0, 2, mediaId = 12, usingScreen = true)
+        bridge.disconnectCurrent("preempted_by_qsd")
+        coordinator.requestQsdSession(com.quickscreen.tv.coordinator.IncomingQsdSession("id", "PC", listOf("h264"), "mirror"))
+        bridge.onNativeRaopAudio(8, byteArrayOf(1), 0, 2, mediaId = 12)
+        assertEquals(CastState.CASTING_QSD, coordinator.state.value.state)
+    }
+
+
+    @Test
+    fun newAudioStreamCanPreemptDirect() = withAudioBridge { bridge, coordinator ->
+        coordinator.requestQsdSession(com.quickscreen.tv.coordinator.IncomingQsdSession("id", "PC", listOf("h264"), "mirror"))
+        assertEquals(CastState.CASTING_QSD, coordinator.state.value.state)
+        bridge.onNativeRaopAudio(1, byteArrayOf(0, 0, 0, 0), 0, 1)
+        assertEquals(CastState.CASTING_AP_AUDIO, coordinator.state.value.state)
+    }
+
+    @Test
+    fun onlySameConnectionCanUpgradeLockedAudioToMirror() {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val decoder = LowLatencySurfaceDecoder()
+        try {
+            val coordinator = CastSessionCoordinator(QuickScreenConfig(security = SecurityConfig(preemptionPolicy = "first_locked")), scope)
+            val bridge = UxPlayBridge(coordinator, decoder, LowLatencyAudioSink(), null, { _, _ -> })
+            bridge.onNativeRaopAudio(8, byteArrayOf(1), 0, 1, mediaId = 101)
+            assertEquals(CastState.CASTING_AP_AUDIO, coordinator.state.value.state)
+            assertFalse(bridge.onNativeMirrorStartWithFormat("phone", false, 0, 0, mediaId = 102))
+            assertTrue(bridge.onNativeMirrorStartWithFormat("phone", false, 0, 0, mediaId = 101))
+            bridge.onNativeMirrorEnded("late", mediaId = 102)
+            assertEquals(CastState.CASTING_AP_MIRROR, coordinator.state.value.state)
+        } finally {
+            decoder.release(clearCsd = true)
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun lateMirrorEndLeavesDirectDecoderRunning() {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val decoder = LowLatencySurfaceDecoder(surfaceValidator = { true }).apply {
+            decoderCodecFactoryForTest = { FakeDecoderCodec(failEnhanced = false, failBaseline = false) }
+        }
+        try {
+            val coordinator = CastSessionCoordinator(QuickScreenConfig(), scope)
+            val bridge = UxPlayBridge(coordinator, decoder, LowLatencyAudioSink(), null, { _, _ -> })
+            decoder.attachSurfaceForTest(allocateStubSurface())
+            assertTrue(bridge.onNativeMirrorStartWithFormat("phone", false, 1920, 1080))
+            bridge.onNativeVideoFormat(false, 1920, 1080)
+            coordinator.requestQsdSession(com.quickscreen.tv.coordinator.IncomingQsdSession("id", "PC", listOf("h264"), "mirror"))
+            assertEquals(CastState.CASTING_QSD, coordinator.state.value.state)
+            bridge.disconnectCurrent("preempted_by_qsd")
+            decoder.updateStreamFormat("video/avc", 1280, 720)
+            assertTrue("QSD decoder started", decoder.isRunning)
+            bridge.onNativeMirrorEnded("late...")
+            assertEquals(CastState.CASTING_QSD, coordinator.state.value.state)
+            assertTrue("QSD decoder should keep running", decoder.isRunning)
+        } finally {
+            decoder.release(clearCsd = true)
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun uxPlayBridgeStandaloneMirrorEndedTransitionsCoordinatorToIdle() {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        val created = mutableListOf<FakeDecoderCodec>()
+        val decoder = LowLatencySurfaceDecoder(surfaceValidator = { true }).apply {
+            decoderCodecFactoryForTest = {
+                FakeDecoderCodec(failEnhanced = false, failBaseline = false).also { created += it }
+            }
+        }
+        try {
+            val coordinator = CastSessionCoordinator(QuickScreenConfig(), scope)
+            val audioSink = LowLatencyAudioSink()
+            val bridge = UxPlayBridge(
+                coordinator = coordinator,
+                videoDecoder = decoder,
+                audioSink = audioSink,
+                nsdManager = null,
+                onHlsUrlRequested = { _, _ -> },
+            )
+
+            decoder.attachSurfaceForTest(allocateStubSurface())
+            assertTrue(bridge.onNativeMirrorStartWithFormat("Danny iPhone", isHevc = false, width = 1080, height = 1920))
+            bridge.onNativeVideoFormat(isHevc = false, width = 1080, height = 1920)
+            assertEquals(CastState.CASTING_AP_MIRROR, coordinator.state.value.state)
+            assertTrue(decoder.isRunning)
+
+            bridge.onNativeMirrorEnded("airplay_mirror_stopped")
+            assertEquals(CastState.IDLE, coordinator.state.value.state)
+            assertFalse(decoder.isRunning)
+            assertTrue(created[0].released)
+            assertTrue(decoder.hasAttachedSurface)
+        } finally {
+            decoder.release(clearCsd = true)
+            scope.cancel()
+        }
+    }
+
+    @Test
     fun buildMediaFileCacheKeyChangesWhenInPlaceFileContentOrTimestampChanges() {
         val tempDir = Files.createTempDirectory("qs-media-cache-key-").toFile()
         try {
@@ -1238,6 +1464,145 @@ class AppLogicTest {
     }
 
     @Test
+    fun inferInitialStreamMimeTypeDetectsYoukuHlsM3u8DashAndProgressiveUrls() {
+        // Youku extensionless HLS playlist path
+        assertEquals(
+            MimeTypes.APPLICATION_M3U8,
+            inferInitialStreamMimeType("https://pl-ali.youku.com/playlist/m3u8?vid=XNjQ0ODk2&type=hd2&ups_ts=1735000000"),
+        )
+        // Literal .m3u8 extension (case-insensitive, with/without query)
+        assertEquals(
+            MimeTypes.APPLICATION_M3U8,
+            inferInitialStreamMimeType("https://cdn.example.com/live/master.M3U8?token=abc"),
+        )
+        assertEquals(
+            MimeTypes.APPLICATION_M3U8,
+            inferInitialStreamMimeType("https://cdn.example.com/live/index.m3u8"),
+        )
+        // Query-parameter HLS hints
+        assertEquals(
+            MimeTypes.APPLICATION_M3U8,
+            inferInitialStreamMimeType("https://cdn.example.com/play?vid=123&format=m3u8&sign=xyz"),
+        )
+        assertEquals(
+            MimeTypes.APPLICATION_M3U8,
+            inferInitialStreamMimeType("https://cdn.example.com/play?stream_type=hls"),
+        )
+        assertEquals(
+            MimeTypes.APPLICATION_M3U8,
+            inferInitialStreamMimeType("https://cdn.example.com/play?mime=application%2Fvnd.apple.mpegurl"),
+        )
+        // Path containing m3u8 without direct container extension
+        assertEquals(
+            MimeTypes.APPLICATION_M3U8,
+            inferInitialStreamMimeType("https://cdn.example.com/hls_m3u8_stream/1080p?sig=1"),
+        )
+        // Path containing m3u8 but ending in a direct container extension must stay progressive
+        assertNull(
+            inferInitialStreamMimeType("https://cdn.example.com/m3u8_proxy/video.mp4?sig=1"),
+        )
+        // DASH (.mpd, /mpd, query format=mpd)
+        assertEquals(
+            MimeTypes.APPLICATION_MPD,
+            inferInitialStreamMimeType("https://cdn.example.com/dash/manifest.mpd?token=1"),
+        )
+        assertEquals(
+            MimeTypes.APPLICATION_MPD,
+            inferInitialStreamMimeType("https://cdn.example.com/stream/mpd?id=42"),
+        )
+        assertEquals(
+            MimeTypes.APPLICATION_MPD,
+            inferInitialStreamMimeType("https://cdn.example.com/stream?format=mpd"),
+        )
+        // Progressive MP4 and opaque CDN URLs -> null (auto-extractor)
+        assertNull(inferInitialStreamMimeType("https://cdn.example.com/video/movie.mp4?auth=secret"))
+        assertNull(inferInitialStreamMimeType("https://cdn.example.com/opaque/8a7f9c2e1b"))
+        assertNull(inferInitialStreamMimeType("   "))
+    }
+
+    @Test
+    fun sanitizeMediaUrlForLogRedactsQueryAndFragmentTokens() {
+        assertEquals(
+            "https://pl-ali.youku.com/playlist/m3u8?[redacted]",
+            sanitizeMediaUrlForLog("https://pl-ali.youku.com/playlist/m3u8?vid=X123&ups_ts=999&utid=secret"),
+        )
+        assertEquals(
+            "https://cdn.example.com/video.mp4?[redacted]",
+            sanitizeMediaUrlForLog("https://cdn.example.com/video.mp4#token=secret"),
+        )
+        assertEquals(
+            "https://cdn.example.com/video.mp4?[redacted]",
+            sanitizeMediaUrlForLog("https://cdn.example.com/video.mp4?a=1#b=2"),
+        )
+        assertEquals(
+            "https://cdn.example.com/video.mp4",
+            sanitizeMediaUrlForLog("https://cdn.example.com/video.mp4"),
+        )
+        assertEquals("", sanitizeMediaUrlForLog("   "))
+    }
+
+    @Test
+    fun resolvePlayerErrorOutcomeRetriesContainerMimeFallbacksBeforeAutoExit() {
+        // Progressive (null) fails with container unsupported -> switch to HLS
+        val step1 = resolvePlayerErrorOutcome(
+            retriedWithStrictAvc = false,
+            errorCodeName = "ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED",
+            currentMimeType = null,
+            triedMimeTypes = setOf(null),
+        )
+        assertEquals(
+            PlayerErrorOutcome.RetryWithMimeType(
+                mimeType = MimeTypes.APPLICATION_M3U8,
+                osdHint = "正在切换 HLS 流媒体模式重试…",
+            ),
+            step1,
+        )
+
+        // HLS fails with manifest malformed -> switch to DASH
+        val step2 = resolvePlayerErrorOutcome(
+            retriedWithStrictAvc = false,
+            errorCodeName = "ERROR_CODE_PARSING_MANIFEST_MALFORMED",
+            currentMimeType = MimeTypes.APPLICATION_M3U8,
+            triedMimeTypes = setOf(null, MimeTypes.APPLICATION_M3U8),
+        )
+        assertEquals(
+            PlayerErrorOutcome.RetryWithMimeType(
+                mimeType = MimeTypes.APPLICATION_MPD,
+                osdHint = "正在切换 DASH 流媒体模式重试…",
+            ),
+            step2,
+        )
+
+        // All 3 tried -> AutoExit
+        val step3 = resolvePlayerErrorOutcome(
+            retriedWithStrictAvc = false,
+            errorCodeName = "ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED",
+            currentMimeType = MimeTypes.APPLICATION_MPD,
+            triedMimeTypes = setOf(null, MimeTypes.APPLICATION_M3U8, MimeTypes.APPLICATION_MPD),
+        )
+        assertTrue(step3 is PlayerErrorOutcome.AutoExit)
+        val exit = step3 as PlayerErrorOutcome.AutoExit
+        assertEquals("player_error:ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED", exit.reason)
+        assertTrue(exit.errorToast.contains("ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED"))
+        assertTrue(exit.errorToast.contains("已自动返回待机"))
+
+        // Initial HLS fails with container malformed -> falls back to progressive (null)
+        val hlsToProgressive = resolvePlayerErrorOutcome(
+            retriedWithStrictAvc = false,
+            errorCodeName = "ERROR_CODE_PARSING_CONTAINER_MALFORMED",
+            currentMimeType = MimeTypes.APPLICATION_M3U8,
+            triedMimeTypes = setOf(MimeTypes.APPLICATION_M3U8),
+        )
+        assertEquals(
+            PlayerErrorOutcome.RetryWithMimeType(
+                mimeType = null,
+                osdHint = "正在切换直连封装模式重试…",
+            ),
+            hlsToProgressive,
+        )
+    }
+
+    @Test
     fun resolvePlayerErrorOutcomeRetriesStrictAvcOnceThenAutoExitsWithErrorToast() {
         val first = resolvePlayerErrorOutcome(
             retriedWithStrictAvc = false,
@@ -1413,6 +1778,278 @@ class AppLogicTest {
         }
     }
 
+    @Test
+    fun mediaTekSeamlessCodecAdaptationRejectsFormatChangeAndAllowsIdenticalFormat() {
+        assertTrue(shouldDisableSeamlessCodecAdaptation("OMX.MTK.VIDEO.DECODER.AVC"))
+        assertTrue(shouldDisableSeamlessCodecAdaptation("omx.mtk.video.decoder.hevc"))
+        assertFalse(shouldDisableSeamlessCodecAdaptation("OMX.google.h264.decoder"))
+        assertFalse(shouldDisableSeamlessCodecAdaptation("c2.android.avc.decoder"))
+        assertFalse(shouldDisableSeamlessCodecAdaptation("OMX.qcom.video.decoder.avc"))
+
+        // MTK AVC/HEVC: identical dimensions and codecs can be reused
+        assertTrue(
+            canReuseVideoDecoderOnFormatChange(
+                codecName = "OMX.MTK.VIDEO.DECODER.AVC",
+                oldWidth = 1920,
+                oldHeight = 1080,
+                oldCodecs = "avc1.640028",
+                newWidth = 1920,
+                newHeight = 1080,
+                newCodecs = "avc1.640028",
+            ),
+        )
+        assertTrue(
+            canReuseVideoDecoderOnFormatChange(
+                codecName = "OMX.MTK.VIDEO.DECODER.HEVC",
+                oldWidth = 1920,
+                oldHeight = 1080,
+                oldCodecs = "hvc1.1.6.L120.90",
+                newWidth = 1920,
+                newHeight = 1080,
+                newCodecs = "hvc1.1.6.L120.90",
+            ),
+        )
+
+        // MTK AVC/HEVC: any change in width, height, or codecs forces recreate
+        assertFalse(
+            canReuseVideoDecoderOnFormatChange(
+                codecName = "OMX.MTK.VIDEO.DECODER.AVC",
+                oldWidth = 640,
+                oldHeight = 360,
+                oldCodecs = "avc1.4d401e",
+                newWidth = 1920,
+                newHeight = 1080,
+                newCodecs = "avc1.4d401e",
+            ),
+        )
+        assertFalse(
+            canReuseVideoDecoderOnFormatChange(
+                codecName = "OMX.MTK.VIDEO.DECODER.AVC",
+                oldWidth = 1920,
+                oldHeight = 1080,
+                oldCodecs = "avc1.4d4028",
+                newWidth = 1920,
+                newHeight = 720,
+                newCodecs = "avc1.4d4028",
+            ),
+        )
+        assertFalse(
+            canReuseVideoDecoderOnFormatChange(
+                codecName = "OMX.MTK.VIDEO.DECODER.HEVC",
+                oldWidth = 1920,
+                oldHeight = 1080,
+                oldCodecs = "hvc1.1.6.L120.90",
+                newWidth = 1920,
+                newHeight = 1080,
+                newCodecs = "hvc1.1.6.L123.90",
+            ),
+        )
+
+        // Non-MTK codecs allow standard seamless adaptive reuse
+        assertTrue(
+            canReuseVideoDecoderOnFormatChange(
+                codecName = "OMX.google.h264.decoder",
+                oldWidth = 640,
+                oldHeight = 360,
+                oldCodecs = "avc1.4d401e",
+                newWidth = 1920,
+                newHeight = 1080,
+                newCodecs = "avc1.640028",
+            ),
+        )
+    }
+
+    @Test
+    fun videoPlaybackStateReportAndEffectiveAirPlayRateHandleBufferingPausedAndPlaying() {
+        val buffering = buildVideoPlaybackStateReport(
+            playWhenReady = true,
+            isPlaying = false,
+            playbackState = Player.STATE_BUFFERING,
+            currentPositionMs = -500L,
+            durationMs = -1L,
+        )
+        assertEquals(
+            VideoPlaybackStateReport(
+                playWhenReady = true,
+                isPlaying = false,
+                isReady = false,
+                isBuffering = true,
+                positionMs = 0L,
+                durationMs = 0L,
+            ),
+            buffering,
+        )
+        assertEquals(
+            1.0f,
+            computeEffectiveAirPlayRate(buffering.playWhenReady, buffering.isPlaying, buffering.isBuffering),
+            1e-4f,
+        )
+
+        val pausedWhileBuffering = buildVideoPlaybackStateReport(
+            playWhenReady = false,
+            isPlaying = false,
+            playbackState = Player.STATE_BUFFERING,
+            currentPositionMs = 15_000L,
+            durationMs = 300_000L,
+        )
+        assertFalse(pausedWhileBuffering.isReady)
+        assertTrue(pausedWhileBuffering.isBuffering)
+        assertEquals(
+            0.0f,
+            computeEffectiveAirPlayRate(
+                pausedWhileBuffering.playWhenReady,
+                pausedWhileBuffering.isPlaying,
+                pausedWhileBuffering.isBuffering,
+            ),
+            1e-4f,
+        )
+
+        val playing = buildVideoPlaybackStateReport(
+            playWhenReady = true,
+            isPlaying = true,
+            playbackState = Player.STATE_READY,
+            currentPositionMs = 42_000L,
+            durationMs = 300_000L,
+        )
+        assertTrue(playing.isReady)
+        assertFalse(playing.isBuffering)
+        assertEquals(
+            1.0f,
+            computeEffectiveAirPlayRate(playing.playWhenReady, playing.isPlaying, playing.isBuffering),
+            1e-4f,
+        )
+
+        val pausedReady = buildVideoPlaybackStateReport(
+            playWhenReady = false,
+            isPlaying = false,
+            playbackState = Player.STATE_READY,
+            currentPositionMs = 42_000L,
+            durationMs = 300_000L,
+        )
+        assertTrue(pausedReady.isReady)
+        assertFalse(pausedReady.isBuffering)
+        assertEquals(
+            0.0f,
+            computeEffectiveAirPlayRate(pausedReady.playWhenReady, pausedReady.isPlaying, pausedReady.isBuffering),
+            1e-4f,
+        )
+    }
+
+    @Test
+    fun uxPlayBridgePreservesEarlyHlsRateAndScrubPerSessionAndClearsAfterConsume() {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        try {
+            val coordinator = CastSessionCoordinator(QuickScreenConfig(), scope)
+            val bridge = UxPlayBridge(
+                coordinator = coordinator,
+                videoDecoder = LowLatencySurfaceDecoder(),
+                audioSink = LowLatencyAudioSink(),
+                nsdManager = null,
+                onHlsUrlRequested = { _, _ -> },
+            )
+
+            assertTrue(bridge.onNativeHlsUrl("Danny iPhone", "http://127.0.0.1:7000/master.m3u8", 0.0))
+            val sid1 = coordinator.state.value.sessionId!!
+
+            // Nothing pending before any rate/scrub arrives
+            assertNull(bridge.consumePendingHlsTransportState(sid1))
+
+            // Early rate and scrub arrive before ExoPlayer attaches its Flow collector
+            bridge.onNativeHlsRate(0.0f)
+            bridge.onNativeHlsScrub(37.5)
+
+            // Isolated by sessionId
+            assertNull(bridge.consumePendingHlsTransportState("wrong-session-id"))
+
+            // First consume returns both pending fields
+            val consumed = bridge.consumePendingHlsTransportState(sid1)
+            assertEquals(
+                PendingHlsTransportState(
+                    sessionId = sid1,
+                    desiredRate = 0.0f,
+                    scrubPositionMs = 37_500L,
+                ),
+                consumed,
+            )
+
+            // Cleared after consumption
+            assertNull(bridge.consumePendingHlsTransportState(sid1))
+
+            // Subsequent commands before a new session still track cleanly and clear on stop
+            bridge.onNativeHlsRate(1.0f)
+            bridge.onNativeHlsStop()
+            assertNull(bridge.consumePendingHlsTransportState(sid1))
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    @OptIn(UnstableApi::class)
+    fun defaultTsPayloadReaderFlagsDisablesAccessUnitDetectionAndNonIdrKeyframes() {
+        val flags = defaultTsPayloadReaderFlags()
+        assertEquals(0, flags)
+        assertEquals(0, flags and DefaultTsPayloadReaderFactory.FLAG_DETECT_ACCESS_UNITS)
+        assertEquals(0, flags and DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES)
+    }
+
+    @Test
+    fun shouldUseSetOutputSurfaceWorkaroundMatchesLegacyMtkDecodersOnly() {
+        assertTrue(shouldUseSetOutputSurfaceWorkaround("OMX.MTK.VIDEO.DECODER.AVC"))
+        assertTrue(shouldUseSetOutputSurfaceWorkaround("OMX.MTK.VIDEO.DECODER.HEVC"))
+        assertTrue(shouldUseSetOutputSurfaceWorkaround("  omx.mtk.video.decoder.avc  "))
+        assertFalse(shouldUseSetOutputSurfaceWorkaround("OMX.google.h264.decoder"))
+        assertFalse(shouldUseSetOutputSurfaceWorkaround("c2.android.avc.decoder"))
+        assertFalse(shouldUseSetOutputSurfaceWorkaround("OMX.qcom.video.decoder.avc"))
+    }
+
+    @Test
+    fun selectSoftwareSafeVideoTrackIndicesPrefersMod16Between360pAnd720pWithFallbacks() {
+        val youtubeLadder = listOf(
+            854 to 480,
+            426 to 240,
+            640 to 360,
+            256 to 144,
+            1280 to 720,
+            1920 to 1080,
+        )
+        assertEquals(listOf(2, 4), selectSoftwareSafeVideoTrackIndices(youtubeLadder))
+
+        // Fallback to mod-16 <= 720p (e.g. only 256x144 is mod-16 <= 720p alongside non-mod-16 & 1080p)
+        val lowResFallback = listOf(
+            854 to 480,
+            426 to 240,
+            256 to 144,
+            1920 to 1080,
+        )
+        assertEquals(listOf(2), selectSoftwareSafeVideoTrackIndices(lowResFallback))
+
+        // Fallback to any mod-16 (e.g. only 1920x1080 is mod-16)
+        val highResFallback = listOf(
+            854 to 480,
+            426 to 240,
+            1920 to 1080,
+        )
+        assertEquals(listOf(2), selectSoftwareSafeVideoTrackIndices(highResFallback))
+
+        // Empty when no tracks are valid mod-16
+        assertEquals(
+            emptyList<Int>(),
+            selectSoftwareSafeVideoTrackIndices(listOf(854 to 480, 426 to 240, 0 to 360, -1 to -1)),
+        )
+    }
+
+    @Test
+    fun hasPostFirstFrameVideoFreezeDetectsStalledFramesAfterThreshold() {
+        assertTrue(hasPostFirstFrameVideoFreeze(positionAdvanceMs = 4_500L, renderedFrameDelta = 0))
+        assertTrue(hasPostFirstFrameVideoFreeze(positionAdvanceMs = 6_000L, renderedFrameDelta = 0))
+        assertTrue(hasPostFirstFrameVideoFreeze(positionAdvanceMs = 4_500L, renderedFrameDelta = -1))
+        assertFalse(hasPostFirstFrameVideoFreeze(positionAdvanceMs = 4_499L, renderedFrameDelta = 0))
+        assertFalse(hasPostFirstFrameVideoFreeze(positionAdvanceMs = 4_500L, renderedFrameDelta = 1))
+        assertFalse(hasPostFirstFrameVideoFreeze(positionAdvanceMs = 10_000L, renderedFrameDelta = 30))
+        assertFalse(hasPostFirstFrameVideoFreeze(positionAdvanceMs = 0L, renderedFrameDelta = 0))
+    }
+
     private class FakeDecoderCodec(
         private val failEnhanced: Boolean,
         private val failBaseline: Boolean,
@@ -1468,4 +2105,211 @@ class AppLogicTest {
     }
 
     private fun allocateStubSurface(): Surface = Surface(SurfaceTexture(0))
+
+    @Test
+    fun diagnosticsHudParsesQsdStatsCpuBitrateQualityAndApplePlatform() {
+        val rawQsd = """
+            {
+              "session_id": "sess-abc",
+              "client_name": "Danny-PC",
+              "client_ip": "192.168.8.105",
+              "client_platform": "windows",
+              "transport": "udp",
+              "selected_codec": "h265",
+              "mode": "extend",
+              "width": 3840,
+              "height": 2160,
+              "target_fps": 60,
+              "rtt_ms": 3.2,
+              "rtt_jitter_ms": 0.6,
+              "rx_video_bytes": 4500000,
+              "rx_audio_bytes": 192000,
+              "rx_video_frames": 60,
+              "nack_sent_packets": 1,
+              "force_idr_count": 0
+            }
+        """.trimIndent()
+        val parsed = com.quickscreen.tv.ui.parseQsdReceiverStatsJson(rawQsd)
+        assertTrue(parsed != null)
+        assertEquals("192.168.8.105", parsed!!.clientIp)
+        assertEquals("windows", parsed.clientPlatform)
+        assertEquals("udp", parsed.transport)
+        assertEquals(3.2, parsed.rttMs!!, 0.01)
+        assertEquals(4_500_000L, parsed.rxVideoBytes)
+
+        // CPU parsers (/proc/stat and /proc/self/stat)
+        val s1 = com.quickscreen.tv.ui.parseProcStatCpuLine("cpu  100 20 30 850 0 0 0 0")
+        val s2 = com.quickscreen.tv.ui.parseProcStatCpuLine("cpu  200 20 80 1100 0 0 0 0")
+        assertEquals(38, com.quickscreen.tv.ui.computeSystemCpuUsagePct(s1, s2))
+
+        val procLine = "12345 (quickscreen.tv) S 1 1 1 0 -1 4194368 100 0 0 0 150 50 0 0 20 0 8 0"
+        assertEquals(200L, com.quickscreen.tv.ui.parseProcSelfStatTicks(procLine))
+        val appPct = com.quickscreen.tv.ui.computeProcessCpuUsagePct(
+            prev = com.quickscreen.tv.ui.ProcSelfCpuSample(procTicks = 200L, wallMs = 1_000L),
+            cur = com.quickscreen.tv.ui.ProcSelfCpuSample(procTicks = 280L, wallMs = 2_000L),
+            coreCount = 4,
+            clockTicksPerSec = 100L,
+        )
+        assertEquals(20, appPct)
+
+        // Bitrate delta calculation (2,500,000 bytes in 1000ms = 20.00 Mbps)
+        assertEquals(20.0, com.quickscreen.tv.ui.computeBitrateMbps(2_500_000L, 1_000L), 0.01)
+        assertEquals("20.00 Mbps", com.quickscreen.tv.ui.formatMbps(20.0))
+        assertEquals("500 kbps", com.quickscreen.tv.ui.formatMbps(0.5))
+
+        // Network quality rating tiers
+        assertEquals(
+            com.quickscreen.tv.ui.NetworkQualityTier.EXCELLENT,
+            com.quickscreen.tv.ui.evaluateNetworkQuality(false, 4.2, 0.8, 0L, 0L, -52),
+        )
+        assertEquals(
+            com.quickscreen.tv.ui.NetworkQualityTier.GOOD,
+            com.quickscreen.tv.ui.evaluateNetworkQuality(false, 22.0, 5.0, 1L, 0L, -65),
+        )
+        assertEquals(
+            com.quickscreen.tv.ui.NetworkQualityTier.FAIR,
+            com.quickscreen.tv.ui.evaluateNetworkQuality(false, 42.0, 8.0, 2L, 0L, -68),
+        )
+        assertEquals(
+            com.quickscreen.tv.ui.NetworkQualityTier.POOR,
+            com.quickscreen.tv.ui.evaluateNetworkQuality(false, 90.0, 28.0, 10L, 4L, -82),
+        )
+        assertEquals(
+            com.quickscreen.tv.ui.NetworkQualityTier.POOR,
+            com.quickscreen.tv.ui.evaluateNetworkQuality(true, 2.0, 0.5, 0L, 0L, -45),
+        )
+
+        // Platform labels
+        assertEquals("macOS", com.quickscreen.tv.ui.formatPlatformLabel("macos"))
+        assertEquals("Windows", com.quickscreen.tv.ui.formatPlatformLabel("windows"))
+        assertEquals("iOS (iPhone16,2)", com.quickscreen.tv.airplay.inferApplePlatformLabel("iPhone16,2"))
+        assertEquals("iPadOS (iPad14,3)", com.quickscreen.tv.airplay.inferApplePlatformLabel("iPad14,3"))
+        assertEquals("macOS (Mac15,6)", com.quickscreen.tv.airplay.inferApplePlatformLabel("Mac15,6"))
+
+        // Decode latency tracker
+        val tracker = com.quickscreen.tv.media.DecodeLatencyTracker()
+        tracker.recordEnqueue(ptsUs = 16_666L, nowNs = 1_000_000_000L)
+        val dec1 = tracker.recordDequeue(ptsUs = 16_666L, nowNs = 1_008_500_000L)
+        assertTrue(dec1 != null)
+        assertEquals(8.5, dec1!!, 0.01)
+        assertEquals(8.5, tracker.avgDecodeMs, 0.01)
+        tracker.recordEnqueue(ptsUs = 33_333L, nowNs = 1_016_666_000L)
+        tracker.recordEnqueue(ptsUs = 50_000L, nowNs = 1_035_666_000L)
+        assertTrue(tracker.frameIntervalJitterMs > 0.0)
+    }
+
+    @Test
+    fun wallpaperCrossfadeAlphasAvoidCoverMidpointDipAndDissolveContainEvenly() {
+        // Endpoints & clamping
+        val start = computeWallpaperCrossfadeAlphas(progress = -0.2f, fitMode = "cover")
+        assertEquals(1f, start.outgoingAlpha, 1e-4f)
+        assertEquals(0f, start.incomingAlpha, 1e-4f)
+
+        val end = computeWallpaperCrossfadeAlphas(progress = 1.4f, fitMode = "cover")
+        assertEquals(0f, end.outgoingAlpha, 1e-4f)
+        assertEquals(1f, end.incomingAlpha, 1e-4f)
+
+        // Cover full-bleed midpoint: cubic hold-out keeps composite coverage > 90% (no black flash dip)
+        val coverMid = computeWallpaperCrossfadeAlphas(progress = 0.5f, fitMode = "cover", incomingIsFullBleedImage = true)
+        assertEquals(0.875f, coverMid.outgoingAlpha, 1e-4f)
+        assertEquals(0.5f, coverMid.incomingAlpha, 1e-4f)
+        val compositeCoverage = coverMid.incomingAlpha + coverMid.outgoingAlpha * (1f - coverMid.incomingAlpha)
+        assertTrue("expected >90% composite opacity at midpoint, got $compositeCoverage", compositeCoverage > 0.90f)
+
+        // Contain mode: linear dissolve so non-overlapping aspect-ratio margins fade evenly
+        val containMid = computeWallpaperCrossfadeAlphas(progress = 0.5f, fitMode = "contain", incomingIsFullBleedImage = true)
+        assertEquals(0.5f, containMid.outgoingAlpha, 1e-4f)
+        assertEquals(0.5f, containMid.incomingAlpha, 1e-4f)
+
+        // Built-in gradient fallback also uses linear dissolve
+        val gradientMid = computeWallpaperCrossfadeAlphas(progress = 0.5f, fitMode = "cover", incomingIsFullBleedImage = false)
+        assertEquals(0.5f, gradientMid.outgoingAlpha, 1e-4f)
+        assertEquals(0.5f, gradientMid.incomingAlpha, 1e-4f)
+    }
+
+    @Test
+    fun wallpaperCrossfadeStateReducerGatesLocalDecodeAndHandlesOverwriteAndRapidSwitches() {
+        val tempDir = Files.createTempDirectory("qs-wp-fade-test").toFile()
+        try {
+            val fileA = File(tempDir, "a.jpg").apply { writeBytes(byteArrayOf(1, 2, 3, 4)) }
+            val fileB = File(tempDir, "b.jpg").apply { writeBytes(byteArrayOf(5, 6, 7, 8, 9)) }
+            val fileC = File(tempDir, "c.jpg").apply { writeBytes(byteArrayOf(10, 11, 12)) }
+
+            val specA = resolveWallpaperSlideSpec("media/a.jpg", tempDir)
+            val specB = resolveWallpaperSlideSpec("media/b.jpg", tempDir)
+            val specC = resolveWallpaperSlideSpec("media/c.jpg", tempDir)
+            val specBuiltin = resolveWallpaperSlideSpec("builtin://default", tempDir)
+
+            assertTrue(specA.localFile != null)
+            assertNull(specBuiltin.localFile)
+
+            // 1. Same slideKey is a no-op
+            var state = WallpaperCrossfadeState(active = specA)
+            val (sameState, sameStart) = reduceWallpaperTargetChanged(state, specA)
+            assertEquals(state, sameState)
+            assertFalse(sameStart)
+
+            // 2. Local file B stages into pending first (zero black flash while Coil decodes)
+            val (stagedB, startBNow) = reduceWallpaperTargetChanged(state, specB)
+            assertFalse(startBNow)
+            assertEquals(specA.slideKey, stagedB.active.slideKey)
+            assertNull(stagedB.outgoing)
+            assertEquals(specB.slideKey, stagedB.pending?.slideKey)
+            assertEquals(0, stagedB.fadeGen)
+
+            // Unrelated ready key is ignored
+            val (ignoredReady, ignoredStart) = reduceWallpaperPendingReady(stagedB, "wrong-key")
+            assertEquals(stagedB, ignoredReady)
+            assertFalse(ignoredStart)
+
+            // Once B decodes, B promotes to active, A moves to outgoing, fadeGen increments
+            val (fadingB, fadeBStarted) = reduceWallpaperPendingReady(stagedB, specB.slideKey)
+            assertTrue(fadeBStarted)
+            assertEquals(specB.slideKey, fadingB.active.slideKey)
+            assertEquals(specA.slideKey, fadingB.outgoing?.slideKey)
+            assertNull(fadingB.pending)
+            assertEquals(1, fadingB.fadeGen)
+
+            // 3. Rapid switch to C while A->B is mid-fade stages C without losing active=B
+            val (midSwitchC, startCNow) = reduceWallpaperTargetChanged(fadingB, specC)
+            assertFalse(startCNow)
+            assertEquals(specB.slideKey, midSwitchC.active.slideKey)
+            assertEquals(specC.slideKey, midSwitchC.pending?.slideKey)
+
+            // C becomes ready before A->B finishes: outgoing becomes B, active becomes C, fadeGen=2
+            val (fadingC, fadeCStarted) = reduceWallpaperPendingReady(midSwitchC, specC.slideKey)
+            assertTrue(fadeCStarted)
+            assertEquals(specC.slideKey, fadingC.active.slideKey)
+            assertEquals(specB.slideKey, fadingC.outgoing?.slideKey)
+            assertEquals(2, fadingC.fadeGen)
+
+            // Stale completion for fadeGen=1 must NOT clear outgoing for fadeGen=2
+            val afterStaleFinish = reduceWallpaperFadeFinished(fadingC, completedFadeGen = 1)
+            assertEquals(specB.slideKey, afterStaleFinish.outgoing?.slideKey)
+
+            // Matching completion for fadeGen=2 clears outgoing cleanly
+            val settledC = reduceWallpaperFadeFinished(fadingC, completedFadeGen = 2)
+            assertEquals(specC.slideKey, settledC.active.slideKey)
+            assertNull(settledC.outgoing)
+            assertNull(settledC.pending)
+
+            // 4. Switching to built-in gradient starts immediately without pending decode wait
+            val (fadingBuiltin, startBuiltinNow) = reduceWallpaperTargetChanged(settledC, specBuiltin)
+            assertTrue(startBuiltinNow)
+            assertEquals(specBuiltin.slideKey, fadingBuiltin.active.slideKey)
+            assertEquals(specC.slideKey, fadingBuiltin.outgoing?.slideKey)
+            assertNull(fadingBuiltin.pending)
+            assertEquals(3, fadingBuiltin.fadeGen)
+
+            // 5. Overwriting same file path with new size/mtime produces a new slideKey and triggers fade
+            fileC.writeBytes(byteArrayOf(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12))
+            fileC.setLastModified(fileC.lastModified() + 5_000L)
+            val specCOverwritten = resolveWallpaperSlideSpec("media/c.jpg", tempDir)
+            assertNotEquals(specC.slideKey, specCOverwritten.slideKey)
+            val (stagedOverwrite, _) = reduceWallpaperTargetChanged(settledC, specCOverwritten)
+            assertEquals(specCOverwritten.slideKey, stagedOverwrite.pending?.slideKey)
+        } finally {
+            tempDir.deleteRecursively()
+        }
+    }
 }

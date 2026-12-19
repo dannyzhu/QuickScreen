@@ -42,7 +42,6 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.quickscreen.tv.security.PendingPairingRequest
 import kotlinx.coroutines.delay
 
 /**
@@ -60,6 +59,7 @@ fun RemoteAdminDrawer(
     onToggleAutoStart: (Boolean) -> Unit,
     onToggleKeepScreenOn: (Boolean) -> Unit,
     onToggleOledShift: (Boolean) -> Unit,
+    onToggleDiagnosticsHud: (Boolean) -> Unit = {},
     onToggleWallpaperMotion: (Boolean) -> Unit = {},
     onCheckUpdate: () -> Unit,
     overlayPermissionMissing: Boolean = false,
@@ -152,14 +152,14 @@ fun RemoteAdminDrawer(
                 Text(if (uiState.temporaryShowQr) "隐藏临时二维码" else "临时显示左下角配置二维码 (60s)")
             }
 
-            if (uiState.session.isBusy) {
+            if (uiState.isBusy) {
                 Button(onClick = onForceDisconnect, modifier = Modifier.fillMaxWidth()) {
-                    Text("强制断开当前投屏 (${uiState.session.activeCaster ?: "设备"})")
+                    Text("强制断开当前投屏")
                 }
             }
 
             // E4: Managed Pairing authorized sessions list + instant revoke-all button
-            if (uiState.config.security.managedPairingRequired || uiState.approvedPairingSessions.isNotEmpty()) {
+            if (uiState.config.security.managedPairingRequired || uiState.pairingExpirationsMs.isNotEmpty()) {
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -169,12 +169,12 @@ fun RemoteAdminDrawer(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Text(
-                        text = "受管模式已授权浏览器 (${uiState.approvedPairingSessions.size})",
+                        text = "受管模式已授权浏览器 (${uiState.pairingExpirationsMs.size})",
                         color = Color(0xFF93C5FD),
                         fontSize = 13.sp,
                         fontWeight = FontWeight.Bold,
                     )
-                    if (uiState.approvedPairingSessions.isEmpty()) {
+                    if (uiState.pairingExpirationsMs.isEmpty()) {
                         Text(
                             text = "当前无已授权的网页管理会话（手机发起请求后将在此屏幕确认）",
                             color = Color(0xFFCBD5E1),
@@ -182,10 +182,10 @@ fun RemoteAdminDrawer(
                         )
                     } else {
                         val now = System.currentTimeMillis()
-                        uiState.approvedPairingSessions.forEach { sess ->
-                            val remainMin = ((sess.expiresAtMs - now).coerceAtLeast(0L) / 60_000L) + 1L
+                        uiState.pairingExpirationsMs.forEach { expiresAtMs ->
+                            val remainMin = ((expiresAtMs - now).coerceAtLeast(0L) / 60_000L) + 1L
                             Text(
-                                text = "• ${sess.clientLabel} (${sess.remoteAddress}) · 剩余约 ${remainMin} 分钟",
+                                text = "• 授权剩余约 ${remainMin} 分钟",
                                 color = Color.White,
                                 fontSize = 12.sp,
                                 maxLines = 1,
@@ -238,6 +238,11 @@ fun RemoteAdminDrawer(
                 onCheckedChange = onToggleOledShift,
             )
             DrawerSwitchRow(
+                label = "左上角性能与参数调试浮层",
+                checked = uiState.config.system.showDiagnosticsHud,
+                onCheckedChange = onToggleDiagnosticsHud,
+            )
+            DrawerSwitchRow(
                 label = "背景图片灵动动效",
                 checked = uiState.config.wallpapers.dynamicMotion,
                 onCheckedChange = onToggleWallpaperMotion,
@@ -278,34 +283,29 @@ fun RemoteAdminDrawer(
     }
 }
 
-/**
- * E4: Prominent D-Pad-focusable TV on-screen Managed Pairing confirmation dialog.
- * Displays the requesting browser label, remote IP, and 6-digit verification code so a local
- * operator physically in front of the TV can approve (30 min) or reject the management request.
- */
+/** Only the short-lived code is needed to match a browser request on a public TV. */
 @Composable
 fun ManagedPairingApprovalOverlay(
-    request: PendingPairingRequest?,
-    onApprove: (PendingPairingRequest) -> Unit,
-    onReject: (PendingPairingRequest) -> Unit,
+    verificationCode: String,
+    expiresAtMs: Long,
+    onApprove: () -> Unit,
+    onReject: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    if (request == null) return
-
-    var remainingSec by remember(request.requestId) {
-        mutableStateOf(((request.expiresAtMs - System.currentTimeMillis()) / 1_000L).coerceAtLeast(0L).toInt())
+    var remainingSec by remember(verificationCode) {
+        mutableStateOf(((expiresAtMs - System.currentTimeMillis()) / 1_000L).coerceAtLeast(0L).toInt())
     }
-    val approveFocusRequester = remember(request.requestId) { FocusRequester() }
+    val approveFocusRequester = remember(verificationCode) { FocusRequester() }
 
-    LaunchedEffect(request.requestId) {
+    LaunchedEffect(verificationCode) {
         runCatching { approveFocusRequester.requestFocus() }
         while (remainingSec > 0) {
             delay(1_000L)
-            remainingSec = ((request.expiresAtMs - System.currentTimeMillis()) / 1_000L).coerceAtLeast(0L).toInt()
+            remainingSec = ((expiresAtMs - System.currentTimeMillis()) / 1_000L).coerceAtLeast(0L).toInt()
         }
     }
 
-    val formattedCode = request.verificationCode.chunked(3).joinToString(" ")
+    val formattedCode = verificationCode.chunked(3).joinToString(" ")
 
     Box(
         modifier = modifier
@@ -329,7 +329,7 @@ fun ManagedPairingApprovalOverlay(
                 fontWeight = FontWeight.Bold,
             )
             Text(
-                text = "以下浏览器正在请求大屏配置管理权限",
+                text = "有浏览器请求管理大屏配置",
                 color = Color.White,
                 fontSize = 22.sp,
                 fontWeight = FontWeight.Bold,
@@ -337,35 +337,11 @@ fun ManagedPairingApprovalOverlay(
             )
 
             Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(Color(0x22FFFFFF))
-                    .padding(horizontal = 20.dp, vertical = 14.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                Text(
-                    text = "请求设备：${request.clientLabel}",
-                    color = Color.White,
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    text = "来源地址：${request.remoteAddress}",
-                    color = Color(0xFFCBD5E1),
-                    fontSize = 14.sp,
-                )
-            }
-
-            Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 Text(
-                    text = "请核对手机端显示的 6 位验证码",
+                    text = "仅在手机上的 6 位验证码一致时批准",
                     color = Color(0xFF94A3B8),
                     fontSize = 14.sp,
                 )
@@ -389,7 +365,7 @@ fun ManagedPairingApprovalOverlay(
                 horizontalArrangement = Arrangement.spacedBy(16.dp),
             ) {
                 Button(
-                    onClick = { onApprove(request) },
+                    onClick = onApprove,
                     modifier = Modifier
                         .weight(1f)
                         .focusRequester(approveFocusRequester),
@@ -397,7 +373,7 @@ fun ManagedPairingApprovalOverlay(
                     Text("批准管理授权 (30分钟)")
                 }
                 OutlinedButton(
-                    onClick = { onReject(request) },
+                    onClick = onReject,
                     modifier = Modifier.weight(0.6f),
                 ) {
                     Text("拒绝", color = Color(0xFFFCA5A5))

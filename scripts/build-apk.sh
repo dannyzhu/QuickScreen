@@ -7,10 +7,6 @@ ANDROID_DIR="$REPO_ROOT/android-tv"
 CORE_DIR="$REPO_ROOT/core"
 DIST_DIR="$REPO_ROOT/dist"
 
-BUMP_SCRIPT="$SCRIPT_DIR/bump-version.sh"
-
-EXPLICIT_VERSION=""
-NO_BUMP="${QUICKSCREEN_NO_BUMP:-0}"
 SKIP_RUST=0
 SKIP_TESTS=0
 DEBUG_ONLY=0
@@ -18,14 +14,6 @@ REQUIRE_RELEASE=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --version)
-      EXPLICIT_VERSION="$2"
-      shift 2
-      ;;
-    --no-bump)
-      NO_BUMP=1
-      shift
-      ;;
     --skip-rust)
       SKIP_RUST=1
       shift
@@ -44,10 +32,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     -h|--help)
       cat <<'EOF'
-Usage: scripts/build-apk.sh [--version X.Y.Z] [--no-bump] [--skip-rust] [--skip-tests] [--debug-only] [--release]
+Usage: scripts/build-apk.sh [--skip-rust] [--skip-tests] [--debug-only] [--release]
 
-Auto-increments VERSION (PATCH+1, rollover at >99) unless --no-bump / QUICKSCREEN_NO_BUMP=1
-or --version <X.Y.Z> is provided, builds libquickscreen_core.so for arm64-v8a and armeabi-v7a
+Gradle increments VERSION once per build (PATCH+1, rollover after 99).
+Builds libquickscreen_core.so for arm64-v8a and armeabi-v7a
 (into core/target-android), runs Android TV unit tests, assembles & verifies the debug APK
 (and release APK ONLY when a real release keystore is configured via QUICKSCREEN_KEYSTORE),
 verifies packaged ABIs, UxPlay/OpenSSL native libraries, and web-admin assets, and outputs
@@ -58,7 +46,6 @@ Signing environment variables required for release builds:
   QUICKSCREEN_KEYSTORE_PASSWORD  Keystore password
   QUICKSCREEN_KEY_ALIAS          Key alias (default: quickscreen)
   QUICKSCREEN_KEY_PASSWORD       Key password (defaults to keystore password)
-  QUICKSCREEN_NO_BUMP=1          Reuse current VERSION without auto-incrementing
 
 Release builds NEVER silently fall back to the Android Debug certificate.
 EOF
@@ -201,16 +188,6 @@ parse_proxy() {
 parse_proxy "${HTTP_PROXY:-${http_proxy:-}}" "http"
 parse_proxy "${HTTPS_PROXY:-${https_proxy:-}}" "https"
 
-if [[ -n "$EXPLICIT_VERSION" ]]; then
-  VERSION="$("$BUMP_SCRIPT" --set "$EXPLICIT_VERSION")"
-elif [[ "$NO_BUMP" == "1" ]]; then
-  VERSION="$("$BUMP_SCRIPT" --current)"
-else
-  VERSION="$("$BUMP_SCRIPT")"
-fi
-export QUICKSCREEN_VERSION_BUMPED=1
-echo "==> Build version: ${VERSION}"
-
 GRADLE_TASKS=()
 if [[ "$SKIP_TESTS" -eq 0 ]]; then
   GRADLE_TASKS+=(":tv-core:test" ":tv-web:test" ":app:testDebugUnitTest")
@@ -228,6 +205,13 @@ echo "==> Running Gradle tasks: ${GRADLE_TASKS[*]}..."
 
 DEBUG_SRC="$ANDROID_DIR/app/build/outputs/apk/debug/app-debug.apk"
 RELEASE_SRC="$ANDROID_DIR/app/build/outputs/apk/release/app-release.apk"
+
+# Use the version embedded by Gradle, even if another platform has since bumped VERSION.
+VERSION="$(python3 -c '
+import json, sys
+with open(sys.argv[1]) as metadata:
+    print(json.load(metadata)["elements"][0]["versionName"].removesuffix("-debug"))
+' "${DEBUG_SRC%/*}/output-metadata.json")"
 
 mkdir -p "$DIST_DIR"
 DEBUG_DST="$DIST_DIR/QuickScreen-TV-${VERSION}-debug.apk"

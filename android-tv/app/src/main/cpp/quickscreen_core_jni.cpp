@@ -109,6 +109,28 @@ Java_com_quickscreen_tv_airplay_QuickScreenCoreBridge_nativeGetCertSha256(
 }
 
 JNIEXPORT jstring JNICALL
+Java_com_quickscreen_tv_airplay_QuickScreenCoreBridge_nativeGetStatsJson(
+    JNIEnv *env,
+    jobject /*thiz*/,
+    jlong handlePtr
+) {
+#ifdef HAVE_QUICKSCREEN_CORE
+    auto *handle = reinterpret_cast<QsReceiverHandle *>(handlePtr);
+    if (!handle) return nullptr;
+    char buf[2048] = {0};
+    int32_t rc = qs_receiver_get_stats_json(handle, buf, sizeof(buf));
+    if (rc == 1) {
+        return env->NewStringUTF(buf);
+    }
+    return nullptr;
+#else
+    (void)env;
+    (void)handlePtr;
+    return nullptr;
+#endif
+}
+
+JNIEXPORT jstring JNICALL
 Java_com_quickscreen_tv_airplay_QuickScreenCoreBridge_nativePollEvent(
     JNIEnv *env,
     jobject /*thiz*/,

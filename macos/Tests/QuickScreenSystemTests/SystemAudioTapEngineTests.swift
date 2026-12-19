@@ -1,4 +1,5 @@
 import CoreAudio
+import AVFAudio
 import XCTest
 @testable import QuickScreenSystem
 @testable import QuickScreenKit
@@ -61,6 +62,27 @@ private final class PacketCollector: @unchecked Sendable {
 }
 
 final class SystemAudioTapEngineTests: XCTestCase {
+    func testPlanar44100BecomesInterleaved48000Stereo() throws {
+        let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 44_100, channels: 2))
+        let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 441))
+        buffer.frameLength = 441
+        let samples = try XCTUnwrap(buffer.floatChannelData)
+        for i in 0..<441 {
+            samples[0][i] = 0.5
+            samples[1][i] = -0.5
+        }
+        let converter = try XCTUnwrap(TapPCMConverter(format: format))
+        var result = Data()
+        for _ in 0..<10 { result.append(try XCTUnwrap(converter.convert(buffer.audioBufferList))) }
+        XCTAssertEqual(Double(result.count / 4), 4800, accuracy: 64)
+        result.withUnsafeBytes { raw in
+            let pcm = raw.bindMemory(to: Int16.self)
+            guard pcm.count > 201 else { return XCTFail("Empty audio") }
+            XCTAssertGreaterThan(pcm[200], 15000)
+            XCTAssertLessThan(pcm[201], -15000)
+        }
+    }
+
     func testTapDescriptionConfiguresMutedAndUnmutedBehaviors() throws {
         if #available(macOS 14.2, *) {
             let mutedDesc = SystemAudioTapEngine.makeTapDescription(excludingProcessObjects: [], muteLocalOutput: true)

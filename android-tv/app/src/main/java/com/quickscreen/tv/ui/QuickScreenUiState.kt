@@ -5,9 +5,6 @@ import com.quickscreen.tv.airplay.AirPlayAvailability
 import com.quickscreen.tv.config.ConfigBounds
 import com.quickscreen.tv.config.DEFAULT_WEB_PORT
 import com.quickscreen.tv.config.QuickScreenConfig
-import com.quickscreen.tv.coordinator.CastSessionSnapshot
-import com.quickscreen.tv.security.ApprovedPairingSession
-import com.quickscreen.tv.security.PendingPairingRequest
 import com.quickscreen.tv.web.BrandStylePreview
 import java.util.Locale
 import kotlin.math.PI
@@ -65,7 +62,9 @@ internal fun sanitizeWifiSsid(raw: String?): String? {
 data class QuickScreenUiState(
     val config: QuickScreenConfig = QuickScreenConfig(),
     val preview: BrandStylePreview? = null,
-    val session: CastSessionSnapshot = CastSessionSnapshot(),
+    // Do not pass sender identities or media URLs to the public standby screen.
+    val activePin: String? = null,
+    val isBusy: Boolean = false,
     val lanIp: String = "",
     val webPort: Int = DEFAULT_WEB_PORT,
     val directPort: Int = 9870,
@@ -80,8 +79,7 @@ data class QuickScreenUiState(
     val temporaryShowQr: Boolean = false,
     val pixelShift: PixelShiftOffset = PixelShiftOffset(),
     val directCertSha256: String? = null,
-    val pendingPairingRequests: List<PendingPairingRequest> = emptyList(),
-    val approvedPairingSessions: List<ApprovedPairingSession> = emptyList(),
+    val pairingExpirationsMs: List<Long> = emptyList(),
     val displayWidth: Int = 1920,
     val displayHeight: Int = 1080,
     val displayRefreshHz: Int = 60,

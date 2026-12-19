@@ -676,6 +676,11 @@ raop_rtp_thread_udp(void *arg)
         }
     }
 
+    // A sender can tear down audio while keeping its RTSP connection open.
+    if (raop_rtp->callbacks.audio_stream_ended) {
+        raop_rtp->callbacks.audio_stream_ended(raop_rtp->callbacks.cls);
+    }
+
     // Ensure running reflects the actual state
     MUTEX_LOCK(raop_rtp->run_mutex);
     raop_rtp->running = false;

@@ -115,16 +115,26 @@ http_handler_scrub(raop_conn_t *conn, http_request_t *request, http_response_t *
     float scrub_position = 0.0f;
     if (data) {
         data++;
-        const char *position = strstr(data, "=") + 1;
-        char *end = NULL;
-        double value = strtod(position, &end);
-        if (end && end != position) {
-            scrub_position = (float) value;
-            logger_log(raop->logger, LOGGER_DEBUG, "http_handler_scrub: got position = %.6f",
-                       scrub_position);	  
+        const char *position = strstr(data, "position=");
+        if (position) {
+            position += strlen("position=");
+        } else {
+            const char *eq = strchr(data, '=');
+            if (eq) {
+                position = eq + 1;
+            }
+        }
+        if (position) {
+            char *end = NULL;
+            double value = strtod(position, &end);
+            if (end && end != position) {
+                scrub_position = (float) value;
+                logger_log(raop->logger, LOGGER_DEBUG, "http_handler_scrub: got position = %.6f",
+                           scrub_position);
+            }
         }
     }
-    logger_log(raop->logger, LOGGER_DEBUG, "**********************SCRUB %f ***********************",scrub_position);
+    logger_log(raop->logger, LOGGER_INFO, "client HTTP request POST scrub: %.3f", scrub_position);
     raop->callbacks.on_video_scrub(raop->callbacks.cls, scrub_position);
 }
 
@@ -138,14 +148,25 @@ http_handler_rate(raop_conn_t *conn, http_request_t *request, http_response_t *r
     float rate_value = 0.0f;
     if (data) {
         data++;
-        const char *rate = strstr(data, "=") + 1;
-        char *end = NULL;
-        float value = strtof(rate, &end);
-        if (end && end != rate) {
-            rate_value =  value;
-            logger_log(raop->logger, LOGGER_DEBUG, "http_handler_rate: got rate = %.6f", rate_value);
+        const char *rate = strstr(data, "value=");
+        if (rate) {
+            rate += strlen("value=");
+        } else {
+            const char *eq = strchr(data, '=');
+            if (eq) {
+                rate = eq + 1;
+            }
+        }
+        if (rate) {
+            char *end = NULL;
+            float value = strtof(rate, &end);
+            if (end && end != rate) {
+                rate_value = value;
+                logger_log(raop->logger, LOGGER_DEBUG, "http_handler_rate: got rate = %.6f", rate_value);
+            }
         }
     }
+    logger_log(raop->logger, LOGGER_INFO, "client HTTP request POST rate: %.3f", rate_value);
     raop->callbacks.on_video_rate(raop->callbacks.cls, rate_value);
 }
 
@@ -155,6 +176,7 @@ http_handler_stop(raop_conn_t *conn, http_request_t *request, http_response_t *r
 
     raop_t *raop = conn->raop;
     logger_log(raop->logger, LOGGER_INFO, "client HTTP request POST stop");
+    raop->hls_pending = false;
 
     raop->callbacks.on_video_stop(raop->callbacks.cls);
 }
@@ -332,18 +354,42 @@ http_handler_playback_info(raop_conn_t *conn, http_request_t *request, http_resp
     } else if (playback_info.position == -1.0) {
         logger_log(raop->logger, LOGGER_DEBUG, "playback_info not available");
         return;
-    }      
+    }
 
-    playback_info.num_loaded_time_ranges = 1; 
+    if (playback_info.duration <= 0.0) {
+        airplay_video_t *av = (airplay_video_t *) (
+            (raop->current_video >= 0 && raop->current_video < MAX_AIRPLAY_VIDEO)
+                ? raop->airplay_video[raop->current_video]
+                : NULL
+        );
+        if (av != NULL) {
+            float known_dur = get_duration(av);
+            if (known_dur > 0.0f) {
+                playback_info.duration = (double) known_dur;
+                if (playback_info.seek_duration <= 0.0) {
+                    playback_info.seek_duration = (double) known_dur;
+                }
+            }
+        }
+    }
+    if (playback_info.position < 0.0) {
+        playback_info.position = 0.0;
+    }
+
+    playback_info.num_loaded_time_ranges = 1;
     time_range_t time_ranges_loaded[1];
     time_ranges_loaded[0].start = playback_info.position;
-    time_ranges_loaded[0].duration = playback_info.duration - playback_info.position;
+    time_ranges_loaded[0].duration = (playback_info.duration > playback_info.position)
+        ? (playback_info.duration - playback_info.position)
+        : 0.0;
     playback_info.loadedTimeRanges = (void *) &time_ranges_loaded;
 
     playback_info.num_seekable_time_ranges = 1;
     time_range_t time_ranges_seekable[1];
     time_ranges_seekable[0].start = playback_info.seek_start;
-    time_ranges_seekable[0].duration = playback_info.seek_duration;
+    time_ranges_seekable[0].duration = (playback_info.seek_duration > 0.0)
+        ? playback_info.seek_duration
+        : 0.0;
     playback_info.seekableTimeRanges = (void *) &time_ranges_seekable;
 
     *response_datalen =  create_playback_info_plist_xml(&playback_info, response_data);
@@ -377,6 +423,8 @@ http_handler_reverse(raop_conn_t *conn, http_request_t *request, http_response_t
     logger_log(raop->logger, LOGGER_INFO, "client requested reverse connection: %s; purpose: %s  \"%s\"",
                connection, upgrade, purpose);
 
+    raop->hls_pending = true;
+    httpd_supersede_connections_by_type(raop->httpd, CONNECTION_TYPE_EVENT, (void *) conn);
     httpd_set_connection_type(raop->httpd, (void *) conn, CONNECTION_TYPE_EVENT);
     int type_PTTH = httpd_count_connection_type(raop->httpd, CONNECTION_TYPE_EVENT);
 
@@ -702,6 +750,7 @@ http_handler_play(raop_conn_t *conn, http_request_t *request, http_response_t *r
     airplay_video_t *airplay_video = NULL;
     
     logger_log(raop->logger, LOGGER_DEBUG, "http_handler_play");
+    raop->hls_pending = true;
 
     const char* apple_session_id = http_request_get_header(request, "X-Apple-Session-ID");
     if (!apple_session_id) {

@@ -16,7 +16,7 @@ Usage: scripts/bump-version.sh [options]
 
 Manages QuickScreen semantic build versions (MAJOR.MINOR.PATCH) with automatic
 PATCH rollover (>99 -> PATCH=0, MINOR+1), monotonic integer build codes
-(MAJOR * 100000 + MINOR * 100 + PATCH), and macOS metadata synchronization.
+(MAJOR * 100000 + MINOR * 100 + PATCH), and macOS/Windows metadata synchronization.
 
 Options:
   --bump                  Increment PATCH (+1, rollover at >99) and print new version (default)
@@ -24,7 +24,7 @@ Options:
   --current               Print current version without incrementing (still syncs unless --no-sync)
   --code [<X.Y.Z>]        Print monotonic integer build code without modifying files
   --version-file <path>   Override version file path (default: <repo>/VERSION)
-  --no-sync               Do not sync macOS Info.plist / project.yml metadata
+  --no-sync               Do not sync macOS / Windows metadata files
   -h, --help              Show this help
 EOF
 }
@@ -227,6 +227,48 @@ sync_macos_metadata() {
   fi
 }
 
+sync_windows_metadata() {
+  local ver="$1"
+  local code="$2"
+  local _unused_code="$code"
+  if [[ "$NO_SYNC" -ne 0 ]]; then
+    return 0
+  fi
+
+  local mygo_conf="$REPO_ROOT/windows/mygo.json"
+  if [[ -f "$mygo_conf" ]]; then
+    NEW_VER="$ver" perl -i -0777 -pe '
+      s/("version"\s*:\s*)"[^"]*"/${1}"$ENV{NEW_VER}"/;
+    ' "$mygo_conf"
+  fi
+
+  local main_go="$REPO_ROOT/windows/main_desktop.go"
+  if [[ -f "$main_go" ]]; then
+    NEW_VER="$ver" perl -i -pe '
+      s/^var version = "[^"]*"/var version = "$ENV{NEW_VER}"/;
+    ' "$main_go"
+  fi
+
+  local workspace_cargo="$REPO_ROOT/windows/Cargo.toml"
+  if [[ -f "$workspace_cargo" ]]; then
+    NEW_VER="$ver" perl -i -pe '
+      if (/^\[workspace\.package\]/) { $in_wspkg = 1; }
+      elsif (/^\[/) { $in_wspkg = 0; }
+      if ($in_wspkg && /^version\s*=\s*"[^"]*"/) {
+        s/^version\s*=\s*"[^"]*"/version = "$ENV{NEW_VER}"/;
+      }
+    ' "$workspace_cargo"
+    local cargo_lock
+    for cargo_lock in "$REPO_ROOT/windows/Cargo.lock" "$REPO_ROOT/windows/internal/qsengine/rust/Cargo.lock"; do
+      if [[ -f "$cargo_lock" ]]; then
+        NEW_VER="$ver" perl -i -0777 -pe '
+          s/(\[\[package\]\]\s+name = "quickscreen-win-(?:kit|sys)"\s+version = ")[^"]+(")/$1$ENV{NEW_VER}$2/g;
+        ' "$cargo_lock"
+      fi
+    done
+  fi
+}
+
 case "$MODE" in
   code)
     if [[ -n "$CODE_VERSION" ]]; then
@@ -242,6 +284,7 @@ case "$MODE" in
     validate_version "$cur_ver"
     cur_code="$(compute_code "$cur_ver")"
     sync_macos_metadata "$cur_ver" "$cur_code"
+    sync_windows_metadata "$cur_ver" "$cur_code"
     printf '%s\n' "$cur_ver"
     ;;
   set)
@@ -250,6 +293,7 @@ case "$MODE" in
     write_version_file "$SET_VERSION"
     set_code="$(compute_code "$SET_VERSION")"
     sync_macos_metadata "$SET_VERSION" "$set_code"
+    sync_windows_metadata "$SET_VERSION" "$set_code"
     printf '%s\n' "$SET_VERSION"
     ;;
   bump)
@@ -268,6 +312,7 @@ case "$MODE" in
     write_version_file "$new_ver"
     new_code="$(compute_code "$new_ver")"
     sync_macos_metadata "$new_ver" "$new_code"
+    sync_windows_metadata "$new_ver" "$new_code"
     printf '%s\n' "$new_ver"
     ;;
 esac

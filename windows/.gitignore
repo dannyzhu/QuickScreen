@@ -1,0 +1,4 @@
+build/
+target/
+.mygo/
+internal/qsengine/rust/target/

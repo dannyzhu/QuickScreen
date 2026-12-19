@@ -30,6 +30,14 @@ extern "C" {
 #define QS_ERR_TLS_UNTRUSTED -13
 #define QS_ERR_CLOSED -14
 
+#ifdef __ANDROID__
+/* Decode a raw 352-frame RAOP ALAC packet to interleaved stereo PCM16.
+ * Returns bytes written or a negative QS_ERR_* code. */
+#define QS_RAOP_PCM_BYTES (352 * 2 * 2)
+int32_t qs_raop_decode_alac(const uint8_t *packet, size_t packet_len,
+                            uint8_t *pcm, size_t pcm_capacity);
+#endif
+
 /* Preemption policies */
 #define QS_PREEMPT_LAST_WINS 0
 #define QS_PREEMPT_FIRST_LOCKED 1
@@ -209,6 +217,11 @@ QsReceiverHandle *qs_receiver_start_with_tls(
 int32_t qs_receiver_get_cert_sha256(
     QsReceiverHandle *handle,
     char *out_buf,
+    size_t buf_len
+);
+int32_t qs_receiver_get_stats_json(
+    QsReceiverHandle *handle,
+    char *out_json_buf,
     size_t buf_len
 );
 int32_t qs_receiver_poll_event(

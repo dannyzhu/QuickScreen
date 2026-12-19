@@ -285,110 +285,125 @@ struct MenuBarPopoverView: View {
                     .foregroundStyle(.tertiary)
                     .padding(.vertical, 6)
             } else {
-                ForEach(discovery.devices.prefix(5)) { device in
-                    let isSelected = resolvedTargetDevice?.id == device.id
-                    let isLockedBusy = device.isBusy && device.preemptionPolicy == .firstLocked && activeDeviceID != device.id
+                if !discovery.devices.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(discovery.devices.prefix(5)) { device in
+                            let isSelected = resolvedTargetDevice?.id == device.id
+                            let isLockedBusy = device.isBusy && device.preemptionPolicy == .firstLocked && activeDeviceID != device.id
 
-                    HStack(spacing: 8) {
-                        Button {
-                            container.uiAlertMessage = nil
-                            container.selectedDeviceID = device.id
-                            castController.clampPresets(for: device)
-                        } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: discovery.isFavorite(device.id) ? "star.fill" : (isSelected ? "checkmark.circle.fill" : "tv"))
-                                    .font(.caption)
-                                    .foregroundStyle(
-                                        discovery.isFavorite(device.id)
-                                            ? .yellow
-                                            : (isSelected ? Color.accentColor : .blue)
-                                    )
-                                Text(device.roomName)
-                                    .font(.subheadline.weight(isSelected ? .semibold : .regular))
-                                    .lineLimit(1)
-                                Text(device.resolutionSpec.tierBadge)
-                                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                                    .foregroundStyle(device.resolutionSpec.supports4K ? .blue : .secondary)
-                                    .padding(.horizontal, 4)
-                                    .padding(.vertical, 1)
-                                    .background(
-                                        device.resolutionSpec.supports4K ? Color.blue.opacity(0.12) : Color.secondary.opacity(0.14),
-                                        in: RoundedRectangle(cornerRadius: 4)
-                                    )
-                                    .fixedSize()
-                                Spacer(minLength: 0)
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
+                            HStack(spacing: 8) {
+                                Button {
+                                    container.uiAlertMessage = nil
+                                    container.selectedDeviceID = device.id
+                                    castController.clampPresets(for: device)
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        Image(systemName: discovery.isFavorite(device.id) ? "star.fill" : (isSelected ? "checkmark.circle.fill" : "tv"))
+                                            .font(.caption)
+                                            .foregroundStyle(
+                                                discovery.isFavorite(device.id)
+                                                    ? .yellow
+                                                    : (isSelected ? Color.accentColor : .blue)
+                                            )
+                                        Text(device.roomName)
+                                            .font(.subheadline.weight(isSelected ? .semibold : .regular))
+                                            .lineLimit(1)
+                                        Text(device.resolutionSpec.tierBadge)
+                                            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                                            .foregroundStyle(device.resolutionSpec.supports4K ? .green : .secondary)
+                                            .padding(.horizontal, 4)
+                                            .padding(.vertical, 1)
+                                            .background(
+                                                device.resolutionSpec.supports4K ? Color.green.opacity(0.15) : Color.secondary.opacity(0.14),
+                                                in: RoundedRectangle(cornerRadius: 4)
+                                            )
+                                            .fixedSize()
+                                        Spacer(minLength: 0)
+                                    }
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
 
-                        if activeDeviceID == device.id {
-                            Text("投屏中")
-                                .font(.caption2.weight(.medium))
-                                .foregroundStyle(.green)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Color.green.opacity(0.14), in: Capsule())
-                        } else if isLockedBusy {
-                            Text("已锁定占用")
-                                .font(.caption2.weight(.medium))
-                                .foregroundStyle(.red)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(Color.red.opacity(0.12), in: Capsule())
-                        } else if device.isBusy {
-                            Button("接管") {
-                                handleConnectAction(for: device)
+                                if activeDeviceID == device.id {
+                                    Text("投屏中")
+                                        .font(.caption2.weight(.medium))
+                                        .foregroundStyle(.green)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(Color.green.opacity(0.14), in: Capsule())
+                                } else if isLockedBusy {
+                                    Text("已锁定占用")
+                                        .font(.caption2.weight(.medium))
+                                        .foregroundStyle(.red)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(Color.red.opacity(0.12), in: Capsule())
+                                } else if device.isBusy {
+                                    Button("接管") {
+                                        handleConnectAction(for: device)
+                                    }
+                                    .buttonStyle(.bordered)
+                                    .tint(.orange)
+                                    .controlSize(.small)
+                                } else {
+                                    Button("连接") {
+                                        handleConnectAction(for: device)
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.small)
+                                }
                             }
-                            .buttonStyle(.bordered)
-                            .tint(.orange)
-                            .controlSize(.small)
-                        } else {
-                            Button("连接") {
-                                handleConnectAction(for: device)
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
+                            .padding(.vertical, 5)
+                            .padding(.horizontal, 8)
+                            .background(
+                                RoundedRectangle(cornerRadius: 7)
+                                    .fill(isSelected ? Color.accentColor.opacity(0.12) : Color.clear)
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 7)
+                                    .strokeBorder(
+                                        isSelected
+                                            ? Color.accentColor.opacity(0.5)
+                                            : (isLockedBusy ? Color.red.opacity(0.28) : Color.blue.opacity(0.35)),
+                                        lineWidth: 1
+                                    )
+                            )
+                            .id("menu-online-\(device.id)")
                         }
                     }
-                    .padding(.vertical, 5)
-                    .padding(.horizontal, 8)
-                    .background(
-                        RoundedRectangle(cornerRadius: 7)
-                            .fill(isSelected ? Color.accentColor.opacity(0.12) : Color.clear)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 7)
-                            .strokeBorder(isSelected ? Color.accentColor.opacity(0.35) : Color.clear, lineWidth: 1)
-                    )
                 }
 
-                ForEach(discovery.offlineFavorites.prefix(2)) { fav in
-                    HStack(spacing: 8) {
-                        Image(systemName: "tv.slash")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Text(fav.roomName)
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                        Text(fav.resolutionSpec.tierBadge)
-                            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 4)
-                            .padding(.vertical, 1)
-                            .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 4))
-                            .fixedSize()
-                        Spacer()
-                        Button("重试") {
-                            handleConnectAction(for: fav.toDiscoveredDevice())
+                if !discovery.offlineFavorites.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(discovery.offlineFavorites.prefix(2)) { fav in
+                            HStack(spacing: 8) {
+                                Image(systemName: "tv.slash")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Text(fav.roomName)
+                                    .font(.subheadline)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                Text(fav.resolutionSpec.tierBadge)
+                                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                    .padding(.horizontal, 4)
+                                    .padding(.vertical, 1)
+                                    .background(Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 4))
+                                    .fixedSize()
+                                Spacer()
+                                Button("重试") {
+                                    handleConnectAction(for: fav.toDiscoveredDevice())
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                            .padding(.vertical, 4)
+                            .padding(.horizontal, 8)
+                            .id("menu-offline-\(fav.id)")
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
                     }
-                    .padding(.vertical, 4)
-                    .padding(.horizontal, 8)
                 }
             }
         }

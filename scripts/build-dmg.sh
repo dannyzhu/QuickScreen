@@ -8,8 +8,6 @@ DIST_DIR="$ROOT_DIR/dist"
 
 BUMP_SCRIPT="$ROOT_DIR/scripts/bump-version.sh"
 
-EXPLICIT_VERSION="${VERSION:-}"
-NO_BUMP="${QUICKSCREEN_NO_BUMP:-0}"
 SIGN_IDENTITY="${SIGN_IDENTITY:-Developer ID Application: Hangzhou Wujie Tongshun Technology Co., Ltd (PS7PJY4CYN)}"
 NOTARY_PROFILE="${NOTARY_PROFILE:-}"
 DO_NOTARIZE=0
@@ -21,9 +19,9 @@ usage() {
   cat <<EOF
 Usage: $0 [options]
 
+Each build increments VERSION once (PATCH+1, rollover after 99).
+
 Options:
-  --version <ver>     Explicit release version string (sets VERSION instead of auto-bumping)
-  --no-bump           Reuse current VERSION without auto-incrementing (or set QUICKSCREEN_NO_BUMP=1)
   --notarize          Notarize and staple the DMG using NOTARY_PROFILE
   --strict-release    Fail immediately if Developer ID signing or notarization fails (no ad-hoc fallback)
   --regen-icon        Force regeneration of macos/Resources/QuickScreenIcon.icns
@@ -33,20 +31,11 @@ Options:
 Environment variables:
   SIGN_IDENTITY       Developer ID Application identity (default: Hangzhou Wujie Tongshun)
   NOTARY_PROFILE      Keychain profile name for xcrun notarytool (required with --notarize)
-  QUICKSCREEN_NO_BUMP Set to 1 to reuse current VERSION without incrementing
 EOF
 }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --version)
-      EXPLICIT_VERSION="$2"
-      shift 2
-      ;;
-    --no-bump)
-      NO_BUMP=1
-      shift
-      ;;
     --notarize)
       DO_NOTARIZE=1
       shift
@@ -159,13 +148,7 @@ fi
 # ---------------------------------------------------------------------------
 # 3. Resolve Version, Generate Xcode Project & Build Universal Release QuickScreen.app
 # ---------------------------------------------------------------------------
-if [[ -n "$EXPLICIT_VERSION" ]]; then
-  VERSION="$("$BUMP_SCRIPT" --set "$EXPLICIT_VERSION")"
-elif [[ "$NO_BUMP" == "1" ]]; then
-  VERSION="$("$BUMP_SCRIPT" --current)"
-else
-  VERSION="$("$BUMP_SCRIPT")"
-fi
+VERSION="$("$BUMP_SCRIPT")"
 log "Build version: ${VERSION}"
 
 log "Generating Xcode project and building Universal Release QuickScreen.app"

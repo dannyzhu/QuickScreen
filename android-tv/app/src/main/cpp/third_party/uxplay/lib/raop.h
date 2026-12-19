@@ -81,6 +81,8 @@ typedef enum reset_type_e {
 
 struct raop_callbacks_s {
     void* cls;
+    // Optional opaque identity shared by the two RTP workers of one SETUP.
+    void* (*new_media_context)(void);
 
     void  (*audio_process)(void *cls, raop_ntp_t *ntp, audio_decode_struct *data);
     void  (*video_process)(void *cls, raop_ntp_t *ntp, video_decode_struct *data);
@@ -96,6 +98,8 @@ struct raop_callbacks_s {
     void  (*conn_init)(void *cls);
     void  (*conn_destroy)(void *cls);
     void  (*audio_flush)(void *cls);
+    /* Called once on the RTP worker after its final audio_process callback. */
+    void  (*audio_stream_ended)(void *cls);
     void  (*video_flush)(void *cls);
     double (*audio_set_client_volume)(void *cls);
     void  (*audio_set_volume)(void *cls, float volume);

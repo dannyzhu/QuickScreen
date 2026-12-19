@@ -48,13 +48,31 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import java.io.File
 import java.net.Inet4Address
 import java.net.NetworkInterface
+import java.nio.ByteBuffer
+import java.nio.CharBuffer
 import java.security.MessageDigest
 import java.util.Locale
 import kotlin.math.roundToInt
+
+// Some Android 14 NSD implementations compare instance names across service types.
+// Keep the configured name for AirPlay and give only Direct a distinct DNS label.
+internal fun directMdnsInstanceName(broadcastName: String): String {
+    val suffix = " (QuickScreen)"
+    val input = CharBuffer.wrap(broadcastName)
+    // Stop on a complete UTF-8 character within the 63-byte DNS label limit.
+    val budget = ByteBuffer.allocate(63 - suffix.toByteArray().size)
+    Charsets.UTF_8.newEncoder().encode(input, budget, true)
+    val prefix = broadcastName.substring(0, input.position())
+    val candidate = prefix + suffix
+    // A full-length AirPlay name might already end with the same suffix.
+    return if (broadcastName.startsWith(candidate, ignoreCase = true)) "$prefix (QS)" else candidate
+}
 
 internal data class HardwareVideoCodecCap(
     val codec: String,
@@ -371,13 +389,7 @@ class QuickScreenForegroundService : Service() {
                 qsdPort = if (qsdStarted) coreBridge.boundTcpPort else 0,
             )
         }
-        if (qsdStarted) {
-            reRegisterNsdService(
-                broadcastName = lastMdnsBroadcastName.ifBlank { cfg.resolvedBroadcastName() },
-                txtRecords = lastMdnsTxtRecords,
-                boundPort = coreBridge.boundTcpPort,
-            )
-        } else {
+        if (!qsdStarted) {
             Log.e(TAG, "QuickScreen Direct failed to bind any port near ${cfg.system.controlPort}")
         }
 
@@ -430,6 +442,14 @@ class QuickScreenForegroundService : Service() {
             maxWallpaperHeight = displayH,
         )
 
+        if (qsdStarted) {
+            reRegisterNsdService(
+                broadcastName = lastMdnsBroadcastName.ifBlank { cfg.resolvedBroadcastName() },
+                txtRecords = lastMdnsTxtRecords,
+                boundPort = coreBridge.boundTcpPort,
+            )
+        }
+
         displayManager = getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
         val listener = object : DisplayManager.DisplayListener {
             override fun onDisplayAdded(displayId: Int) {
@@ -449,6 +469,16 @@ class QuickScreenForegroundService : Service() {
             Log.w(TAG, "Failed to register DisplayListener: ${e.message}")
         }
 
+        // Recover when a sender vanishes without closing RTSP or sending TEARDOWN.
+        serviceScope.launch {
+            coordinator.state.collectLatest { session ->
+                if (session.state != CastState.CASTING_AP_AUDIO) return@collectLatest
+                while (true) {
+                    delay(1_000L)
+                    uxPlayBridge.expireIdleAudio(System.nanoTime())
+                }
+            }
+        }
         observeForegroundActivation()
         ActiveRuntime.attach(this)
     }
@@ -743,21 +773,24 @@ class QuickScreenForegroundService : Service() {
         throw IllegalStateException("Failed to bind WebAdminServer", lastError)
     }
 
+    @Synchronized
     private fun reRegisterNsdService(
         broadcastName: String,
         txtRecords: Map<String, String>,
         boundPort: Int,
+        attempt: Int = 0,
     ) {
         val mgr = nsdManager ?: return
-        if (boundPort <= 0) return
+        if (boundPort <= 0 || !::webServer.isInitialized) return
         unregisterNsdLocked()
         val info = NsdServiceInfo().apply {
-            serviceName = broadcastName
+            serviceName = directMdnsInstanceName(broadcastName)
             serviceType = "_quickscreen._tcp."
             port = boundPort
             for ((k, v) in txtRecords) {
                 setAttribute(k, v)
             }
+            setAttribute("web_port", webServer.actualPort.toString())
             coreBridge.certSha256?.takeIf { it.isNotBlank() }?.let { setAttribute("cert", it) }
         }
         val listener = object : NsdManager.RegistrationListener {
@@ -767,6 +800,16 @@ class QuickScreenForegroundService : Service() {
 
             override fun onRegistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
                 Log.w(TAG, "Direct mDNS register failed: $errorCode")
+                if (attempt >= 5) return
+                val failed = this
+                serviceScope.launch {
+                    delay(1000L shl attempt)
+                    synchronized(this@QuickScreenForegroundService) {
+                        if (registrationListener === failed) {
+                            reRegisterNsdService(broadcastName, txtRecords, boundPort, attempt + 1)
+                        }
+                    }
+                }
             }
 
             override fun onServiceUnregistered(serviceInfo: NsdServiceInfo) = Unit
@@ -774,8 +817,10 @@ class QuickScreenForegroundService : Service() {
         }
         registrationListener = listener
         runCatching { mgr.registerService(info, NsdManager.PROTOCOL_DNS_SD, listener) }
+            .onFailure { listener.onRegistrationFailed(info, NsdManager.FAILURE_INTERNAL_ERROR) }
     }
 
+    @Synchronized
     private fun unregisterNsdLocked() {
         val listener = registrationListener ?: return
         registrationListener = null

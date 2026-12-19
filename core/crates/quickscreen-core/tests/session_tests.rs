@@ -1263,12 +1263,8 @@ async fn dynamic_supported_codecs_negotiation_and_fallback_respect_live_policy()
     client_avc_only.bye("done").await.unwrap();
 
     // 5. Updating policy (PIN/preemption) preserves supported_codecs
-    server
-        .set_supported_codecs(vec!["h264".into()])
-        .await;
-    server
-        .update_policy(None, PreemptionPolicy::LastWins)
-        .await;
+    server.set_supported_codecs(vec!["h264".into()]).await;
+    server.update_policy(None, PreemptionPolicy::LastWins).await;
     let client_after_policy = SenderClient::connect(
         addr,
         SenderConfig {

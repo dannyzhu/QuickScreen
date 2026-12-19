@@ -2,6 +2,7 @@ import Foundation
 import Observation
 
 public struct BootstrapProbeMetadata: Sendable, Equatable, Decodable {
+    public let web_port: UInt16?
     public let device_id: String?
     public let room_name: String?
     public let max_res: String?
@@ -9,16 +10,22 @@ public struct BootstrapProbeMetadata: Sendable, Equatable, Decodable {
     public let supported_codecs: [String]?
     public let max_wallpaper_width: Int?
     public let max_wallpaper_height: Int?
+    public let cast_state: String?
+    public let app_version: String?
 
     public init(
+        web_port: UInt16? = nil,
         device_id: String? = nil,
         room_name: String? = nil,
         max_res: String? = nil,
         codec_caps: String? = nil,
         supported_codecs: [String]? = nil,
         max_wallpaper_width: Int? = nil,
-        max_wallpaper_height: Int? = nil
+        max_wallpaper_height: Int? = nil,
+        cast_state: String? = nil,
+        app_version: String? = nil
     ) {
+        self.web_port = web_port
         self.device_id = device_id
         self.room_name = room_name
         self.max_res = max_res
@@ -26,6 +33,8 @@ public struct BootstrapProbeMetadata: Sendable, Equatable, Decodable {
         self.supported_codecs = supported_codecs
         self.max_wallpaper_width = max_wallpaper_width
         self.max_wallpaper_height = max_wallpaper_height
+        self.cast_state = cast_state
+        self.app_version = app_version
     }
 
     public static func resolveProbedDevice(
@@ -71,6 +80,7 @@ public struct BootstrapProbeMetadata: Sendable, Equatable, Decodable {
             organizationName: endpoint.source == .quickCode ? "快连码直连" : "IP 直连",
             host: endpoint.host,
             port: endpoint.port,
+            webPort: parsed.web_port,
             supportedCodecs: parsedCodecs.isEmpty ? [.h265, .h264] : parsedCodecs,
             maxResolution: maxRes,
             codecCapabilities: trimmedCodecCaps
@@ -82,12 +92,45 @@ public struct BootstrapProbeMetadata: Sendable, Equatable, Decodable {
                 organizationName: probeDevice.organizationName,
                 host: probeDevice.host,
                 port: probeDevice.port,
+                webPort: probeDevice.webPort,
                 supportedCodecs: probeDevice.effectiveSupportedCodecs,
                 maxResolution: probeDevice.maxResolution,
                 codecCapabilities: probeDevice.codecCapabilities
             )
         }
         return probeDevice
+    }
+
+    public static func resolveProbedFavoriteDevice(
+        from parsed: BootstrapProbeMetadata,
+        record: FavoriteDeviceRecord
+    ) -> DiscoveredDevice {
+        let endpoint = ResolvedEndpoint(host: record.host, port: record.port, source: .directAddress)
+        let base = resolveProbedDevice(from: parsed, endpoint: endpoint)
+        let trimmedID = parsed.device_id?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let trimmedRoom = parsed.room_name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let trimmedCastState = parsed.cast_state?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedAppVersion = parsed.app_version?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+        let resolvedID = trimmedID.isEmpty ? record.id : trimmedID
+        let resolvedRoom = trimmedRoom.isEmpty ? (record.roomName.isEmpty ? base.roomName : record.roomName) : trimmedRoom
+        let resolvedOrg = record.organizationName.isEmpty ? "" : record.organizationName
+        let isBusy = (trimmedCastState != nil && !trimmedCastState!.isEmpty && trimmedCastState!.uppercased() != "IDLE")
+        let appVersion = trimmedAppVersion.isEmpty ? "1.0.0" : trimmedAppVersion
+
+        return DiscoveredDevice(
+            id: resolvedID,
+            roomName: resolvedRoom,
+            organizationName: resolvedOrg,
+            host: base.host,
+            port: base.port,
+            webPort: base.webPort ?? record.webPort,
+            supportedCodecs: base.supportedCodecs,
+            maxResolution: base.maxResolution,
+            codecCapabilities: base.codecCapabilities,
+            isBusy: isBusy,
+            appVersion: appVersion
+        )
     }
 }
 
@@ -131,6 +174,10 @@ public final class ConnectIntentCoordinator {
         selectedDeviceID = device.id
         castController.clampPresets(for: device)
         await castController.connect(to: device)
+        if castController.activeTargetDevice?.id == device.id,
+           discovery.resolveLockedDevice(id: device.id) == nil {
+            discovery.upsertUnicastProbedDevice(device)
+        }
     }
 
     public func disconnect() async {

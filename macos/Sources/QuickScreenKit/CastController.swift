@@ -167,6 +167,7 @@ public final class CastController {
     private var activeSession: ActiveCastSession?
     private var activeAudioScope: AudioCaptureScope?
     private var captureGeneration: UInt64 = 0
+    private var switchingGeneration: UInt64?
     private var connectOperationID: UInt64 = 0
     private var activeConnectOwnerID: UInt64?
     private var transportOwnerOpID: UInt64? = nil
@@ -624,6 +625,10 @@ public final class CastController {
         // Strict privacy & atomicity: STOP existing audio and screen capture FIRST before starting the new target.
         captureGeneration &+= 1
         let generation = captureGeneration
+        switchingGeneration = generation
+        defer {
+            if switchingGeneration == generation { switchingGeneration = nil }
+        }
         activeCaptureToken.set(nil)
         primaryAudioGate.set(false)
         fallbackAudioGate.set(false)
@@ -761,7 +766,7 @@ public final class CastController {
                 mode: plan.mode,
                 scope: desiredAudioScope,
                 appName: activeWindow?.appName,
-                audioEnabled: plan.audioEnabled,
+                audioEnabled: audioToTVEnabled,
                 opID: opID,
                 generation: generation
             )
@@ -912,7 +917,10 @@ public final class CastController {
 
         do {
             try await transport.sendSetAudio(enabled: true)
-            guard connectOperationID == opID, activeSession != nil, audioToTVEnabled else { return }
+            // During a hot switch the committed session still describes the old source.
+            // The switch applies the latest preference to the new target after capture starts.
+            guard connectOperationID == opID, captureGeneration == generation,
+                  switchingGeneration != generation, activeSession != nil, audioToTVEnabled else { return }
             guard let scope = resolvedAudioScope(for: session) else {
                 audioShareStatus = .videoOnlySilent(reason: "未找到目标应用音频范围")
                 return
@@ -1553,6 +1561,8 @@ public final class CastController {
         case .forceKeyFrameRequested:
             screenCapturer.requestKeyFrame()
         case .bitrateHint(let kbps):
+            guard kbps > 0, activeSession != nil else { return }
+            screenCapturer.updateEncodingQuality(bitrateKbps: kbps, quality: qualityTier.encoderQuality)
             telemetry.bitrateKbps = kbps
         case .rttUpdated(let rttMs):
             telemetry.rttMs = rttMs

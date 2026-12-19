@@ -1,6 +1,6 @@
 # 02. 三端系统架构与核心技术实现方案 (System Architecture)
 
-本文档定义 QuickScreen v1 已落地的总体分层架构、跨平台 Rust 共享协议核心 (`quickscreen-core`) 以及 **Android TV、macOS** 原生端的核心底层实现机制，并保留 **Windows（Phase 2）** 客户端技术方案。
+本文档定义 QuickScreen 已落地的总体分层架构、跨平台 Rust 共享协议核心 (`quickscreen-core`) 以及 **Android TV、macOS、Windows** 三端客户端的核心底层实现机制。
 
 ---
 
@@ -8,7 +8,7 @@
 
 QuickScreen 采用 **「Rust 跨平台协议核心 + 稳定 C-ABI / 原生绑定 + 各端原生系统能力与 UI」** 的混合架构：
 - **协议一致性**：三端共用同一份 Rust 源码实现局域网发现、6 位快连码解析、TLS 1.3 控制信令、低延迟 UDP 音视频分片重组与 TCP 通道交错回退，彻底避免三端协议漂移。
-- **跨语言零漂移桥接**：`quickscreen-core` 对外暴露稳定 C-ABI（`core/include/quickscreen_core.h`）配合线程安全 `HandleRegistry` 句柄注册表——macOS `CoreBridge` 通过 Swift C FFI 调用，Android TV 通过 `quickscreen_core_jni.cpp` NDK JNI 调用，Windows（Phase 2）直接链接 Rust crate。
+- **跨语言零漂移桥接**：`quickscreen-core` 对外暴露稳定 C-ABI（`core/include/quickscreen_core.h`）配合线程安全 `HandleRegistry` 句柄注册表——macOS `CoreBridge` 通过 Swift C FFI 调用，Android TV 通过 `quickscreen_core_jni.cpp` NDK JNI 调用，Windows 客户端直接链接原生 Rust crate（零 FFI 序列化开销）。
 - **平台极致体验**：虚拟显示器、硬件镜像、低延迟硬编/硬解、零驱动进程级音频截获、嵌入式 Ktor Web 控制台与遥控器焦点均采用原生系统 API 实现。
 
 ```mermaid
@@ -17,7 +17,7 @@ flowchart TB
         ios["iOS / iPadOS / 访客 Mac (原生 AirPlay)"]
         dlnaClient["国内视频 App (爱奇艺 / 腾讯视频 / B站 / 优酷 · 原生 DLNA)"]
         mac["macOS 客户端 (Swift 6 + SwiftUI/AppKit)"]
-        win["Windows 客户端 (Phase 2 · Rust + Tauri v2)"]
+        win["Windows 客户端 (MyGo 原生 GPU UI + Rust 引擎)"]
     end
 
     subgraph Core["跨平台共享核心 (quickscreen-core · Rust · MIT/Apache-2.0)"]
@@ -95,7 +95,7 @@ Rust 核心不再使用代码生成式 `UniFFI` Trait，而是以极简纯 C 头
 
 - **macOS (`macos/Sources/CQuickScreenCore` + `CoreBridge`)**：Swift 6 通过 `module.modulemap` 直接导入 `quickscreen_core.h`，由 `QuickScreenCoreFFI` 与 `SwiftCastTransport` 封装异步连接、事件轮询与媒体发送。
 - **Android TV (`android-tv/app/src/main/cpp/quickscreen_core_jni.cpp`)**：NDK C++ JNI 层链接 `libquickscreen_core.so`，将不透明句柄指针转为 `jlong` 交由 Kotlin `QuickScreenCoreBridge` 驱动接收与渲染管线。
-- **Windows（Phase 2）**：原生 Rust 宿主直接调用 `quickscreen_core::{discovery, session, media, tls}`，零 FFI 开销。
+- **Windows (`windows/crates/quickscreen-win-kit` + `quickscreen-win-sys` + `internal/qsengine`)**：原生 Rust 投屏引擎直接链接 `quickscreen_core::{discovery, session, media, tls}` 并作为 MyGo 原生模块（`Qsengine.dll`，零 cgo `purego` 动态加载）向 MyGo 原生 UI 提供服务，无 WebView2 依赖。
 
 ```c
 /* core/include/quickscreen_core.h 核心常量与生命周期接口节选 */
@@ -296,17 +296,36 @@ flowchart LR
 
 ---
 
-## 5. Windows 客户端架构 (`windows/`, Phase 2 · Rust + Tauri v2)
+## 5. Windows 客户端架构 (`windows/`, MyGo 原生 UI + Rust 原生模块)
 
-最低基线 **Windows 10 2004+ / Windows 11**，直接将 `quickscreen-core` 作为原生 Rust crate 链接（无 FFI 序列化损耗），严格复用同一套 **`TCP 9870`（TLS 1.3 控制 + 通道 1 交错媒体回退）**、**`UDP 9871`（低延迟媒体）** 与 16 字节 `0xA1` 媒体分片协议。
+最低基线 **Windows 10 (2004 / Build 19041) 及以上 / Windows 11（64 位 x64）**，采用 **100% 原生 MyGo GPU 界面（无 WebView2、无本地 HTTP 服务）+ Rust 原生模块 (`Qsengine.dll`)** 架构，底层直接将 `quickscreen-core` 作为原生 Rust crate 链接，严格复用同一套 **`TCP 9870`（TLS 1.3 控制 + 通道 1 交错媒体回退）**、**`UDP 9871`（低延迟媒体）** 与 16 字节 `0xA1` 媒体分片协议。
 
-1. **界面层（Tauri v2）**：轻量 WebView2 主窗口 + 原生系统托盘（System Tray Popover），关闭主窗口最小化至托盘；完整支持房间发现、6 位快连码、PIN 校验与 TLS TOFU 指纹钉扎。
-2. **屏幕采集与 GPU 硬编**：
-   - 使用 `Windows.Graphics.Capture`（WGC，支持物理屏、虚拟显示器与单应用窗口采集，兼容性优于旧 DXGI）获取 `ID3D11Texture2D`；
-   - 通过 **Media Foundation Hardware MFT**（自动调度 NVIDIA NVENC / AMD AMF / Intel QuickSync）在 GPU 显存内完成零拷贝低延迟 H.264/HEVC 编码（`CODECAPI_AVLowLatencyMode = true`、`B-Frame = 0`，同样保持独立 `CSD` 与 IDR 分离及无拉伸比例归一化）。
-3. **音频采集与静音守护**：
-   - 使用 `WASAPI Loopback`（以及 Windows 10 20348+ 进程级 Loopback 扩展）采集 48kHz 16-bit Stereo PCM（支持后续协议音频编码扩展）；
-   - 开启电视播放声音时通过 `IAudioEndpointVolume` 记录原静音态并静音物理输出，配合进程退出守护句柄 + Watchdog 确保异常退出时立即恢复本机声音。
-4. **虚拟扩展副屏 (`IddCx` 开源已签名驱动集成与免驱降级)**：
-   - **标准安装包（MSI/NSIS）**：集成成熟开源已签名 `IddCx` 虚拟显示驱动，安装期请求一次 UAC 管理员权限完成注册；运行时通过命名管道 / IOCTL 按需热插拔 1080p60 / 4K60 虚拟副屏，并在 15 秒断网宽限期内保持虚拟屏不掉线。
-   - **免驱动绿色降级**：启动时自动探测驱动状态；未安装驱动时直接开放「镜像屏幕 + 声音转发」，仅在用户选择「扩展副屏」时引导一键提权安装驱动组件。
+### 5.1 分层模块划分 (`windows/` Go MyGo 应用 + Rust 引擎)
+
+- **`windows/crates/quickscreen-win-kit`（跨平台领域逻辑与状态机）**：实现与 macOS 对齐的 `CastController`、`AppCoordinator`、`DeviceDiscoveryRegistry`（mDNS `_quickscreen._tcp.local.` 扫描 + 10 秒离线收藏 `/api/v1/bootstrap` 探测）、`FavoritesStore`、`TrustedDeviceCertStore`（TOFU 证书指纹存储）、`CoreSenderTransport`、`SessionMediaClock` 与 `MediaSendQueue` 背压丢帧策略，可在 macOS/Linux/Windows 宿主机直接运行全量单元测试与协议集成测试。
+- **`windows/crates/quickscreen-win-sys`（Windows 原生系统引擎）**：封装 `Windows.Graphics.Capture`、Media Foundation 硬件编码器、WASAPI 音频捕获与崩溃安全静音守护、`IddCx` 虚拟显示器管道控制与 16:9 硬件镜像、Win32 物理屏/窗口枚举（含缩略图与图标 PNG 导出）及电源/锁屏监听，并提供非 Windows 宿主预览与测试替身（`PlatformSystemBackends::mock_preview`）。
+- **`windows/internal/qsengine`（MyGo Rust 原生模块 `Qsengine.dll`）**：通过 `github.com/egoist/mygo/native`（`purego` 零 cgo）暴露 `Engine` 接口与 `WatchState` 实时状态流，将 `AppCoordinator` 与 `PlatformSystemBackends` 编译为单一动态库随主程序分发。
+- **`windows/main_desktop.go` + `windows/tray_desktop.go` + `windows/internal/app`（MyGo 原生 GPU 界面 `QuickScreen.exe`）**：基于 `github.com/egoist/mygo` 与 `mygo/ui` 原生绘制主窗口（`912×768`，双栏电视发现与投屏控制台、4K/1080p 能力档位自适应、窗口缩略图选择器、6 位快连码/IP 直连、PIN 校验与 TLS 证书变更确认弹窗）与系统托盘 Flyout（`336px`，含每台设备明确「连接」按钮）；支持单实例锁、关闭隐藏至托盘、「纯托盘模式」`SetSkipTaskbar`，并在启动入口最先拦截 `--restore-mute-watchdog <parent_pid>`（早于单实例锁）与自动执行 `RecoverStaleMute()`。
+
+### 5.2 屏幕采集与 GPU 零拷贝硬编
+
+- **采集引擎 (`WinScreenCaptureBackend`)**：基于 `Windows.Graphics.Capture`（WGC）统一支持物理显示器、虚拟副屏与单应用窗口（`HWND`）捕获，原生监听目标窗口关闭事件自动结束会话；所有画面均严格保持原始宽高比并偶数对齐（杜绝拉伸变形或奇数分辨率引发解码异常）。
+- **硬件编码 (`MfVideoEncoder`)**：通过 **Media Foundation Hardware MFT**（自动调度 NVIDIA NVENC / AMD AMF / Intel QuickSync）低延迟编码 HEVC / H.264（`CODECAPI_AVLowLatencyMode = true`、`B-Frame = 0`），并在 `nal_annexb` 中严格执行独立 `CSD`（VPS/SPS/PPS）与 IDR 关键帧分离，支持运行时动态调码率与 `FORCE_IDR` 响应。
+
+### 5.3 隐私进程级音频采集与崩溃安全静音守护
+
+- **全系统音频（`mirror` / `extend`）**：通过 `WASAPI Loopback` 采集 48kHz 16-bit Stereo PCM 推流，并与视频共享 `SessionMediaClock` 单调 PTS。
+- **单应用隐私音频（`app_window`）**：在 Windows 10 20348+ / Windows 11 上启用 `ActivateAudioInterfaceAsync` 进程树回环（`AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS`）仅采集目标应用及其子进程声音；严格遵守隐私不变量——不支持进程级回环时仅降级为画面无声（`VideoOnlySilent`），**绝不回退到全系统音频**。
+- **崩溃安全静音守护 (`WinMuteGuardian` + Watchdog)**：
+  - 系统级静音通过 `IAudioEndpointVolume`、单应用静音通过每进程 `ISimpleAudioVolume` 实现，先记录用户原有静音状态（用户原本已静音时绝不误取消静音）；
+  - 静音前原子写入 `%LOCALAPPDATA%\QuickScreen\mute_guard.json` 并启动无窗口守护子进程 `QuickScreen.exe --restore-mute-watchdog <parent_pid>`（通过 `OpenProcess(PROCESS_SYNCHRONIZE)` + `WaitForSingleObject` 监听主进程退出），叠加常规启动时的 `recover_stale_mute_on_startup()` 双重兜底，确保即使进程崩溃或被任务管理器强杀也能恢复本机声音。
+
+### 5.4 免驱模式与 `IddCx` 虚拟扩展副屏集成
+
+- **免驱即用（默认开箱可用）**：无需任何驱动即可使用「镜像屏幕」（含 `keep_native` 原屏比例与基于 `ChangeDisplaySettingsExW(CDS_FULLSCREEN)` 原生 16:9 零拉伸模式并在断开时自动恢复）与「共享应用窗口」；启动自动探测系统是否已注册 `IddCx` 虚拟显示驱动。
+- **无线扩展副屏（可选 `IddCx` 虚拟显示驱动）**：通过命名管道（`\\.\pipe\QuickScreenVddControl` / `\\.\pipe\MTTVirtualDisplayPipe`）与开源已签名 `IddCx` 虚拟显示驱动通信，支持按需热插拔 `1080p60` / `4K HiDPI` / `4K 2K HiDPI` / `4K60` 副屏并在 15 秒断网宽限期内保持副屏拓扑不掉线；随包提供提权辅助脚本 `vdd/install-vdd.ps1` 与 `vdd/uninstall-vdd.ps1`，在未安装驱动时于 UI 内引导一键安装。
+
+### 5.5 打包分发与构建流水线
+
+- **双形态分发**：`scripts/build-windows.sh` 通过 `go tool mygo build -platform windows/amd64` + `makensis` 同时产出 **NSIS 标准安装包**（`QuickScreen-Windows-<VER>-x64-Setup.exe`，自动写入防火墙放行规则 TCP 9870 / UDP 9871 / mDNS UDP 5353、开始菜单/桌面快捷方式、可选 `IddCx` 驱动安装与干净卸载器）与 **便携免安装绿色包**（`QuickScreen-Windows-<VER>-x64-Portable.zip`，内置 `QuickScreen.exe`、`Qsengine.dll`、`icon.png` 及 `vdd/` 辅助脚本，零 `WebView2Loader.dll` 依赖）。
+- **跨平台构建**：支持在 macOS 上直接通过 Go + `mygo build -platform windows/amd64` + Rust `x86_64-pc-windows-gnu` + `makensis` 一键交叉构建与 PE DLL 依赖校验。

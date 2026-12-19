@@ -15,7 +15,16 @@ public final class DeviceDiscoveryRegistry {
     /// Maps stable Bonjour service identity (`name.type.domain`) to the resolved `DiscoveredDevice.id`
     /// so removals never accidentally delete a different device that happens to share a room name.
     private var serviceKeyToDeviceID: [String: String] = [:]
+    private var unicastProbedDeviceIDs: Set<String> = []
     private var browser: NWBrowser?
+
+    public var unicastProbedIDs: Set<String> {
+        unicastProbedDeviceIDs
+    }
+
+    public func hasActiveBonjourService(forDeviceID deviceID: String) -> Bool {
+        serviceKeyToDeviceID.values.contains(deviceID)
+    }
 
     public init(favorites: FavoritesStore = FavoritesStore()) {
         self.favorites = favorites
@@ -71,6 +80,20 @@ public final class DeviceDiscoveryRegistry {
         upsert(device)
     }
 
+    public func upsertUnicastProbedDevice(_ device: DiscoveredDevice) {
+        unicastProbedDeviceIDs.insert(device.id)
+        upsert(device)
+    }
+
+    public func removeUnicastProbedDevice(deviceID: String) {
+        unicastProbedDeviceIDs.remove(deviceID)
+        let stillReferencedByBonjour = serviceKeyToDeviceID.values.contains(deviceID)
+        if !stillReferencedByBonjour && !favorites.isManualDevice(deviceID: deviceID) {
+            deviceMap.removeValue(forKey: deviceID)
+            rebuildSortedList()
+        }
+    }
+
     public func removeBonjourService(serviceKey: String) {
         guard let deviceID = serviceKeyToDeviceID.removeValue(forKey: serviceKey) else {
             return
@@ -78,6 +101,9 @@ public final class DeviceDiscoveryRegistry {
         // Only remove the device if no other active Bonjour service key still points to it
         let stillReferenced = serviceKeyToDeviceID.values.contains(deviceID)
         if !stillReferenced {
+            if unicastProbedDeviceIDs.contains(deviceID) {
+                return
+            }
             if favorites.isManualDevice(deviceID: deviceID) {
                 if let manualRecord = favorites.record(forDeviceID: deviceID) {
                     deviceMap[deviceID] = manualRecord.toDiscoveredDevice()
@@ -92,6 +118,7 @@ public final class DeviceDiscoveryRegistry {
     public func remove(deviceID: String) {
         deviceMap.removeValue(forKey: deviceID)
         serviceKeyToDeviceID = serviceKeyToDeviceID.filter { $0.value != deviceID }
+        unicastProbedDeviceIDs.remove(deviceID)
         favorites.removeManualDevice(deviceID: deviceID)
         rebuildSortedList()
     }
@@ -146,7 +173,8 @@ public final class DeviceDiscoveryRegistry {
                         removeBonjourService(serviceKey: key)
                     } else if case let .bonjour(record) = result.metadata,
                               let txtID = record.dictionary["id"], !txtID.isEmpty,
-                              !favorites.isManualDevice(deviceID: txtID) {
+                              !favorites.isManualDevice(deviceID: txtID),
+                              !unicastProbedDeviceIDs.contains(txtID) {
                         remove(deviceID: txtID)
                     }
                 }

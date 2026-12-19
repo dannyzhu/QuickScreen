@@ -13,6 +13,7 @@ final class DiscoveryAndFavoritesTests: XCTestCase {
             "max_res": "3840x2160@60",
             "pin": "1",
             "busy": "0",
+            "web_port": "9981",
             "preempt": "last",
             "ver": "1.0.0"
         ]
@@ -29,6 +30,7 @@ final class DiscoveryAndFavoritesTests: XCTestCase {
         XCTAssertEqual(device.organizationName, "Wujie Studio")
         XCTAssertEqual(device.host, "192.168.1.88")
         XCTAssertEqual(device.port, 9870)
+        XCTAssertEqual(device.webPort, 9981)
         XCTAssertEqual(device.supportedCodecs, [.h265, .h264])
         XCTAssertEqual(device.maxResolution, "3840x2160@60")
         XCTAssertTrue(device.requiresPin)
@@ -838,4 +840,255 @@ final class DiscoveryAndFavoritesTests: XCTestCase {
         XCTAssertEqual(probedDevice.effectiveSupportedCodecs, [.h264])
         XCTAssertEqual(probedDevice.preferredCodecs(forWidth: 3840, height: 2160), [.h264])
     }
+
+    @MainActor
+    func testUnicastProbedDevicePromotesOfflineFavoriteAndRespectsBonjourReferenceOnRemoval() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("quickscreen-unicast-probe-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let favURL = tempDir.appendingPathComponent("favorites.json")
+        let favorites = FavoritesStore(storageURL: favURL)
+        let registry = DeviceDiscoveryRegistry(favorites: favorites)
+
+        let tv = DiscoveredDevice(
+            id: "qs-27038d20",
+            roomName: "海棠会议室",
+            organizationName: "Wujie Studio",
+            host: "192.168.1.88",
+            port: 9870,
+            maxResolution: "3840x2160@60"
+        )
+        registry.upsert(tv)
+        registry.toggleFavorite(deviceID: tv.id)
+        registry.remove(deviceID: tv.id)
+
+        // Starts offline in offlineFavorites
+        XCTAssertTrue(registry.devices.isEmpty)
+        XCTAssertEqual(registry.offlineFavorites.map(\.id), ["qs-27038d20"])
+        XCTAssertTrue(registry.unicastProbedIDs.isEmpty)
+        XCTAssertFalse(registry.hasActiveBonjourService(forDeviceID: "qs-27038d20"))
+
+        // Unicast probe promotes offline favorite into online devices and empties offlineFavorites
+        registry.upsertUnicastProbedDevice(tv)
+        XCTAssertEqual(registry.devices.map(\.id), ["qs-27038d20"])
+        XCTAssertTrue(registry.offlineFavorites.isEmpty)
+        XCTAssertEqual(registry.unicastProbedIDs, ["qs-27038d20"])
+
+        // When NO active Bonjour service references it, removeUnicastProbedDevice demotes it back to offlineFavorites
+        registry.removeUnicastProbedDevice(deviceID: tv.id)
+        XCTAssertTrue(registry.devices.isEmpty)
+        XCTAssertEqual(registry.offlineFavorites.map(\.id), ["qs-27038d20"])
+        XCTAssertTrue(registry.unicastProbedIDs.isEmpty)
+
+        // When Bonjour IS active, removeUnicastProbedDevice keeps it online
+        registry.upsertUnicastProbedDevice(tv)
+        registry.upsertBonjourDevice(tv, serviceKey: "haitang._quickscreen._tcp.local.@en0")
+        XCTAssertTrue(registry.hasActiveBonjourService(forDeviceID: tv.id))
+        registry.removeUnicastProbedDevice(deviceID: tv.id)
+        XCTAssertTrue(registry.unicastProbedIDs.isEmpty)
+        XCTAssertEqual(registry.devices.map(\.id), ["qs-27038d20"])
+        XCTAssertTrue(registry.offlineFavorites.isEmpty)
+
+        // Once Bonjour also goes away (with unicastProbedIDs empty), device demotes back to offlineFavorites
+        registry.removeBonjourService(serviceKey: "haitang._quickscreen._tcp.local.@en0")
+        XCTAssertFalse(registry.hasActiveBonjourService(forDeviceID: tv.id))
+        XCTAssertTrue(registry.devices.isEmpty)
+        XCTAssertEqual(registry.offlineFavorites.map(\.id), ["qs-27038d20"])
+    }
+
+    func testBootstrapProbeResolveProbedFavoriteDevicePreservesOrgAndMapsCastStateAndVersion() throws {
+        let record = FavoriteDeviceRecord(
+            id: "qs-fav-org",
+            roomName: "紫荆会议室",
+            organizationName: "Wujie Studio",
+            host: "192.168.1.90",
+            port: 9870,
+            maxResolution: "3840x2160@60"
+        )
+
+        // 1. Busy state + explicit version + nil device_id falls back to record.id & preserves organizationName
+        let busyJSON = """
+        {
+          "room_name": "紫荆会议室 Pro",
+          "max_res": "3840x2160@60",
+          "codec_caps": "h265:3840x2160@60,h264:1920x1080@60",
+          "supported_codecs": ["h265", "h264"],
+          "cast_state": "STREAMING",
+          "app_version": "1.2.3"
+        }
+        """
+        let busyParsed = try JSONDecoder().decode(BootstrapProbeMetadata.self, from: Data(busyJSON.utf8))
+        let busyDevice = BootstrapProbeMetadata.resolveProbedFavoriteDevice(from: busyParsed, record: record)
+        XCTAssertEqual(busyDevice.id, "qs-fav-org")
+        XCTAssertEqual(busyDevice.roomName, "紫荆会议室 Pro")
+        XCTAssertEqual(busyDevice.organizationName, "Wujie Studio")
+        XCTAssertEqual(busyDevice.host, "192.168.1.90")
+        XCTAssertEqual(busyDevice.port, 9870)
+        XCTAssertEqual(busyDevice.maxResolution, "3840x2160@60")
+        XCTAssertEqual(busyDevice.codecCapabilities, "h265:3840x2160@60,h264:1920x1080@60")
+        XCTAssertTrue(busyDevice.isBusy)
+        XCTAssertEqual(busyDevice.appVersion, "1.2.3")
+
+        // 2. IDLE state (case-insensitive) + missing app_version -> isBusy == false, appVersion == "1.0.0"
+        let idleParsed = BootstrapProbeMetadata(
+            device_id: "qs-fav-org",
+            room_name: "紫荆会议室",
+            max_res: "1920x1080@60",
+            cast_state: "idle",
+            app_version: nil
+        )
+        let idleDevice = BootstrapProbeMetadata.resolveProbedFavoriteDevice(from: idleParsed, record: record)
+        XCTAssertEqual(idleDevice.organizationName, "Wujie Studio")
+        XCTAssertFalse(idleDevice.isBusy)
+        XCTAssertEqual(idleDevice.appVersion, "1.0.0")
+
+        // 3. nil cast_state -> isBusy == false
+        let nilStateParsed = BootstrapProbeMetadata(
+            device_id: "qs-fav-org",
+            room_name: "紫荆会议室",
+            max_res: "1920x1080@60"
+        )
+        let nilStateDevice = BootstrapProbeMetadata.resolveProbedFavoriteDevice(from: nilStateParsed, record: record)
+        XCTAssertFalse(nilStateDevice.isBusy)
+    }
+
+    @MainActor
+    func testConnectIntentCoordinatorPromotesReachableOfflineFavoriteOnlyOnSuccessfulConnect() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("quickscreen-coord-promote-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let favorites = FavoritesStore(storageURL: tempDir.appendingPathComponent("favorites.json"))
+        let registry = DeviceDiscoveryRegistry(favorites: favorites)
+        let tv = DiscoveredDevice(
+            id: "qs-offline-retry",
+            roomName: "银杏厅",
+            organizationName: "HQ",
+            host: "192.168.1.99",
+            port: 9870,
+            maxResolution: "1920x1080@60"
+        )
+        registry.upsert(tv)
+        registry.toggleFavorite(deviceID: tv.id)
+        registry.remove(deviceID: tv.id)
+        XCTAssertTrue(registry.devices.isEmpty)
+        XCTAssertEqual(registry.offlineFavorites.map(\.id), ["qs-offline-retry"])
+
+        let transport = StubFavoriteConnectTransport()
+        let certStore = TrustedDeviceCertStore(storageURL: tempDir.appendingPathComponent("certs.json"))
+        let controller = CastController(
+            virtualDisplay: StubFavoriteVirtualDisplay(),
+            screenCapturer: StubFavoriteScreenCapturer(),
+            audioCapturer: StubFavoriteAudioCapturer(),
+            transport: transport,
+            certStore: certStore,
+            physicalDisplaysProvider: {
+                [PhysicalDisplayInfo(id: 1, name: "Built-in", width: 1920, height: 1080, isMain: true)]
+            },
+            shareableWindowsProvider: { [] }
+        )
+        controller.selectedMode = .mirror
+        controller.audioToTVEnabled = false
+
+        let coordinator = ConnectIntentCoordinator(
+            discovery: registry,
+            castController: controller,
+            probeBootstrap: { _ in nil }
+        )
+
+        // 1. Failing connect falls back to .idle -> MUST NOT promote offline favorite into devices
+        transport.shouldFailConnect = true
+        await coordinator.connect(to: tv)
+        XCTAssertEqual(controller.state, .idle)
+        XCTAssertTrue(registry.devices.isEmpty)
+        XCTAssertEqual(registry.offlineFavorites.map(\.id), ["qs-offline-retry"])
+        XCTAssertTrue(registry.unicastProbedIDs.isEmpty)
+
+        // 2. Reachable connect reaches .streaming -> promotes offline favorite into discovery.devices
+        transport.shouldFailConnect = false
+        await coordinator.connect(to: tv)
+        if case .streaming(let session) = controller.state {
+            XCTAssertEqual(session.device.id, "qs-offline-retry")
+        } else {
+            XCTFail("Expected .streaming state, got \(controller.state)")
+        }
+        XCTAssertEqual(registry.devices.map(\.id), ["qs-offline-retry"])
+        XCTAssertTrue(registry.offlineFavorites.isEmpty)
+        XCTAssertEqual(registry.unicastProbedIDs, ["qs-offline-retry"])
+
+        await coordinator.disconnect()
+    }
+}
+
+private final class StubFavoriteVirtualDisplay: VirtualDisplayManaging, @unchecked Sendable {
+    var activeDisplay: VirtualDisplayHandle?
+    func createDisplay(forDeviceID deviceID: String, name: String, preset: VirtualDisplayPreset) throws -> VirtualDisplayHandle {
+        let handle = VirtualDisplayHandle(displayID: 9101, serialNumber: 1, deviceID: deviceID, preset: preset)
+        activeDisplay = handle
+        return handle
+    }
+    func updatePreset(_ preset: VirtualDisplayPreset) throws {}
+    func destroyDisplay() { activeDisplay = nil }
+}
+
+private final class StubFavoriteScreenCapturer: ScreenCapturing, @unchecked Sendable {
+    func startCapture(
+        target: CaptureTarget,
+        width: Int,
+        height: Int,
+        fps: Int,
+        codec: VideoCodec,
+        onFrame: @escaping @Sendable (EncodedVideoFrame) -> Void,
+        onFallbackAudioPacket: (@Sendable (EncodedAudioPacket) -> Void)?
+    ) async throws {}
+    func requestKeyFrame() {}
+    func stopCapture() async {}
+}
+
+private final class StubFavoriteAudioCapturer: AudioCapturing, @unchecked Sendable {
+    func startCapture(
+        scope: AudioCaptureScope,
+        muteLocalOutput: Bool,
+        onAudioPacket: @escaping @Sendable (EncodedAudioPacket) -> Void
+    ) async throws {}
+    func updateMuteLocalOutput(_ muted: Bool) throws {}
+    func stopCapture() {}
+}
+
+private final class StubFavoriteConnectTransport: CastTransporting, @unchecked Sendable {
+    var shouldFailConnect = false
+
+    func connect(
+        device: DiscoveredDevice,
+        request: CastHandshakeRequest,
+        eventHandler: @escaping @Sendable (TransportEvent) -> Void
+    ) async throws -> HandshakeOutcome {
+        if shouldFailConnect {
+            throw TransportError.connectionFailed("unreachable")
+        }
+        return .welcome(SessionWelcome(
+            sessionID: "sess-fav-1",
+            sessionToken: "tok-fav-1",
+            selectedCodec: .h264,
+            udpMediaPort: 9871,
+            initialBitrateKbps: 16_000
+        ))
+    }
+
+    func submitPin(_ pin: String) async throws -> SessionWelcome {
+        throw TransportError.invalidPin
+    }
+
+    func resumeSession(device: DiscoveredDevice, sessionID: String, sessionToken: String) async throws -> SessionResumeOK {
+        SessionResumeOK(udpMediaPort: 9871)
+    }
+
+    func sendSwitchMode(mode: CastMode, width: Int, height: Int, fps: Int) async throws {}
+    func sendSetAudio(enabled: Bool) async throws {}
+    func sendVideoFrame(_ frame: EncodedVideoFrame) async {}
+    func sendAudioPacket(_ packet: EncodedAudioPacket) async {}
+    func disconnect(reason: DisconnectReason) async {}
 }

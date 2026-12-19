@@ -1,3 +1,4 @@
+import AVFAudio
 import AudioToolbox
 import CoreAudio
 import Foundation
@@ -89,6 +90,52 @@ private final class ActiveTapCleanupRegistry: @unchecked Sendable {
     }
 }
 
+/// One converter per tap, confined to its serial IO queue. Keep SRC state across packets.
+final class TapPCMConverter: @unchecked Sendable {
+    private let source: AVAudioFormat
+    private let destination: AVAudioFormat
+    private let converter: AVAudioConverter
+
+    init?(format: AVAudioFormat) {
+        guard format.sampleRate > 0, format.channelCount > 0,
+              let output = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 48_000,
+                                         channels: 2, interleaved: true),
+              let converter = AVAudioConverter(from: format, to: output) else { return nil }
+        source = format
+        destination = output
+        self.converter = converter
+        converter.primeMethod = .none
+    }
+
+    func convert(_ buffers: UnsafePointer<AudioBufferList>) -> Data? {
+        let list = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: buffers))
+        let stride = source.streamDescription.pointee.mBytesPerFrame
+        guard stride > 0, let first = list.first, first.mDataByteSize > 0,
+              list.count == (source.isInterleaved ? 1 : Int(source.channelCount)),
+              list.allSatisfy({ $0.mData != nil && $0.mDataByteSize == first.mDataByteSize }),
+              let input = AVAudioPCMBuffer(pcmFormat: source, bufferListNoCopy: buffers) else { return nil }
+        let frames = first.mDataByteSize / stride
+        guard frames > 0, frames <= input.frameCapacity else { return nil }
+        input.frameLength = frames
+        let capacity = AVAudioFrameCount(ceil(Double(frames) * 48_000 / source.sampleRate)) + 32
+        guard let output = AVAudioPCMBuffer(pcmFormat: destination, frameCapacity: capacity) else { return nil }
+        var supplied = false
+        var error: NSError?
+        let status = converter.convert(to: output, error: &error) { _, state in
+            if supplied {
+                state.pointee = .noDataNow
+                return nil
+            }
+            supplied = true
+            state.pointee = .haveData
+            return input
+        }
+        guard status != .error, output.frameLength > 0,
+              let bytes = output.audioBufferList.pointee.mBuffers.mData else { return nil }
+        return Data(bytes: bytes, count: Int(output.frameLength) * 4)
+    }
+}
+
 /// Real macOS 14.2+ CoreAudio `CATapDescription` + `AudioHardwareCreateProcessTap`
 /// + private Aggregate Device IOProc backend.
 public final class CoreAudioProcessTapBackend: AudioTapBackend, @unchecked Sendable {
@@ -172,26 +219,29 @@ public final class CoreAudioProcessTapBackend: AudioTapBackend, @unchecked Senda
             throw SystemAudioTapError.aggregateDeviceCreationFailed(aggStatus)
         }
 
+        var address = AudioObjectPropertyAddress(mSelector: kAudioTapPropertyFormat,
+                                                 mScope: kAudioObjectPropertyScopeGlobal,
+                                                 mElement: kAudioObjectPropertyElementMain)
+        var format = AudioStreamBasicDescription()
+        var size = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+        let formatStatus = AudioObjectGetPropertyData(createdTapID, &address, 0, nil, &size, &format)
+        guard formatStatus == noErr, let source = AVAudioFormat(streamDescription: &format),
+              let pcmConverter = TapPCMConverter(format: source) else {
+            AudioHardwareDestroyAggregateDevice(createdAggregateID)
+            AudioHardwareDestroyProcessTap(createdTapID)
+            throw SystemAudioTapError.ioProcSetupFailed(formatStatus == noErr ? kAudioFormatUnsupportedDataFormatError : formatStatus)
+        }
+
         let sharedClock = self.sessionClock
         var createdIOProcID: AudioDeviceIOProcID?
         let ioStatus = AudioDeviceCreateIOProcIDWithBlock(&createdIOProcID, createdAggregateID, ioQueue) { _, inInputData, _, _, _ in
-            let bufferList = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: inInputData))
-            guard let firstBuffer = bufferList.first,
-                  let dataPtr = firstBuffer.mData,
-                  firstBuffer.mDataByteSize > 0 else {
-                return
-            }
-
-            let floatCount = Int(firstBuffer.mDataByteSize) / MemoryLayout<Float>.size
-            let floatPtr = dataPtr.assumingMemoryBound(to: Float.self)
-            let samples = Array(UnsafeBufferPointer(start: floatPtr, count: floatCount))
-            let pcm16 = SystemAudioTapEngine.convertFloat32ToInt16PCM(samples: samples)
+            guard let pcm16 = pcmConverter.convert(inInputData) else { return }
             let ptsMs = sharedClock.ptsMilliseconds()
 
             onPacket(EncodedAudioPacket(
                 ptsMs: ptsMs,
                 sampleRate: 48_000,
-                channels: Int(max(1, firstBuffer.mNumberChannels)),
+                channels: 2,
                 payload: pcm16
             ))
         }

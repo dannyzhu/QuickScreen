@@ -8,8 +8,6 @@ DIST_DIR="$ROOT_DIR/dist"
 
 BUMP_SCRIPT="$ROOT_DIR/scripts/bump-version.sh"
 
-EXPLICIT_VERSION="${VERSION:-}"
-NO_BUMP="${QUICKSCREEN_NO_BUMP:-0}"
 SIGN_IDENTITY="${SIGN_IDENTITY:-Apple Development: huazhi zhu (5GSZFRQNJ7)}"
 REGEN_ICON=0
 OPEN_AFTER_BUILD=0
@@ -21,29 +19,20 @@ Usage: $0 [options]
 Build a fast, locally runnable arm64 macOS Debug QuickScreen.app (with debug
 symbols and get-task-allow entitlement) and package dist/debug/QuickScreen-macOS-<VERSION>-debug.dmg.
 
+Each build increments VERSION once (PATCH+1, rollover after 99).
+
 Options:
-  --version <ver>     Explicit version string (sets VERSION instead of auto-bumping)
-  --no-bump           Reuse current VERSION without auto-incrementing (or set QUICKSCREEN_NO_BUMP=1)
   --regen-icon        Force regeneration of macos/Resources/QuickScreenIcon.icns
   --open              Launch dist/debug/QuickScreen.app after building and verifying
   -h, --help          Show this help
 
 Environment variables:
   SIGN_IDENTITY       Code signing identity (default: "${SIGN_IDENTITY}"; falls back to ad-hoc "-")
-  QUICKSCREEN_NO_BUMP Set to 1 to reuse current VERSION without incrementing
 EOF
 }
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --version)
-      EXPLICIT_VERSION="$2"
-      shift 2
-      ;;
-    --no-bump)
-      NO_BUMP=1
-      shift
-      ;;
     --regen-icon)
       REGEN_ICON=1
       shift
@@ -93,13 +82,7 @@ CORE_ARCHS="$(lipo -archs "$CORE_LIB")"
 echo "Reusing $CORE_LIB (archs: $CORE_ARCHS)"
 [[ "$CORE_ARCHS" == *"arm64"* ]] || fail "libquickscreen_core.a does not contain arm64 slice: $CORE_ARCHS"
 
-if [[ -n "$EXPLICIT_VERSION" ]]; then
-  VERSION="$("$BUMP_SCRIPT" --set "$EXPLICIT_VERSION")"
-elif [[ "$NO_BUMP" == "1" ]]; then
-  VERSION="$("$BUMP_SCRIPT" --current)"
-else
-  VERSION="$("$BUMP_SCRIPT")"
-fi
+VERSION="$("$BUMP_SCRIPT")"
 log "Build version: ${VERSION}"
 
 ICON_PATH="$MACOS_DIR/Resources/QuickScreenIcon.icns"

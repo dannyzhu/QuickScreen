@@ -6,6 +6,7 @@ public struct FavoriteDeviceRecord: Sendable, Equatable, Identifiable, Hashable,
     public var organizationName: String
     public var host: String
     public var port: UInt16
+    public var webPort: UInt16?
     public var maxResolution: String
     public var codecCapabilities: String
     public var lastSeenAt: Date
@@ -16,6 +17,7 @@ public struct FavoriteDeviceRecord: Sendable, Equatable, Identifiable, Hashable,
         case organizationName
         case host
         case port
+        case webPort
         case maxResolution
         case codecCapabilities
         case lastSeenAt
@@ -27,6 +29,7 @@ public struct FavoriteDeviceRecord: Sendable, Equatable, Identifiable, Hashable,
         organizationName: String = "",
         host: String,
         port: UInt16 = QuickScreenDefaults.controlPort,
+        webPort: UInt16? = nil,
         maxResolution: String = "1920x1080@60",
         codecCapabilities: String = "",
         lastSeenAt: Date = Date()
@@ -36,6 +39,7 @@ public struct FavoriteDeviceRecord: Sendable, Equatable, Identifiable, Hashable,
         self.organizationName = organizationName
         self.host = host
         self.port = port
+        self.webPort = webPort
         self.maxResolution = maxResolution
         self.codecCapabilities = codecCapabilities
         self.lastSeenAt = lastSeenAt
@@ -48,6 +52,7 @@ public struct FavoriteDeviceRecord: Sendable, Equatable, Identifiable, Hashable,
         self.organizationName = try container.decodeIfPresent(String.self, forKey: .organizationName) ?? ""
         self.host = try container.decode(String.self, forKey: .host)
         self.port = try container.decode(UInt16.self, forKey: .port)
+        self.webPort = try container.decodeIfPresent(UInt16.self, forKey: .webPort)
         self.maxResolution = try container.decodeIfPresent(String.self, forKey: .maxResolution) ?? "1920x1080@60"
         self.codecCapabilities = try container.decodeIfPresent(String.self, forKey: .codecCapabilities) ?? ""
         self.lastSeenAt = try container.decodeIfPresent(Date.self, forKey: .lastSeenAt) ?? Date()
@@ -64,6 +69,7 @@ public struct FavoriteDeviceRecord: Sendable, Equatable, Identifiable, Hashable,
             organizationName: organizationName,
             host: host,
             port: port,
+            webPort: webPort,
             maxResolution: maxResolution,
             codecCapabilities: codecCapabilities
         )
@@ -138,6 +144,7 @@ public final class FavoritesStore: @unchecked Sendable {
                 organizationName: device.organizationName,
                 host: device.host,
                 port: device.port,
+                webPort: device.webPort,
                 maxResolution: device.maxResolution,
                 codecCapabilities: device.codecCapabilities,
                 lastSeenAt: Date()
@@ -173,6 +180,7 @@ public final class FavoritesStore: @unchecked Sendable {
                 organizationName: device.organizationName,
                 host: device.host,
                 port: device.port,
+                webPort: device.webPort,
                 maxResolution: device.maxResolution,
                 codecCapabilities: device.codecCapabilities,
                 lastSeenAt: Date()
@@ -203,6 +211,7 @@ public final class FavoritesStore: @unchecked Sendable {
                         organizationName: device.organizationName,
                         host: device.host,
                         port: device.port,
+                        webPort: device.webPort,
                         maxResolution: device.maxResolution,
                         codecCapabilities: device.codecCapabilities,
                         lastSeenAt: Date()

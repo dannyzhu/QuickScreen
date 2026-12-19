@@ -41,6 +41,7 @@ typedef struct dnssd_s {
     int hw_addr_len;
 
     char *pk;
+    char pairing_id[37]; /* per-receiver UUID shared by DNS-SD and RTSP /info */
 
     uint32_t features1;
     uint32_t features2;

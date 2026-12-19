@@ -10,8 +10,99 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.nio.ByteBuffer
+import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.abs
+
+data class SurfaceDecoderStats(
+    val decoderName: String? = null,
+    val isHardware: Boolean = true,
+    val mimeType: String = MediaFormat.MIMETYPE_VIDEO_HEVC,
+    val outputWidth: Int = 0,
+    val outputHeight: Int = 0,
+    val inputFrames: Long = 0L,
+    val renderedFrames: Long = 0L,
+    val droppedFrames: Long = 0L,
+    val keyFrames: Long = 0L,
+    val pliRequests: Long = 0L,
+    val inputBytes: Long = 0L,
+    val avgDecodeMs: Double = 0.0,
+    val lastDecodeMs: Double = 0.0,
+    val frameIntervalJitterMs: Double = 0.0,
+)
+
+internal class DecodeLatencyTracker(private val capacity: Int = 64) {
+    private val ptsRing = LongArray(capacity) { Long.MIN_VALUE }
+    private val nanoRing = LongArray(capacity)
+    private var writeCursor = 0
+    private var lastArrivalNs = 0L
+    private var avgIntervalMs = 0.0
+    var frameIntervalJitterMs: Double = 0.0
+        private set
+    var avgDecodeMs: Double = 0.0
+        private set
+    var lastDecodeMs: Double = 0.0
+        private set
+
+    @Synchronized
+    fun recordEnqueue(ptsUs: Long, nowNs: Long = System.nanoTime()) {
+        if (lastArrivalNs > 0L && nowNs > lastArrivalNs) {
+            val intervalMs = (nowNs - lastArrivalNs) / 1_000_000.0
+            if (intervalMs in 1.0..500.0) {
+                if (avgIntervalMs <= 0.0) {
+                    avgIntervalMs = intervalMs
+                } else {
+                    val delta = abs(intervalMs - avgIntervalMs)
+                    frameIntervalJitterMs = if (frameIntervalJitterMs <= 0.0) {
+                        delta
+                    } else {
+                        frameIntervalJitterMs * 0.85 + delta * 0.15
+                    }
+                    avgIntervalMs = avgIntervalMs * 0.9 + intervalMs * 0.1
+                }
+            }
+        }
+        lastArrivalNs = nowNs
+        ptsRing[writeCursor] = ptsUs
+        nanoRing[writeCursor] = nowNs
+        writeCursor = (writeCursor + 1) % capacity
+    }
+
+    @Synchronized
+    fun recordDequeue(ptsUs: Long, nowNs: Long = System.nanoTime()): Double? {
+        for (offset in 1..capacity) {
+            val idx = (writeCursor - offset + capacity) % capacity
+            if (ptsRing[idx] == ptsUs) {
+                val startNs = nanoRing[idx]
+                ptsRing[idx] = Long.MIN_VALUE
+                if (nowNs >= startNs) {
+                    val ms = (nowNs - startNs) / 1_000_000.0
+                    if (ms in 0.0..2_000.0) {
+                        lastDecodeMs = ms
+                        avgDecodeMs = if (avgDecodeMs <= 0.0) ms else (avgDecodeMs * 0.85 + ms * 0.15)
+                        return ms
+                    }
+                }
+                break
+            }
+        }
+        return null
+    }
+
+    @Synchronized
+    fun reset() {
+        ptsRing.fill(Long.MIN_VALUE)
+        nanoRing.fill(0L)
+        writeCursor = 0
+        lastArrivalNs = 0L
+        avgIntervalMs = 0.0
+        frameIntervalJitterMs = 0.0
+        avgDecodeMs = 0.0
+        lastDecodeMs = 0.0
+    }
+}
 
 internal fun resolveOutputDimensions(
     width: Int,
@@ -99,9 +190,27 @@ internal interface DecoderCodec {
     fun releaseOutputBuffer(index: Int, render: Boolean)
     fun releaseOutputBufferAtTime(index: Int, renderTimestampNs: Long) = releaseOutputBuffer(index, true)
     val outputFormat: MediaFormat
+    val codecName: String? get() = null
+    val isHardwareAccelerated: Boolean get() = true
 }
 
 private class MediaCodecAdapter(private val mediaCodec: MediaCodec) : DecoderCodec {
+    override val codecName: String?
+        get() = runCatching { mediaCodec.name }.getOrNull()
+
+    override val isHardwareAccelerated: Boolean
+        get() {
+            val info = runCatching { mediaCodec.codecInfo }.getOrNull()
+            if (info != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                return !info.isSoftwareOnly
+            }
+            val lower = (codecName ?: "").lowercase(Locale.US)
+            return !(
+                lower.startsWith("omx.google.") ||
+                    lower.startsWith("c2.android.") ||
+                    lower.contains(".sw.")
+                )
+        }
     override fun querySpec(mimeType: String): VideoCodecSpec {
         return runCatching {
             val caps = mediaCodec.codecInfo?.getCapabilitiesForType(mimeType)
@@ -232,12 +341,57 @@ class LowLatencySurfaceDecoder(
     private val _hasRenderedFirstFrame = MutableStateFlow(false)
     val hasRenderedFirstFrameFlow: StateFlow<Boolean> = _hasRenderedFirstFrame.asStateFlow()
 
+    private val inputFramesCounter = AtomicLong(0L)
+    private val renderedFramesCounter = AtomicLong(0L)
+    private val droppedFramesCounter = AtomicLong(0L)
+    private val keyFramesCounter = AtomicLong(0L)
+    private val pliRequestsCounter = AtomicLong(0L)
+    private val inputBytesCounter = AtomicLong(0L)
+    private val latencyTracker = DecodeLatencyTracker()
+
+    @Volatile
+    private var activeCodecName: String? = null
+
+    @Volatile
+    private var activeCodecIsHardware: Boolean = true
+
     @Volatile
     var lastRenderedVideoPtsMs: Long = 0L
         private set
 
     val hasRenderedFirstFrame: Boolean
         get() = _hasRenderedFirstFrame.value
+
+    fun snapshotStats(): SurfaceDecoderStats {
+        val (w, h) = _videoSize.value
+        val mime = synchronized(lock) { currentMime }
+        return SurfaceDecoderStats(
+            decoderName = activeCodecName,
+            isHardware = activeCodecIsHardware,
+            mimeType = mime,
+            outputWidth = w,
+            outputHeight = h,
+            inputFrames = inputFramesCounter.get(),
+            renderedFrames = renderedFramesCounter.get(),
+            droppedFrames = droppedFramesCounter.get(),
+            keyFrames = keyFramesCounter.get(),
+            pliRequests = pliRequestsCounter.get(),
+            inputBytes = inputBytesCounter.get(),
+            avgDecodeMs = latencyTracker.avgDecodeMs,
+            lastDecodeMs = latencyTracker.lastDecodeMs,
+            frameIntervalJitterMs = latencyTracker.frameIntervalJitterMs,
+        )
+    }
+
+    private fun resetSessionStats() {
+        inputFramesCounter.set(0L)
+        renderedFramesCounter.set(0L)
+        droppedFramesCounter.set(0L)
+        keyFramesCounter.set(0L)
+        pliRequestsCounter.set(0L)
+        inputBytesCounter.set(0L)
+        latencyTracker.reset()
+    }
 
     val hasAttachedSurface: Boolean
         get() = synchronized(lock) { currentSurface != null }
@@ -558,6 +712,8 @@ class LowLatencySurfaceDecoder(
                 initialDecoder.start()
             }.exceptionOrNull()
             if (baselineError == null) {
+                activeCodecName = initialDecoder.codecName
+                activeCodecIsHardware = initialDecoder.isHardwareAccelerated
                 Log.i(TAG, "Started MediaCodec directly with baseline format: $mimeType ${alignedW}x${alignedH}")
                 return initialDecoder
             }
@@ -584,6 +740,8 @@ class LowLatencySurfaceDecoder(
             initialDecoder.start()
         }.exceptionOrNull()
         if (firstError == null) {
+            activeCodecName = initialDecoder.codecName
+            activeCodecIsHardware = initialDecoder.isHardwareAccelerated
             return initialDecoder
         }
 
@@ -612,6 +770,8 @@ class LowLatencySurfaceDecoder(
             fallbackDecoder.start()
         }.exceptionOrNull()
         if (secondError == null) {
+            activeCodecName = fallbackDecoder.codecName
+            activeCodecIsHardware = fallbackDecoder.isHardwareAccelerated
             Log.i(TAG, "Recovered MediaCodec with baseline format: $mimeType ${alignedW}x${alignedH}")
             return fallbackDecoder
         }
@@ -734,6 +894,8 @@ class LowLatencySurfaceDecoder(
             val queued = queueBufferLocked(decoder, nalBytes, ptsUs, flags)
             val isCsdFlags = (flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
             if (!queued && !isCsdFlags && running.get()) {
+                droppedFramesCounter.incrementAndGet()
+                pliRequestsCounter.incrementAndGet()
                 Log.w(TAG, "Dropped non-CSD video frame after retries (keyFrame=$isKeyFrame, bytes=${nalBytes.size}); requesting PLI")
                 requestPli = true
                 val timeouts = consecutiveInputTimeouts.incrementAndGet()
@@ -822,6 +984,7 @@ class LowLatencySurfaceDecoder(
         lastReplayableKeyFrame = null
         lastReplayableKeyFramePtsUs = 0L
         lastReplayableKeyFrameMime = null
+        resetSessionStats()
     }
 
     internal fun attachSurfaceForTest(surface: Surface) = synchronized(lock) {
@@ -860,6 +1023,14 @@ class LowLatencySurfaceDecoder(
                     return false
                 }
                 inputBuffer.put(data)
+                if (!isCsd) {
+                    inputFramesCounter.incrementAndGet()
+                    inputBytesCounter.addAndGet(data.size.toLong())
+                    if (isKeyFrame) {
+                        keyFramesCounter.incrementAndGet()
+                    }
+                    latencyTracker.recordEnqueue(ptsUs)
+                }
                 decoder.queueInputBuffer(inputIndex, 0, data.size, ptsUs, flags)
                 consecutiveInputTimeouts.set(0)
                 if (isCsd) {
@@ -900,6 +1071,8 @@ class LowLatencySurfaceDecoder(
                 when {
                     outIndex >= 0 -> {
                         consecutiveInputTimeouts.set(0)
+                        renderedFramesCounter.incrementAndGet()
+                        latencyTracker.recordDequeue(info.presentationTimeUs)
                         lastRenderedVideoPtsMs = info.presentationTimeUs / 1_000L
                         val becameReady = updateFirstFrameLocked(true)
                         decoder.releaseOutputBufferAtTime(outIndex, System.nanoTime())

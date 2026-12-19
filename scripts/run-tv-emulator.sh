@@ -196,10 +196,9 @@ if [[ "$SKIP_INSTALL" -eq 0 ]]; then
   "$ADB_BIN" -s "$SERIAL" install -r "$APK_PATH"
 fi
 
-echo "==> Forwarding host ports tcp:9980 and tcp:9870 -> $SERIAL..."
+echo "==> Exposing emulator ports tcp:9870, tcp:9980, udp:9871 on all Mac interfaces (0.0.0.0) -> $SERIAL..."
 "$ADB_BIN" -s "$SERIAL" forward --remove tcp:8080 >/dev/null 2>&1 || true
-"$ADB_BIN" -s "$SERIAL" forward tcp:9980 tcp:9980 >/dev/null
-"$ADB_BIN" -s "$SERIAL" forward tcp:9870 tcp:9870 >/dev/null
+ADB_BIN="$ADB_BIN" python3 "$SCRIPT_DIR/expose-tv-emulator.py" --serial "$SERIAL" --daemon
 
 echo "==> Launching QuickScreen TV..."
 "$ADB_BIN" -s "$SERIAL" shell am start -n com.quickscreen.tv/.MainActivity
@@ -216,10 +215,10 @@ done
 
 echo ""
 if [[ "$api_ready" -eq 1 ]]; then
-  echo "QuickScreen TV is live on $SERIAL ($AVD_NAME)!"
-  echo "  Web Admin UI : http://127.0.0.1:9980"
+  echo "QuickScreen TV is live on $SERIAL ($AVD_NAME) and exposed on 0.0.0.0!"
+  echo "  Web Admin UI : http://127.0.0.1:9980 (and all host IPs :9980)"
   echo "  Bootstrap API: http://127.0.0.1:9980/api/v1/bootstrap"
-  echo "  Receiver port: 127.0.0.1:9870"
+  echo "  Receiver port: 0.0.0.0:9870 (TCP) / 0.0.0.0:9871 (UDP)"
 else
   echo "WARNING: QuickScreen launched on $SERIAL, but http://127.0.0.1:9980/api/v1/bootstrap did not respond within 15s." >&2
   echo "Inspect logs with: $ADB_BIN -s $SERIAL logcat -d | grep -i quickscreen" >&2

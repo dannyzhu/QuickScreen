@@ -4,7 +4,6 @@ import android.media.MediaFormat
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.util.Log
-import com.quickscreen.tv.coordinator.AudioTrackMetadata
 import com.quickscreen.tv.coordinator.CastSessionCoordinator
 import com.quickscreen.tv.coordinator.CastState
 import com.quickscreen.tv.coordinator.SessionAdmission
@@ -17,7 +16,36 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.longOrNull
 import java.nio.charset.StandardCharsets
+import java.util.Locale
+
+data class AirPlayClientDiagnostics(
+    val clientName: String = "",
+    val clientIp: String = "",
+    val clientModel: String = "",
+    val platformLabel: String = "Apple AirPlay",
+    val rxVideoBytes: Long = 0L,
+    val rxVideoFrames: Long = 0L,
+    val rxAudioBytes: Long = 0L,
+)
+
+internal fun inferApplePlatformLabel(model: String?): String {
+    val clean = model?.trim().orEmpty()
+    if (clean.isEmpty()) return "Apple AirPlay"
+    val lower = clean.lowercase(Locale.US)
+    return when {
+        lower.startsWith("iphone") -> "iOS ($clean)"
+        lower.startsWith("ipad") -> "iPadOS ($clean)"
+        lower.startsWith("mac") || lower.startsWith("imac") -> "macOS ($clean)"
+        lower.startsWith("ipod") -> "iOS ($clean)"
+        else -> "Apple ($clean)"
+    }
+}
 
 data class AirPlayAvailability(
     val nativeLoaded: Boolean = false,
@@ -29,6 +57,12 @@ data class AirPlayAvailability(
     val mdnsPublished: Boolean
         get() = airplayMdnsPublished && raopMdnsPublished
 }
+
+data class PendingHlsTransportState(
+    val sessionId: String,
+    val desiredRate: Float? = null,
+    val scrubPositionMs: Long? = null,
+)
 
 sealed interface HlsRemoteCommand {
     val sessionId: String
@@ -81,11 +115,23 @@ class UxPlayBridge(
 ) {
     private val sessionLock = Any()
     private val mdnsLock = Any()
+    private var latestAudioStreamId = 0L
+    private var retiredAudioStreamId = 0L
+    private var ownedMediaId = 0L
+    private var retiredMediaId = 0L
+    private var lastAudioPacketNanos = 0L
     private val raopAudioDecoder = RaopAudioDecoder(audioSink)
+    private val mdnsRetries = mutableMapOf<String, Runnable>()
+    private val mdnsHandler by lazy { android.os.Handler(android.os.Looper.getMainLooper()) }
     private val registeredListeners = mutableMapOf<String, NsdManager.RegistrationListener>()
 
     @Volatile
     private var ownedSessionId: String? = null
+
+    @Volatile
+    private var ownedSessionMode: CastState? = null
+
+    private var pendingHlsTransport: PendingHlsTransportState? = null
 
     @Volatile
     private var currentVideoMime: String = MediaFormat.MIMETYPE_VIDEO_AVC
@@ -106,6 +152,23 @@ class UxPlayBridge(
     val hlsCommands: SharedFlow<HlsRemoteCommand> = _hlsCommands.asSharedFlow()
 
     private var nativeLoaded = false
+    private val diagJson = Json { ignoreUnknownKeys = true }
+
+    fun getDiagnosticsSnapshot(): AirPlayClientDiagnostics? {
+        if (!nativeLoaded) return null
+        val raw = runCatching { nativeGetDiagnosticsJson() }.getOrNull() ?: return null
+        val obj = runCatching { diagJson.parseToJsonElement(raw).jsonObject }.getOrNull() ?: return null
+        val model = obj["client_model"]?.jsonPrimitive?.contentOrNull.orEmpty()
+        return AirPlayClientDiagnostics(
+            clientName = obj["client_name"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+            clientIp = obj["client_ip"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+            clientModel = model,
+            platformLabel = inferApplePlatformLabel(model),
+            rxVideoBytes = obj["rx_video_bytes"]?.jsonPrimitive?.longOrNull ?: 0L,
+            rxVideoFrames = obj["rx_video_frames"]?.jsonPrimitive?.longOrNull ?: 0L,
+            rxAudioBytes = obj["rx_audio_bytes"]?.jsonPrimitive?.longOrNull ?: 0L,
+        )
+    }
 
     init {
         nativeLoaded = runCatching {
@@ -170,7 +233,14 @@ class UxPlayBridge(
     fun disconnectCurrent(reason: String) {
         val hadOwnedSession = synchronized(sessionLock) {
             val prev = ownedSessionId
+            if (prev != null) {
+                retiredAudioStreamId = latestAudioStreamId
+                retiredMediaId = maxOf(retiredMediaId, ownedMediaId)
+                ownedMediaId = 0
+            }
             ownedSessionId = null
+            ownedSessionMode = null
+            pendingHlsTransport = null
             prev != null
         }
         if (nativeLoaded) {
@@ -185,10 +255,37 @@ class UxPlayBridge(
         }
     }
 
-    fun reportHlsPlayback(isPlaying: Boolean, positionMs: Long, durationMs: Long) {
+    fun consumePendingHlsTransportState(sessionId: String): PendingHlsTransportState? {
+        if (sessionId.isBlank()) return null
+        return synchronized(sessionLock) {
+            val current = pendingHlsTransport
+            if (
+                current == null ||
+                current.sessionId != sessionId ||
+                (current.desiredRate == null && current.scrubPositionMs == null)
+            ) {
+                null
+            } else {
+                pendingHlsTransport = PendingHlsTransportState(sessionId = sessionId)
+                current
+            }
+        }
+    }
+
+    fun reportHlsPlayback(
+        playWhenReady: Boolean,
+        isPlaying: Boolean,
+        isReady: Boolean,
+        isBuffering: Boolean,
+        positionMs: Long,
+        durationMs: Long,
+    ) {
         if (!nativeLoaded) return
         nativeReportHlsPlayback(
+            playWhenReady = playWhenReady,
             isPlaying = isPlaying,
+            isReady = isReady,
+            isBuffering = isBuffering,
             positionSec = (positionMs.coerceAtLeast(0L)) / 1_000.0,
             durationSec = (durationMs.coerceAtLeast(0L)) / 1_000.0,
         )
@@ -197,6 +294,8 @@ class UxPlayBridge(
     fun stop() {
         synchronized(sessionLock) {
             ownedSessionId = null
+            ownedSessionMode = null
+            pendingHlsTransport = null
         }
         lastAdvertisedBroadcastName = null
         if (nativeLoaded) {
@@ -219,6 +318,14 @@ class UxPlayBridge(
             )
     }
 
+    private fun isOwningMirrorSession(): Boolean {
+        val owned = ownedSessionId ?: return false
+        val active = coordinator.state.value
+        return ownedSessionMode == CastState.CASTING_AP_MIRROR &&
+            active.sessionId == owned &&
+            active.state == CastState.CASTING_AP_MIRROR
+    }
+
     private fun updateAvailability(transform: (AirPlayAvailability) -> AirPlayAvailability) {
         val next = transform(_availability.value)
         _availability.value = next
@@ -233,6 +340,12 @@ class UxPlayBridge(
         instanceName: String,
         port: Int,
         txtWire: ByteArray?,
+    ): Boolean {
+        return publishMdns(serviceType, instanceName, port, txtWire, 0)
+    }
+
+    private fun publishMdns(
+        serviceType: String, instanceName: String, port: Int, txtWire: ByteArray?, attempt: Int,
     ): Boolean {
         val mgr = nsdManager ?: run {
             Log.w(TAG, "NsdManager unavailable; cannot advertise $serviceType")
@@ -254,7 +367,24 @@ class UxPlayBridge(
         }
 
         val listener = object : NsdManager.RegistrationListener {
+            private fun current() = synchronized(mdnsLock) { registeredListeners[serviceType] === this }
+
+            fun retry() {
+                if (attempt >= 5) return
+                synchronized(mdnsLock) {
+                    if (!current() || serviceType in mdnsRetries) return
+                    val retry = Runnable {
+                        synchronized(mdnsLock) {
+                            if (current()) publishMdns(serviceType, instanceName, port, txtWire, attempt + 1)
+                        }
+                    }
+                    mdnsRetries[serviceType] = retry
+                    mdnsHandler.postDelayed(retry, 1000L shl attempt)
+                }
+            }
+
             override fun onServiceRegistered(serviceInfo: NsdServiceInfo) {
+                if (!current()) return
                 Log.i(TAG, "AirPlay mDNS published: ${serviceInfo.serviceType} -> '${serviceInfo.serviceName}':$port")
                 updateAvailability { cur ->
                     when {
@@ -266,6 +396,8 @@ class UxPlayBridge(
             }
 
             override fun onRegistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
+                if (!current()) return
+                retry()
                 Log.w(TAG, "AirPlay mDNS registration failed for $serviceType: err=$errorCode")
                 updateAvailability { cur ->
                     when {
@@ -277,6 +409,7 @@ class UxPlayBridge(
             }
 
             override fun onServiceUnregistered(serviceInfo: NsdServiceInfo) {
+                if (!current()) return
                 updateAvailability { cur ->
                     when {
                         serviceType.contains("_airplay") -> cur.copy(airplayMdnsPublished = false)
@@ -297,7 +430,7 @@ class UxPlayBridge(
             true
         }.getOrElse { e ->
             Log.w(TAG, "NsdManager.registerService($serviceType) threw: ${e.message}")
-            synchronized(mdnsLock) { registeredListeners.remove(serviceType) }
+            listener.retry()
             false
         }
     }
@@ -308,7 +441,10 @@ class UxPlayBridge(
     }
 
     private fun unregisterMdnsType(serviceType: String) {
-        val listener = synchronized(mdnsLock) { registeredListeners.remove(serviceType) } ?: return
+        val listener = synchronized(mdnsLock) {
+            mdnsRetries.remove(serviceType)?.let { mdnsHandler.removeCallbacks(it) }
+            registeredListeners.remove(serviceType)
+        } ?: return
         runCatching { nsdManager?.unregisterService(listener) }
         updateAvailability { cur ->
             when {
@@ -323,6 +459,8 @@ class UxPlayBridge(
         val listeners = synchronized(mdnsLock) {
             val copy = registeredListeners.values.toList()
             registeredListeners.clear()
+            mdnsRetries.values.forEach { mdnsHandler.removeCallbacks(it) }
+            mdnsRetries.clear()
             copy
         }
         listeners.forEach { listener ->
@@ -338,14 +476,22 @@ class UxPlayBridge(
         isHevc: Boolean,
         width: Int,
         height: Int,
-    ): Boolean {
+        mediaId: Long = 0,
+    ): Boolean = synchronized(sessionLock) {
+        if (mediaId != 0L && mediaId <= retiredMediaId) return false
         val mime = if (isHevc) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
-        currentVideoMime = mime
         val codecStr = if (isHevc) "h265" else "h264"
-        val admission = coordinator.requestAirPlayMirror(deviceName, codecStr, width, height)
+        val upgrade = ownedSessionId?.takeIf {
+            ownedSessionMode == CastState.CASTING_AP_AUDIO && mediaId == ownedMediaId
+        }
+        val admission = coordinator.requestAirPlayMirror(deviceName, codecStr, width, height, upgrade)
         if (admission is SessionAdmission.Admitted) {
             synchronized(sessionLock) {
                 ownedSessionId = admission.sessionId
+                currentVideoMime = mime
+                ownedMediaId = mediaId
+                ownedSessionMode = CastState.CASTING_AP_MIRROR
+                pendingHlsTransport = null
             }
             videoDecoder.clearCachedCsd()
             if (width > 0 && height > 0) {
@@ -364,7 +510,7 @@ class UxPlayBridge(
     fun onNativeVideoFormat(isHevc: Boolean, width: Int, height: Int) {
         val mime = if (isHevc) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
         currentVideoMime = mime
-        if (!isOwningActiveSession()) return
+        if (!isOwningMirrorSession()) return
         val codecStr = if (isHevc) "h265" else "h264"
         ownedSessionId?.let { coordinator.updateAirPlayMirrorFormat(it, codecStr, width, height) }
         if (width > 0 && height > 0) {
@@ -380,7 +526,7 @@ class UxPlayBridge(
         isKeyFrame: Boolean,
         isHevc: Boolean,
     ) {
-        if (!isOwningActiveSession()) return
+        if (!isOwningMirrorSession()) return
         val mime = if (isHevc) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
         currentVideoMime = mime
         val codecStr = if (isHevc) "h265" else "h264"
@@ -402,7 +548,12 @@ class UxPlayBridge(
         if (admission is SessionAdmission.Admitted) {
             synchronized(sessionLock) {
                 ownedSessionId = admission.sessionId
+                ownedSessionMode = CastState.CASTING_AP_VIDEO
+                pendingHlsTransport = PendingHlsTransportState(sessionId = admission.sessionId)
             }
+            raopAudioDecoder.release()
+            videoDecoder.stopDecodingPreservingSurface(clearCsd = true)
+            audioSink.stop()
             onHlsUrlRequested(mediaUrl, startPositionSec)
             return true
         }
@@ -426,9 +577,17 @@ class UxPlayBridge(
     @Suppress("unused")
     fun onNativeHlsScrub(positionSec: Double) {
         val sid = activeAirPlayVideoSessionId() ?: return
+        val posMs = (positionSec * 1_000.0).toLong().coerceAtLeast(0L)
+        synchronized(sessionLock) {
+            val current = pendingHlsTransport
+            if (current != null && current.sessionId == sid) {
+                pendingHlsTransport = current.copy(scrubPositionMs = posMs)
+            }
+        }
+        Log.i(TAG, "onNativeHlsScrub: posMs=$posMs sid=$sid")
         _hlsCommands.tryEmit(
             HlsRemoteCommand.Scrub(
-                positionMs = (positionSec * 1_000.0).toLong().coerceAtLeast(0L),
+                positionMs = posMs,
                 sessionId = sid,
                 sourceMode = "airplay_video",
             ),
@@ -438,6 +597,13 @@ class UxPlayBridge(
     @Suppress("unused")
     fun onNativeHlsRate(rate: Float) {
         val sid = activeAirPlayVideoSessionId() ?: return
+        synchronized(sessionLock) {
+            val current = pendingHlsTransport
+            if (current != null && current.sessionId == sid) {
+                pendingHlsTransport = current.copy(desiredRate = rate)
+            }
+        }
+        Log.i(TAG, "onNativeHlsRate: rate=$rate sid=$sid")
         _hlsCommands.tryEmit(
             HlsRemoteCommand.SetRate(
                 rate = rate,
@@ -449,6 +615,9 @@ class UxPlayBridge(
 
     @Suppress("unused")
     fun onNativeHlsStop() {
+        synchronized(sessionLock) {
+            pendingHlsTransport = null
+        }
         val sid = activeAirPlayVideoSessionId() ?: return
         _hlsCommands.tryEmit(
             HlsRemoteCommand.Stop(
@@ -460,25 +629,35 @@ class UxPlayBridge(
     }
 
     @Suppress("unused")
-    fun onNativeRaopAudio(ct: Int, audioBytes: ByteArray, ptsMs: Long) {
-        // Verify active session ownership before touching the shared audio sink!
-        if (!isOwningActiveSession()) {
-            // If TV is idle, pure RAOP audio (without metadata yet) can request an audio session.
-            if (coordinator.state.value.state == CastState.IDLE) {
-                val admission = coordinator.requestAirPlayAudio(
-                    deviceName = "Apple 音频设备",
-                    metadata = AudioTrackMetadata(title = "AirPlay 音频"),
-                )
-                if (admission is SessionAdmission.Admitted) {
-                    synchronized(sessionLock) { ownedSessionId = admission.sessionId }
-                } else {
-                    return
-                }
-            } else {
-                return
+    fun onNativeRaopAudio(
+        ct: Int, audioBytes: ByteArray, ptsMs: Long, streamId: Long,
+        mediaId: Long = 0, usingScreen: Boolean = false,
+    ) {
+        if (audioBytes.isEmpty()) return
+        synchronized(sessionLock) {
+            if (streamId < latestAudioStreamId || streamId <= retiredAudioStreamId) return
+            if (mediaId != 0L && mediaId <= retiredMediaId) return
+            val ownsSession = isOwningActiveSession()
+            if (usingScreen && (!ownsSession || ownedSessionMode != CastState.CASTING_AP_MIRROR)) return
+            if (ownsSession && ownedSessionMode == CastState.CASTING_AP_MIRROR && mediaId != ownedMediaId) return
+            if (!ownsSession || (ownedSessionMode == CastState.CASTING_AP_AUDIO && mediaId != ownedMediaId)) {
+                val admission = coordinator.requestAirPlayAudio("AirPlay 音频")
+                if (admission !is SessionAdmission.Admitted) return
+                ownedSessionId = admission.sessionId
+                ownedMediaId = mediaId
+                ownedSessionMode = CastState.CASTING_AP_AUDIO
             }
+            if (ownedSessionMode == CastState.CASTING_AP_VIDEO) return
+            latestAudioStreamId = streamId
+            lastAudioPacketNanos = System.nanoTime()
         }
-        raopAudioDecoder.decodeAndPlay(ct, audioBytes, ptsMs)
+        try {
+            raopAudioDecoder.decodeAndPlay(ct, audioBytes, ptsMs)
+        } catch (e: RuntimeException) {
+            // Local audio device failures must not abort the RTP worker or mirroring.
+            Log.w(TAG, "Audio output unavailable: " + e.javaClass.simpleName)
+            raopAudioDecoder.release()
+        }
     }
 
     @Suppress("unused")
@@ -488,15 +667,57 @@ class UxPlayBridge(
     }
 
     @Suppress("unused")
-    fun onNativeAudioMetadata(deviceName: String, title: String, artist: String, album: String) {
-        val admission = coordinator.requestAirPlayAudio(
-            deviceName = deviceName,
-            metadata = AudioTrackMetadata(title = title, artist = artist, album = album),
-        )
-        if (admission is SessionAdmission.Admitted) {
-            synchronized(sessionLock) {
-                ownedSessionId = admission.sessionId
+    fun onNativeRaopAudioEnded(streamId: Long) = synchronized(sessionLock) {
+        if (streamId == latestAudioStreamId) {
+            retiredAudioStreamId = streamId
+            endAudioOnlySession("airplay_audio_stopped")
+        }
+    }
+
+    internal fun expireIdleAudio(nowNanos: Long) = synchronized(sessionLock) {
+        if (nowNanos - lastAudioPacketNanos >= AUDIO_IDLE_TIMEOUT_NS) {
+            endAudioOnlySession("airplay_audio_timeout")
+        }
+    }
+
+    // The audio worker also feeds mirroring. Only a standalone audio session can end here.
+    private fun endAudioOnlySession(reason: String) {
+        val id = ownedSessionId ?: return
+        val active = coordinator.state.value
+        if (ownedSessionMode != CastState.CASTING_AP_AUDIO ||
+            active.state != CastState.CASTING_AP_AUDIO || active.sessionId != id
+        ) return
+        ownedSessionId = null
+        ownedSessionMode = null
+        if (coordinator.endSession(id, reason)) {
+            raopAudioDecoder.release()
+            audioSink.stop()
+        }
+    }
+
+    @Suppress("unused")
+    fun onNativeMirrorEnded(reason: String, mediaId: Long = 0) {
+        val mirrorSessionToEnd = synchronized(sessionLock) {
+            if (mediaId != ownedMediaId) return
+            val id = ownedSessionId
+            val active = coordinator.state.value
+            if (
+                id != null &&
+                ownedSessionMode == CastState.CASTING_AP_MIRROR &&
+                active.sessionId == id &&
+                active.state == CastState.CASTING_AP_MIRROR
+            ) {
+                ownedSessionId = null
+                ownedSessionMode = null
+                id
+            } else {
+                null
             }
+        }
+        if (mirrorSessionToEnd != null && coordinator.endSession(mirrorSessionToEnd, reason)) {
+            videoDecoder.stopDecodingPreservingSurface(clearCsd = true)
+            raopAudioDecoder.release()
+            audioSink.stop()
         }
     }
 
@@ -504,17 +725,19 @@ class UxPlayBridge(
     fun onNativeSessionEnded(reason: String) {
         val sessionToEnd = synchronized(sessionLock) {
             val id = ownedSessionId
+            pendingHlsTransport = null
             // Only tear down if this bridge actually still owns the currently active session!
             if (id != null && coordinator.state.value.sessionId == id) {
                 ownedSessionId = null
+                ownedSessionMode = null
                 id
             } else {
                 ownedSessionId = null
+                ownedSessionMode = null
                 null
             }
         }
-        if (sessionToEnd != null) {
-            coordinator.endSession(sessionToEnd, reason)
+        if (sessionToEnd != null && coordinator.endSession(sessionToEnd, reason)) {
             raopAudioDecoder.release()
             videoDecoder.stopDecodingPreservingSurface(clearCsd = true)
             audioSink.stop()
@@ -532,11 +755,20 @@ class UxPlayBridge(
     private external fun nativeSetPin(pinOrNull: String?): Boolean
     private external fun nativeSelfTestCallbacks(): Boolean
     private external fun nativeDisconnectCurrent(reason: String)
-    private external fun nativeReportHlsPlayback(isPlaying: Boolean, positionSec: Double, durationSec: Double)
+    private external fun nativeReportHlsPlayback(
+        playWhenReady: Boolean,
+        isPlaying: Boolean,
+        isReady: Boolean,
+        isBuffering: Boolean,
+        positionSec: Double,
+        durationSec: Double,
+    )
+    private external fun nativeGetDiagnosticsJson(): String?
     private external fun nativeStop()
 
     companion object {
         private const val TAG = "UxPlayBridge"
+        private const val AUDIO_IDLE_TIMEOUT_NS = 30_000_000_000L
 
         internal fun parseDnsSdTxtWire(wire: ByteArray): Map<String, String> {
             val out = LinkedHashMap<String, String>()

@@ -253,6 +253,13 @@ class QuickScreenCoreBridge(
         return rc == 0
     }
 
+    fun getSessionStatsJson(): String? {
+        if (!nativeLoaded) return null
+        val activePtr = synchronized(handleLock) { handlePtr }
+        if (activePtr == 0L) return null
+        return runCatching { nativeGetStatsJson(activePtr) }.getOrNull()
+    }
+
     /**
      * S7: Stop polling, signal Rust receiver shutdown (waking blocked polls),
      * and cleanly join all poll threads before returning.
@@ -315,7 +322,7 @@ class QuickScreenCoreBridge(
                     audioEnabled = audioEnabled,
                 )
                 if (!admitted) {
-                    Log.w(TAG, "Direct session '$sessionId' from '$clientName' rejected by coordinator; disconnecting")
+                    Log.w(TAG, "Direct session rejected by coordinator")
                     forceDisconnect()
                     return
                 }
@@ -397,6 +404,7 @@ class QuickScreenCoreBridge(
     ): Long
 
     private external fun nativeGetCertSha256(handlePtr: Long): String?
+    private external fun nativeGetStatsJson(handlePtr: Long): String?
     private external fun nativePollEvent(handlePtr: Long, timeoutMs: Int): String?
     private external fun nativePollVideoFrame(handlePtr: Long, timeoutMs: Int, outMeta: LongArray): ByteArray?
     private external fun nativePollAudioFrame(handlePtr: Long, timeoutMs: Int, outPtsMs: LongArray): ByteArray?

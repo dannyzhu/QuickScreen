@@ -412,4 +412,39 @@ class QuickScreenConfigRepositoryTest {
         val reloaded = QuickScreenConfigRepository(configPath).loadOrCreate()
         assertFalse(reloaded.wallpapers.dynamicMotion)
     }
+
+    @Test
+    fun `defaults show_diagnostics_hud to false and persists toggle cleanly`(@TempDir tempDir: Path) {
+        val configPath = tempDir.resolve("legacy-hud.json")
+        Files.writeString(
+            configPath,
+            """
+            {
+              "schema_version": 1,
+              "device_id": "qs-legacyhud",
+              "system": {
+                "auto_start_on_boot": true,
+                "keep_screen_on": true,
+                "oled_pixel_shift": false
+              }
+            }
+            """.trimIndent(),
+        )
+
+        val repo = QuickScreenConfigRepository(configPath)
+        val loaded = repo.loadOrCreate()
+        assertFalse(loaded.system.showDiagnosticsHud)
+
+        val enabled = repo.update { cfg ->
+            cfg.copy(system = cfg.system.copy(showDiagnosticsHud = true))
+        }
+        assertTrue(enabled.system.showDiagnosticsHud)
+
+        val rawJson = Files.readString(configPath)
+        val root = Json.parseToJsonElement(rawJson).jsonObject
+        assertTrue(root["system"]!!.jsonObject["show_diagnostics_hud"]!!.jsonPrimitive.boolean)
+
+        val reloaded = QuickScreenConfigRepository(configPath).loadOrCreate()
+        assertTrue(reloaded.system.showDiagnosticsHud)
+    }
 }

@@ -211,6 +211,12 @@ async fn write_control_msg<W: AsyncWrite + Unpin>(
     writer: &mut W,
     msg: &ControlMessage,
 ) -> Result<(), SessionError> {
+    #[cfg(test)]
+    if matches!(msg, ControlMessage::Welcome { .. })
+        && std::env::var_os("QS_REVIEW_FAIL_WELCOME").is_some()
+    {
+        return Err(SessionError::Closed);
+    }
     let bytes = serde_json::to_vec(msg)?;
     write_tcp_frame(writer, TCP_CHANNEL_CONTROL, &bytes).await
 }
@@ -319,6 +325,31 @@ pub enum ReceiverEvent {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReceiverSessionStats {
+    pub session_id: String,
+    pub client_id: String,
+    pub client_name: String,
+    pub client_ip: String,
+    pub client_platform: String,
+    pub transport: String,
+    pub selected_codec: String,
+    pub mode: String,
+    pub width: u32,
+    pub height: u32,
+    pub target_fps: u32,
+    pub audio_enabled: bool,
+    pub rtt_ms: Option<f64>,
+    pub rtt_jitter_ms: Option<f64>,
+    pub rx_video_bytes: u64,
+    pub rx_audio_bytes: u64,
+    pub rx_video_frames: u64,
+    pub rx_audio_frames: u64,
+    pub rx_packets: u64,
+    pub nack_sent_packets: u64,
+    pub force_idr_count: u64,
+}
+
 #[derive(Debug, Clone)]
 struct LivePolicy {
     pin: Option<String>,
@@ -349,11 +380,93 @@ enum SessionPhase {
 struct ActiveSession {
     session_id: String,
     session_token: String,
+    client_id: String,
     client_name: String,
+    client_ip: String,
+    client_platform: String,
+    transport: TransportMode,
+    selected_codec: String,
+    mode: CastMode,
+    width: u32,
+    height: u32,
+    target_fps: u32,
+    audio_enabled: bool,
+    rtt_ms: Option<f64>,
+    rtt_jitter_ms: Option<f64>,
+    rx_video_bytes: u64,
+    rx_audio_bytes: u64,
+    rx_video_frames: u64,
+    rx_audio_frames: u64,
+    rx_packets: u64,
+    nack_sent_packets: u64,
+    force_idr_count: u64,
     phase: SessionPhase,
     ctrl_tx: Option<mpsc::Sender<ControlMessage>>,
     assembler: FrameAssembler,
     udp_peer: Option<SocketAddr>,
+}
+
+impl ActiveSession {
+    fn to_stats(&self) -> ReceiverSessionStats {
+        ReceiverSessionStats {
+            session_id: self.session_id.clone(),
+            client_id: self.client_id.clone(),
+            client_name: self.client_name.clone(),
+            client_ip: self.client_ip.clone(),
+            client_platform: self.client_platform.clone(),
+            transport: match self.transport {
+                TransportMode::Udp => "udp".to_string(),
+                TransportMode::TcpFallback => "tcp_fallback".to_string(),
+            },
+            selected_codec: self.selected_codec.clone(),
+            mode: match self.mode {
+                CastMode::Mirror => "mirror".to_string(),
+                CastMode::Extend => "extend".to_string(),
+                CastMode::AppWindow => "app_window".to_string(),
+            },
+            width: self.width,
+            height: self.height,
+            target_fps: self.target_fps,
+            audio_enabled: self.audio_enabled,
+            rtt_ms: self.rtt_ms,
+            rtt_jitter_ms: self.rtt_jitter_ms,
+            rx_video_bytes: self.rx_video_bytes,
+            rx_audio_bytes: self.rx_audio_bytes,
+            rx_video_frames: self.rx_video_frames,
+            rx_audio_frames: self.rx_audio_frames,
+            rx_packets: self.rx_packets,
+            nack_sent_packets: self.nack_sent_packets,
+            force_idr_count: self.force_idr_count,
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn query_tcp_rtt_ms(fd: std::os::unix::io::RawFd) -> Option<(f64, f64)> {
+    let mut buf = [0u8; 256];
+    let mut len = buf.len() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_INFO,
+            buf.as_mut_ptr() as *mut libc::c_void,
+            &mut len,
+        )
+    };
+    if rc == 0 && (len as usize) >= 76 {
+        let rtt_us = u32::from_ne_bytes([buf[68], buf[69], buf[70], buf[71]]);
+        let rttvar_us = u32::from_ne_bytes([buf[72], buf[73], buf[74], buf[75]]);
+        if rtt_us > 0 {
+            return Some((rtt_us as f64 / 1000.0, rttvar_us as f64 / 1000.0));
+        }
+    }
+    None
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+fn query_tcp_rtt_ms(_fd: i32) -> Option<(f64, f64)> {
+    None
 }
 
 struct ServerState {
@@ -361,6 +474,30 @@ struct ServerState {
     next_grace_gen: u64,
     active: Option<ActiveSession>,
     external_busy_caster: Option<String>,
+}
+
+// A failed handshake must not retain a session or undo a newer owner's admission.
+async fn release_failed_handshake(
+    state: &Mutex<ServerState>,
+    conn_id: u64,
+    events: &broadcast::Sender<ReceiverEvent>,
+    control: &broadcast::Sender<ReceiverEvent>,
+) {
+    let mut state = state.lock().await;
+    if matches!(state.active.as_ref().map(|a| &a.phase),
+        Some(SessionPhase::Active { conn_id: owner }) if *owner == conn_id)
+    {
+        if let Some(session) = state.active.take() {
+            emit_control_event(
+                events,
+                control,
+                ReceiverEvent::SessionEnded {
+                    session_id: session.session_id,
+                    reason: "handshake_failed".into(),
+                },
+            );
+        }
+    }
 }
 
 fn emit_control_event(
@@ -486,7 +623,38 @@ impl ReceiverServer {
                                             // Discard unauthenticated or stale displaced session packets
                                             continue;
                                         }
+                                        active.rx_packets = active.rx_packets.saturating_add(1);
                                         let out = active.assembler.push_packet(pkt);
+                                        if let Ok(ref assembled) = out {
+                                            if !assembled.nack_seqs.is_empty() {
+                                                active.nack_sent_packets = active
+                                                    .nack_sent_packets
+                                                    .saturating_add(assembled.nack_seqs.len() as u64);
+                                            }
+                                            if assembled.request_force_idr {
+                                                active.force_idr_count =
+                                                    active.force_idr_count.saturating_add(1);
+                                            }
+                                            if let Some(ref frame) = assembled.frame {
+                                                match frame.pkt_type {
+                                                    PacketType::Video => {
+                                                        active.rx_video_bytes = active
+                                                            .rx_video_bytes
+                                                            .saturating_add(frame.data.len() as u64);
+                                                        active.rx_video_frames =
+                                                            active.rx_video_frames.saturating_add(1);
+                                                    }
+                                                    PacketType::Audio => {
+                                                        active.rx_audio_bytes = active
+                                                            .rx_audio_bytes
+                                                            .saturating_add(frame.data.len() as u64);
+                                                        active.rx_audio_frames =
+                                                            active.rx_audio_frames.saturating_add(1);
+                                                    }
+                                                    _ => {}
+                                                }
+                                            }
+                                        }
                                         (out, active.ctrl_tx.clone())
                                     };
                                     if let Ok(out) = out {
@@ -534,7 +702,7 @@ impl ReceiverServer {
                             }
                         }
                         accepted = tcp_listener.accept() => {
-                            let (stream, _peer) = match accepted {
+                            let (stream, peer) = match accepted {
                                 Ok(v) => v,
                                 Err(_) => break,
                             };
@@ -558,6 +726,7 @@ impl ReceiverServer {
                                 };
                                 let _ = handle_tcp_connection(
                                     tls_stream,
+                                    peer,
                                     state,
                                     policy,
                                     event_tx,
@@ -606,6 +775,11 @@ impl ReceiverServer {
 
     pub fn subscribe_control_events(&self) -> broadcast::Receiver<ReceiverEvent> {
         self.control_event_tx.subscribe()
+    }
+
+    pub async fn session_stats(&self) -> Option<ReceiverSessionStats> {
+        let guard = self.state.lock().await;
+        guard.active.as_ref().map(ActiveSession::to_stats)
     }
 
     pub async fn update_policy(&self, pin: Option<String>, preemption_policy: PreemptionPolicy) {
@@ -716,6 +890,7 @@ async fn accept_tls_stream(
 #[allow(clippy::too_many_arguments)]
 async fn handle_tcp_connection(
     mut stream: ServerTlsStream<TcpStream>,
+    peer_addr: SocketAddr,
     state: Arc<Mutex<ServerState>>,
     policy: Arc<RwLock<LivePolicy>>,
     event_tx: broadcast::Sender<ReceiverEvent>,
@@ -724,13 +899,24 @@ async fn handle_tcp_connection(
     udp_port: u16,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), SessionError> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let tcp_raw_fd = {
+        use std::os::unix::io::AsRawFd;
+        stream.get_ref().0.as_raw_fd()
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let tcp_raw_fd: i32 = -1;
+    let peer_ip_str = peer_addr.ip().to_string();
+
     let first_msg = timeout(DEFAULT_CONNECT_TIMEOUT, read_control_msg(&mut stream))
         .await
         .map_err(|_| SessionError::Timeout)??;
 
     let (session_id, conn_id, mut ctrl_rx) = match first_msg {
         ControlMessage::Hello {
+            client_id,
             client_name,
+            platform,
             supported_codecs,
             desired_mode,
             width,
@@ -853,10 +1039,30 @@ async fn handle_tcp_connection(
                     .map(|old| (old.ctrl_tx, old.client_name));
                 let conn_id = guard.next_conn_id;
                 guard.next_conn_id += 1;
+                let initial_rtt = query_tcp_rtt_ms(tcp_raw_fd);
                 guard.active = Some(ActiveSession {
                     session_id: session_id.clone(),
                     session_token: session_token.clone(),
+                    client_id: client_id.clone(),
                     client_name: client_name.clone(),
+                    client_ip: peer_ip_str.clone(),
+                    client_platform: platform.clone(),
+                    transport: TransportMode::Udp,
+                    selected_codec: selected_codec.clone(),
+                    mode: desired_mode,
+                    width,
+                    height,
+                    target_fps: fps,
+                    audio_enabled,
+                    rtt_ms: initial_rtt.map(|(r, _)| r),
+                    rtt_jitter_ms: initial_rtt.map(|(_, j)| j),
+                    rx_video_bytes: 0,
+                    rx_audio_bytes: 0,
+                    rx_video_frames: 0,
+                    rx_audio_frames: 0,
+                    rx_packets: 0,
+                    nack_sent_packets: 0,
+                    force_idr_count: 0,
                     phase: SessionPhase::Active { conn_id },
                     ctrl_tx: Some(ctrl_tx),
                     assembler: FrameAssembler::new(),
@@ -884,7 +1090,7 @@ async fn handle_tcp_connection(
             }
 
             let grace_period_sec = config.grace_period.as_secs().max(1) as u32;
-            write_control_msg(
+            if let Err(error) = write_control_msg(
                 &mut stream,
                 &ControlMessage::Welcome {
                     session_id: session_id.clone(),
@@ -895,7 +1101,11 @@ async fn handle_tcp_connection(
                     grace_period_sec,
                 },
             )
-            .await?;
+            .await
+            {
+                release_failed_handshake(&state, conn_id, &event_tx, &control_event_tx).await;
+                return Err(error);
+            }
 
             emit_control_event(
                 &event_tx,
@@ -951,6 +1161,11 @@ async fn handle_tcp_connection(
                 let conn_id = guard.next_conn_id;
                 guard.next_conn_id += 1;
                 if let Some(active) = guard.active.as_mut() {
+                    active.client_ip = peer_ip_str.clone();
+                    if let Some((rtt, jitter)) = query_tcp_rtt_ms(tcp_raw_fd) {
+                        active.rtt_ms = Some(rtt);
+                        active.rtt_jitter_ms = Some(jitter);
+                    }
                     active.phase = SessionPhase::Active { conn_id };
                     active.ctrl_tx = Some(ctrl_tx);
                     active.assembler = FrameAssembler::new();
@@ -959,13 +1174,17 @@ async fn handle_tcp_connection(
                 conn_id
             };
 
-            write_control_msg(
+            if let Err(error) = write_control_msg(
                 &mut stream,
                 &ControlMessage::ResumeOk {
                     udp_media_port: udp_port,
                 },
             )
-            .await?;
+            .await
+            {
+                release_failed_handshake(&state, conn_id, &event_tx, &control_event_tx).await;
+                return Err(error);
+            }
             emit_control_event(
                 &event_tx,
                 &control_event_tx,
@@ -1040,6 +1259,14 @@ async fn handle_tcp_connection(
                         };
                         match msg {
                             ControlMessage::StartStream { transport } => {
+                                {
+                                    let mut guard = state.lock().await;
+                                    if let Some(active) = guard.active.as_mut() {
+                                        if matches!(active.phase, SessionPhase::Active { conn_id: cid } if cid == conn_id) {
+                                            active.transport = transport;
+                                        }
+                                    }
+                                }
                                 emit_control_event(
                                     &event_tx,
                                     &control_event_tx,
@@ -1050,6 +1277,17 @@ async fn handle_tcp_connection(
                                 );
                             }
                             ControlMessage::SwitchMode { mode, width, height, fps } => {
+                                {
+                                    let mut guard = state.lock().await;
+                                    if let Some(active) = guard.active.as_mut() {
+                                        if matches!(active.phase, SessionPhase::Active { conn_id: cid } if cid == conn_id) {
+                                            active.mode = mode;
+                                            active.width = width;
+                                            active.height = height;
+                                            active.target_fps = fps;
+                                        }
+                                    }
+                                }
                                 emit_control_event(
                                     &event_tx,
                                     &control_event_tx,
@@ -1063,6 +1301,14 @@ async fn handle_tcp_connection(
                                 );
                             }
                             ControlMessage::SetAudio { enabled } => {
+                                {
+                                    let mut guard = state.lock().await;
+                                    if let Some(active) = guard.active.as_mut() {
+                                        if matches!(active.phase, SessionPhase::Active { conn_id: cid } if cid == conn_id) {
+                                            active.audio_enabled = enabled;
+                                        }
+                                    }
+                                }
                                 emit_control_event(
                                     &event_tx,
                                     &control_event_tx,
@@ -1073,10 +1319,15 @@ async fn handle_tcp_connection(
                                 );
                             }
                             ControlMessage::Ping { ts_us } => {
+                                let sampled_rtt = query_tcp_rtt_ms(tcp_raw_fd);
                                 let tx = {
-                                    let guard = state.lock().await;
-                                    guard.active.as_ref().and_then(|a| {
+                                    let mut guard = state.lock().await;
+                                    guard.active.as_mut().and_then(|a| {
                                         if matches!(a.phase, SessionPhase::Active { conn_id: cid } if cid == conn_id) {
+                                            if let Some((rtt, jitter)) = sampled_rtt {
+                                                a.rtt_ms = Some(rtt);
+                                                a.rtt_jitter_ms = Some(jitter);
+                                            }
                                             a.ctrl_tx.clone()
                                         } else {
                                             None
@@ -1103,7 +1354,39 @@ async fn handle_tcp_connection(
                             if !matches!(active.phase, SessionPhase::Active { conn_id: cid } if cid == conn_id) {
                                 break;
                             }
-                            (active.assembler.push_packet(&payload), active.ctrl_tx.clone())
+                            active.rx_packets = active.rx_packets.saturating_add(1);
+                            let out = active.assembler.push_packet(&payload);
+                            if let Ok(ref assembled) = out {
+                                if !assembled.nack_seqs.is_empty() {
+                                    active.nack_sent_packets = active
+                                        .nack_sent_packets
+                                        .saturating_add(assembled.nack_seqs.len() as u64);
+                                }
+                                if assembled.request_force_idr {
+                                    active.force_idr_count =
+                                        active.force_idr_count.saturating_add(1);
+                                }
+                                if let Some(ref frame) = assembled.frame {
+                                    match frame.pkt_type {
+                                        PacketType::Video => {
+                                            active.rx_video_bytes = active
+                                                .rx_video_bytes
+                                                .saturating_add(frame.data.len() as u64);
+                                            active.rx_video_frames =
+                                                active.rx_video_frames.saturating_add(1);
+                                        }
+                                        PacketType::Audio => {
+                                            active.rx_audio_bytes = active
+                                                .rx_audio_bytes
+                                                .saturating_add(frame.data.len() as u64);
+                                            active.rx_audio_frames =
+                                                active.rx_audio_frames.saturating_add(1);
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            (out, active.ctrl_tx.clone())
                         };
                         if let Ok(out) = out {
                             if !out.nack_seqs.is_empty() {
@@ -1262,6 +1545,7 @@ pub enum SenderEvent {
 }
 
 enum OutboundTcpFrame {
+    Bye(String, oneshot::Sender<Result<(), SessionError>>),
     Control(ControlMessage),
     Media(Vec<u8>),
 }
@@ -1579,7 +1863,17 @@ impl SenderClient {
         // TCP writer task
         tasks.push(tokio::spawn(async move {
             while let Some(frame) = tcp_rx.recv().await {
+                #[cfg(test)]
+                if std::env::var_os("QS_REVIEW_SLOW_WRITER").is_some() {
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                }
                 let res = match frame {
+                    OutboundTcpFrame::Bye(reason, done) => {
+                        let result =
+                            write_control_msg(&mut writer, &ControlMessage::Bye { reason }).await;
+                        let _ = done.send(result);
+                        break;
+                    }
                     OutboundTcpFrame::Control(msg) => write_control_msg(&mut writer, &msg).await,
                     OutboundTcpFrame::Media(bytes) => {
                         write_tcp_frame(&mut writer, TCP_CHANNEL_MEDIA, &bytes).await
@@ -1806,26 +2100,41 @@ impl SenderClient {
             .map_err(|_| SessionError::Closed)
     }
 
+    /// Sends `ControlMessage::Bye` and aborts all internal TCP/UDP background tasks without
+    /// requiring unique ownership (`&self` works safely behind `Arc<SenderClient>`).
+    pub async fn send_bye_and_shutdown(&self, reason: &str) -> Result<(), SessionError> {
+        let (done, written) = oneshot::channel();
+        let result = timeout(Duration::from_millis(500), async {
+            self.tcp_tx
+                .send(OutboundTcpFrame::Bye(reason.to_owned(), done))
+                .await
+                .map_err(|_| SessionError::Closed)?;
+            written.await.map_err(|_| SessionError::Closed)?
+        })
+        .await;
+        self.shutdown_abruptly();
+        result.map_err(|_| SessionError::Timeout)?
+    }
+
+    /// Immediately aborts all internal TCP/UDP background tasks, closing the underlying socket.
+    pub fn shutdown_abruptly(&self) {
+        for task in &self.tasks {
+            task.abort();
+        }
+    }
+
     pub async fn bye(self, reason: &str) -> Result<(), SessionError> {
-        let _ = self
-            .tcp_tx
-            .send(OutboundTcpFrame::Control(ControlMessage::Bye {
-                reason: reason.to_string(),
-            }))
-            .await;
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        self.abort_tasks();
-        Ok(())
+        self.send_bye_and_shutdown(reason).await
     }
 
     pub fn drop_abruptly(self) {
-        self.abort_tasks();
+        self.shutdown_abruptly();
     }
+}
 
-    fn abort_tasks(self) {
-        for task in self.tasks {
-            task.abort();
-        }
+impl Drop for SenderClient {
+    fn drop(&mut self) {
+        self.shutdown_abruptly();
     }
 }
 
@@ -1886,3 +2195,179 @@ fn configure_udp_socket_buffers(sock: &UdpSocket) {
 
 #[cfg(not(unix))]
 fn configure_udp_socket_buffers(_sock: &UdpSocket) {}
+
+#[cfg(test)]
+mod stats_tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "run alone with QS_REVIEW_FAIL_WELCOME=1"]
+    async fn review_failed_welcome_releases_receiver() {
+        let receiver = ReceiverServer::start(ReceiverConfig {
+            tcp_bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            udp_bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            grace_period: Duration::from_millis(100),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert!(
+            SenderClient::connect(receiver.tcp_addr(), SenderConfig::default())
+                .await
+                .is_err()
+        );
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        let occupied = receiver.session_stats().await.is_some();
+        receiver.shutdown().await;
+        assert!(!occupied, "failed WELCOME left the receiver occupied");
+    }
+
+    #[tokio::test]
+    async fn receiver_session_stats_tracks_client_ip_platform_transport_and_rx_bytes() {
+        let receiver = ReceiverServer::start(ReceiverConfig {
+            tcp_bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            udp_bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            ..Default::default()
+        })
+        .await
+        .expect("receiver start");
+
+        assert!(receiver.session_stats().await.is_none());
+
+        let cfg = SenderConfig {
+            client_name: "Test-Win-PC".into(),
+            platform: "windows".into(),
+            desired_mode: CastMode::Extend,
+            width: 2560,
+            height: 1440,
+            fps: 60,
+            ..Default::default()
+        };
+        let sender = SenderClient::connect(receiver.tcp_addr(), cfg)
+            .await
+            .expect("sender connect");
+
+        let payload = vec![0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21];
+        sender
+            .send_video_frame(1, 16, true, false, &payload)
+            .await
+            .expect("send video frame");
+
+        let mut stats = None;
+        for _ in 0..40 {
+            if let Some(s) = receiver.session_stats().await {
+                if s.rx_video_frames >= 1 {
+                    stats = Some(s);
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let stats = stats.expect("expected active receiver session stats with video frame");
+        assert_eq!(stats.client_name, "Test-Win-PC");
+        assert_eq!(stats.client_platform, "windows");
+        assert_eq!(stats.client_ip, "127.0.0.1");
+        assert_eq!(stats.mode, "extend");
+        assert_eq!(stats.width, 2560);
+        assert_eq!(stats.height, 1440);
+        assert!(stats.transport == "udp" || stats.transport == "tcp_fallback");
+        assert!(stats.rx_video_bytes >= payload.len() as u64);
+        assert!(stats.rx_video_frames >= 1);
+
+        let _ = sender.bye("done").await;
+        receiver.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn arc_sender_send_bye_and_shutdown_ends_session_immediately_without_grace() {
+        let receiver = ReceiverServer::start(ReceiverConfig {
+            tcp_bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            udp_bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            grace_period: Duration::from_secs(15),
+            ..Default::default()
+        })
+        .await
+        .expect("receiver start");
+        let mut events = receiver.subscribe_events();
+
+        let sender = Arc::new(
+            SenderClient::connect(receiver.tcp_addr(), SenderConfig::default())
+                .await
+                .expect("sender connect"),
+        );
+        // Simulate a background ping task still holding an Arc clone during disconnect!
+        let _second_ref = Arc::clone(&sender);
+
+        sender
+            .send_bye_and_shutdown("user_disconnect")
+            .await
+            .expect("send bye");
+
+        let mut saw_ended = false;
+        let mut saw_grace = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(ev)) = timeout(Duration::from_millis(50), events.recv()).await {
+                match ev {
+                    ReceiverEvent::ReconnectGraceStarted { .. } => saw_grace = true,
+                    ReceiverEvent::SessionEnded { .. } => {
+                        saw_ended = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(
+            saw_ended,
+            "expected immediate SessionEnded on ReceiverServer"
+        );
+        assert!(
+            !saw_grace,
+            "explicit BYE must NOT enter reconnect grace window"
+        );
+        assert!(receiver.session_stats().await.is_none());
+
+        receiver.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn dropping_sender_aborts_background_tasks_and_closes_tcp() {
+        let receiver = ReceiverServer::start(ReceiverConfig {
+            tcp_bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            udp_bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+            grace_period: Duration::from_millis(100),
+            ..Default::default()
+        })
+        .await
+        .expect("receiver start");
+        let mut events = receiver.subscribe_events();
+
+        {
+            let _sender = SenderClient::connect(receiver.tcp_addr(), SenderConfig::default())
+                .await
+                .expect("sender connect");
+            // Dropped without calling bye()
+        }
+
+        let mut saw_grace_or_end = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(800);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Ok(ev)) = timeout(Duration::from_millis(50), events.recv()).await {
+                if matches!(
+                    ev,
+                    ReceiverEvent::ReconnectGraceStarted { .. }
+                        | ReceiverEvent::SessionEnded { .. }
+                ) {
+                    saw_grace_or_end = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            saw_grace_or_end,
+            "dropping SenderClient must close TCP immediately instead of leaking ESTABLISHED tasks"
+        );
+        receiver.shutdown().await;
+    }
+}

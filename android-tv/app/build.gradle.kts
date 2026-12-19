@@ -11,21 +11,34 @@ val repoRootDir = rootProject.projectDir.parentFile
 val versionFile = File(repoRootDir, "VERSION")
 val bumpVersionScript = File(repoRootDir, "scripts/bump-version.sh")
 
-val isPackagingBuild = gradle.startParameter.taskNames.any { taskName ->
-    val simpleName = taskName.substringAfterLast(':')
-    val lower = simpleName.lowercase()
-    val isTestTask = lower.contains("unittest") || lower.contains("androidtest")
-    !isTestTask && (lower.contains("assemble") || lower.contains("bundle") || lower.contains("package"))
-}
-
-if (isPackagingBuild &&
-    System.getenv("QUICKSCREEN_VERSION_BUMPED") != "1" &&
-    System.getenv("QUICKSCREEN_NO_BUMP") != "1" &&
-    bumpVersionScript.isFile
-) {
+// Resolve abbreviated Gradle selectors before allocating. Tests and lint may compile
+// their dependencies, but only an explicitly requested product build consumes a version.
+var buildVersion = versionFile.readText().trim()
+gradle.taskGraph.whenReady {
+    if (gradle.startParameter.isDryRun) return@whenReady
+    val requested = gradle.startParameter.taskNames
+    val productTasks = allTasks.filter { task ->
+        task.project == project && !task.name.contains("test", ignoreCase = true) &&
+            listOf("assemble", "bundle", "package", "install", "compile", "build").any {
+                task.name.startsWith(it, ignoreCase = true)
+            }
+    }
+    val building = requested.any { path ->
+        val target = path.removePrefix(":").substringBeforeLast(':', "")
+        val selector = path.substringAfterLast(':')
+        if (target.isNotEmpty() && target != "app") return@any false
+        val words = selector.split(Regex("(?=[A-Z])")).filter { it.isNotEmpty() }
+        productTasks.any { task ->
+            val parts = task.name.split(Regex("(?=[A-Z])")).filter { it.isNotEmpty() }
+            task.name.equals(selector, true) || task.name.startsWith(selector, true) ||
+                (words.size == parts.size && words.zip(parts).all { (w, p) -> p.startsWith(w, true) })
+        }
+    }
+    if (!building) return@whenReady
+    check(bumpVersionScript.canExecute()) { "Missing or non-executable: $bumpVersionScript" }
     val process = ProcessBuilder(bumpVersionScript.absolutePath)
         .directory(repoRootDir)
-        .redirectErrorStream(true)
+        .redirectError(ProcessBuilder.Redirect.INHERIT)
         .start()
     val output = process.inputStream.bufferedReader().readText().trim()
     val exitCode = process.waitFor()
@@ -33,16 +46,10 @@ if (isPackagingBuild &&
         throw GradleException("bump-version.sh failed (exit $exitCode): $output")
     }
     logger.lifecycle("Auto-bumped QuickScreen version to $output")
+    buildVersion = output
 }
 
-val resolvedVersionName = versionFile
-    .takeIf { it.isFile }
-    ?.readText()
-    ?.trim()
-    ?.takeIf { it.isNotEmpty() }
-    ?: "1.0.0"
-
-val resolvedVersionCode = run {
+fun versionCodeFor(resolvedVersionName: String): Int {
     val parts = resolvedVersionName.split(".")
     require(parts.size == 3) {
         "Invalid VERSION '$resolvedVersionName' in ${versionFile.absolutePath}; expected MAJOR.MINOR.PATCH"
@@ -53,7 +60,7 @@ val resolvedVersionCode = run {
     require(patch in 0..99) {
         "Invalid patch '$patch' in VERSION '$resolvedVersionName'; max PATCH is 99"
     }
-    major * 100_000 + minor * 100 + patch
+    return major * 100_000 + minor * 100 + patch
 }
 
 val releaseKeystorePath = System.getenv("QUICKSCREEN_KEYSTORE")?.takeIf { it.isNotBlank() }
@@ -67,8 +74,8 @@ android {
         applicationId = "com.quickscreen.tv"
         minSdk = 24
         targetSdk = 35
-        versionCode = resolvedVersionCode
-        versionName = resolvedVersionName
+        versionCode = versionCodeFor(buildVersion)
+        versionName = buildVersion
 
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
@@ -146,6 +153,14 @@ android {
     }
 }
 
+androidComponents.onVariants { variant ->
+    val suffix = if (variant.buildType == "debug") "-debug" else ""
+    variant.outputs.forEach { output ->
+        output.versionName.set(providers.provider { buildVersion + suffix })
+        output.versionCode.set(providers.provider { versionCodeFor(buildVersion) })
+    }
+}
+
 tasks.configureEach {
     if (name == "assembleRelease" || name == "bundleRelease" || name == "packageRelease") {
         doFirst {
@@ -182,10 +197,11 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
 
-    // Media3 ExoPlayer for AirPlay HLS / MP4 Direct Casting
+    // Media3 ExoPlayer for AirPlay HLS / DASH / MP4 Direct Casting
     val media3Version = "1.5.1"
     implementation("androidx.media3:media3-exoplayer:$media3Version")
     implementation("androidx.media3:media3-exoplayer-hls:$media3Version")
+    implementation("androidx.media3:media3-exoplayer-dash:$media3Version")
     implementation("androidx.media3:media3-ui:$media3Version")
 
     // QR Code Generation & Image Loading (PNG/WebP/SVG)

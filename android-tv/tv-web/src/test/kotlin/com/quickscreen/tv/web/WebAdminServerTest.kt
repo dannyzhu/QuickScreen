@@ -132,6 +132,16 @@ class WebAdminServerTest {
     }
 
     @Test
+    fun publicBootstrapOmitsSenderWhileCasting(@TempDir tempDir: Path) {
+        withRunningServer(tempDir) { baseUrl, _, _, coordinator, client, _ ->
+            coordinator.requestAirPlayMirror("private-test-sender")
+            val body = client.get("$baseUrl/api/v1/bootstrap").bodyAsText()
+            assertTrue(body.contains("CASTING_AP_MIRROR"))
+            assertFalse(body.contains("private-test-sender"))
+        }
+    }
+
+    @Test
     fun `serves SPA static assets bootstrap and enforces Bearer auth gate when admin password is set`(@TempDir tempDir: Path) {
         withRunningServer(tempDir) { baseUrl, _, _, _, client, _ ->
             // Static SPA root
@@ -740,6 +750,47 @@ class WebAdminServerTest {
             val onWallpapers = json.parseToJsonElement(onRes.bodyAsText())
                 .jsonObject["config"]!!.jsonObject["wallpapers"]!!.jsonObject
             assertTrue(onWallpapers["dynamic_motion"]!!.jsonPrimitive.boolean)
+        }
+    }
+
+    @Test
+    fun `toggles system show_diagnostics_hud via PATCH config defaulting to false and serves toggle in web-admin`(@TempDir tempDir: Path) {
+        withRunningServer(tempDir) { baseUrl, _, _, _, client, _ ->
+            val html = client.get("$baseUrl/").bodyAsText()
+            assertTrue(html.contains("toggle-diagnostics-hud"))
+
+            val initialSys = json.parseToJsonElement(client.get("$baseUrl/api/v1/config").bodyAsText())
+                .jsonObject["config"]!!.jsonObject["system"]!!.jsonObject
+            assertFalse(initialSys["show_diagnostics_hud"]!!.jsonPrimitive.boolean)
+
+            val onRes = client.patch("$baseUrl/api/v1/config") {
+                contentType(ContentType.Application.Json)
+                setBody("""{"system":{"show_diagnostics_hud":true}}""")
+            }
+            assertEquals(HttpStatusCode.OK, onRes.status)
+            val onBody = json.parseToJsonElement(onRes.bodyAsText()).jsonObject
+            val onVer = onBody["config_version"]!!.jsonPrimitive.int
+            assertTrue(onBody["config"]!!.jsonObject["system"]!!.jsonObject["show_diagnostics_hud"]!!.jsonPrimitive.boolean)
+
+            // Partial patch on keep_screen_on preserves show_diagnostics_hud = true
+            val partialRes = client.patch("$baseUrl/api/v1/config") {
+                contentType(ContentType.Application.Json)
+                setBody("""{"system":{"keep_screen_on":false}}""")
+            }
+            assertEquals(HttpStatusCode.OK, partialRes.status)
+            val partialSys = json.parseToJsonElement(partialRes.bodyAsText())
+                .jsonObject["config"]!!.jsonObject["system"]!!.jsonObject
+            assertFalse(partialSys["keep_screen_on"]!!.jsonPrimitive.boolean)
+            assertTrue(partialSys["show_diagnostics_hud"]!!.jsonPrimitive.boolean)
+
+            val offRes = client.patch("$baseUrl/api/v1/config") {
+                contentType(ContentType.Application.Json)
+                setBody("""{"system":{"show_diagnostics_hud":false}}""")
+            }
+            assertEquals(HttpStatusCode.OK, offRes.status)
+            val offBody = json.parseToJsonElement(offRes.bodyAsText()).jsonObject
+            assertTrue(offBody["config_version"]!!.jsonPrimitive.int > onVer)
+            assertFalse(offBody["config"]!!.jsonObject["system"]!!.jsonObject["show_diagnostics_hud"]!!.jsonPrimitive.boolean)
         }
     }
 

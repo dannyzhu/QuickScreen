@@ -1,0 +1,78 @@
+name: Build Windows Client
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "core/**"
+      - "windows/**"
+      - "VERSION"
+      - ".github/workflows/build-windows.yml"
+  pull_request:
+    paths:
+      - "core/**"
+      - "windows/**"
+      - "VERSION"
+      - ".github/workflows/build-windows.yml"
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    name: Windows x64 (MyGo Native + Rust) Test & Package
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: "windows/go.mod"
+          cache-dependency-path: "windows/go.sum"
+
+      - name: Setup Rust stable (MSVC)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo registry & build outputs
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            windows -> target
+            windows/internal/qsengine/rust -> target
+            core -> target
+
+      - name: Allocate the build version once
+        shell: bash
+        run: bash scripts/bump-version.sh
+
+      - name: Run Rust workspace unit tests
+        working-directory: windows
+        run: |
+          cargo test --locked --workspace
+          cargo test --locked --manifest-path internal/qsengine/rust/Cargo.toml
+
+      - name: Check MyGo Rust native module & Go unit tests
+        working-directory: windows
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          go tool mygo native check ./internal/qsengine
+          go tool mygo vet .
+          go test ./...
+
+      - name: Build native MyGo Windows x64 release
+        working-directory: windows
+        run: go tool mygo build -platform windows/amd64 -o build
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: quickscreen-windows-x64-mygo
+          path: |
+            windows/build/windows-amd64/QuickScreen.exe
+            windows/build/windows-amd64/Qsengine.dll
+            windows/build/windows-amd64/*.exe
+          if-no-files-found: warn

@@ -1,0 +1,57 @@
+--- a/core/crates/quickscreen-core/src/session.rs
++++ b/core/crates/quickscreen-core/src/session.rs
+@@ -211,6 +211,12 @@
+     writer: &mut W,
+     msg: &ControlMessage,
+ ) -> Result<(), SessionError> {
++    #[cfg(test)]
++    if matches!(msg, ControlMessage::Welcome { .. })
++        && std::env::var_os("QS_REVIEW_FAIL_WELCOME").is_some()
++    {
++        return Err(SessionError::Closed);
++    }
+     let bytes = serde_json::to_vec(msg)?;
+     write_tcp_frame(writer, TCP_CHANNEL_CONTROL, &bytes).await
+ }
+@@ -1824,6 +1830,10 @@
+         // TCP writer task
+         tasks.push(tokio::spawn(async move {
+             while let Some(frame) = tcp_rx.recv().await {
++                #[cfg(test)]
++                if std::env::var_os("QS_REVIEW_SLOW_WRITER").is_some() {
++                    tokio::time::sleep(Duration::from_millis(80)).await;
++                }
+                 let res = match frame {
+                     OutboundTcpFrame::Control(msg) => write_control_msg(&mut writer, &msg).await,
+                     OutboundTcpFrame::Media(bytes) => {
+@@ -2152,6 +2162,22 @@
+     use super::*;
+ 
+     #[tokio::test]
++    #[ignore = "run alone with QS_REVIEW_FAIL_WELCOME=1"]
++    async fn review_failed_welcome_releases_receiver() {
++        let receiver = ReceiverServer::start(ReceiverConfig {
++            tcp_bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
++            udp_bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
++            grace_period: Duration::from_millis(100),
++            ..Default::default()
++        }).await.unwrap();
++        assert!(SenderClient::connect(receiver.tcp_addr(), SenderConfig::default()).await.is_err());
++        tokio::time::sleep(Duration::from_millis(350)).await;
++        let occupied = receiver.session_stats().await.is_some();
++        receiver.shutdown().await;
++        assert!(!occupied, "failed WELCOME left the receiver occupied");
++    }
++
++    #[tokio::test]
+     async fn receiver_session_stats_tracks_client_ip_platform_transport_and_rx_bytes() {
+         let receiver = ReceiverServer::start(ReceiverConfig {
+             tcp_bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+@@ -2245,6 +2271,7 @@
+                 }
+             }
+         }
++        eprintln!("saw_ended={saw_ended}, saw_grace={saw_grace}");
+         assert!(saw_ended, "expected immediate SessionEnded on ReceiverServer");
+         assert!(!saw_grace, "explicit BYE must NOT enter reconnect grace window");
+         assert!(receiver.session_stats().await.is_none());

@@ -171,6 +171,7 @@ data class SystemPatch(
     @SerialName("auto_start_on_boot") val autoStartOnBoot: Boolean? = null,
     @SerialName("keep_screen_on") val keepScreenOn: Boolean? = null,
     @SerialName("oled_pixel_shift") val oledPixelShift: Boolean? = null,
+    @SerialName("show_diagnostics_hud") val showDiagnosticsHud: Boolean? = null,
     @SerialName("web_port") val webPort: Int? = null,
     @SerialName("control_port") val controlPort: Int? = null,
 )

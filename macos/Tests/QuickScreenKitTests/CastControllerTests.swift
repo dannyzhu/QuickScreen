@@ -645,6 +645,31 @@ final class CastControllerTests: XCTestCase {
         XCTAssertEqual(session.windowID, 502)
     }
 
+
+    func testReviewSwitchThenAudio() async throws {
+        let (controller, _, capture, audio, transport) = makeController()
+        controller.selectedMode = .mirror
+        controller.selectedPreset = .hd1080p60
+        controller.audioToTVEnabled = false
+        await controller.refreshShareableWindows()
+        await controller.connect(to: sampleTV)
+        await controller.selectShareableWindow(sampleWindows[0])
+        capture.pauseStart = true
+        let task = Task { @MainActor in await controller.switchMode(to: .appWindow) }
+        var it = capture.startGate.stream.makeAsyncIterator()
+        let paused = await it.next()
+        await controller.setAudioToTV(true)
+        if audio.startScopes.last == .systemGlobal {
+            audio.emitPacket?(EncodedAudioPacket(ptsMs: 10, sampleRate: 48_000, channels: 2, payload: Data([1, 2, 3, 4])))
+        }
+        try? await Task.sleep(for: .milliseconds(120))
+        XCTAssertFalse(audio.startScopes.contains(.systemGlobal), "system audio capture started while switching to window")
+        XCTAssertEqual(transport.sentAudioPackets.count, 0, "desktop audio sent to transport")
+        paused?.resume()
+        await task.value
+        await controller.disconnect()
+    }
+
     func testHotSwitchFromExtendToAppWindowDestroysVirtualDisplayAndScopesAudioToPID() async throws {
         let (controller, vdisplay, capture, audio, transport) = makeController()
         controller.selectedMode = .extend

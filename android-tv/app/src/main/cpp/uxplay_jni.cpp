@@ -1,6 +1,7 @@
 #include <jni.h>
 #include <android/log.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -11,6 +12,10 @@
 #include <mutex>
 #include <string>
 #include <vector>
+
+#ifdef HAVE_QUICKSCREEN_CORE
+#include "quickscreen_core.h"
+#endif
 
 #ifdef HAVE_UXPLAY_CORE
 #include "android_dnssd_shim.h"
@@ -59,7 +64,10 @@ private:
 };
 
 struct HlsPlaybackSnapshot {
+    bool playWhenReady = true;
     bool isPlaying = false;
+    bool isReady = false;
+    bool isBuffering = true;
     double positionSec = 0.0;
     double durationSec = 0.0;
 };
@@ -80,26 +88,36 @@ struct UxPlayContext {
     jmethodID onHlsStop = nullptr;
     jmethodID onRaopAudio = nullptr;
     jmethodID onAudioFlush = nullptr;
-    jmethodID onAudioMetadata = nullptr;
+    jmethodID onRaopAudioEnded = nullptr;
+    jmethodID onMirrorEnded = nullptr;
     jmethodID onSessionEnded = nullptr;
 
+    std::mutex lifecycle;
     std::mutex mutex;
+    std::atomic<uintptr_t> mirrorOwner{0};
+    std::atomic<uintptr_t> screenAudioOwner{0};
     std::string broadcastName;
     std::string deviceId;
     std::string hwAddrStr;
     unsigned char hwAddrBytes[6] = {0};
     std::string activePin;
     std::string activeClientName = "Apple 设备";
+    std::string activeClientIp;
+    std::string activeClientModel;
     uint16_t boundPort = 0;
     unsigned char dnssdPinPw = 0;
     std::atomic<bool> running{false};
     std::atomic<bool> mirrorActive{false};
+    std::atomic<bool> hlsVideoActive{false};
     std::atomic<bool> mirrorVideoRunning{false};
     std::atomic<bool> videoPaused{false};
     std::atomic<int> openConnections{0};
     std::atomic<int64_t> lastFeedbackNs{0};
     std::atomic<int64_t> lastMirrorVideoPtsUs{0};
     std::atomic<double> clientVolumeDb{0.0};
+    std::atomic<uint64_t> rxVideoBytes{0};
+    std::atomic<uint64_t> rxVideoFrames{0};
+    std::atomic<uint64_t> rxAudioBytes{0};
 
     std::mutex hlsMutex;
     HlsPlaybackSnapshot hlsPlayback;
@@ -303,30 +321,40 @@ void androidDnssdOnUnregister(void * /*user_data*/, const char *serviceType) {
 
 void uxplayLogCb(void * /*cls*/, int level, const char *msg) {
     if (!msg) return;
-    switch (level) {
-        case LOGGER_ERR:
-        case LOGGER_CRIT:
-        case LOGGER_ALERT:
-        case LOGGER_EMERG:
-            LOGE("[UxPlay] %s", msg);
-            break;
-        case LOGGER_WARNING:
-            LOGW("[UxPlay] %s", msg);
-            break;
-        case LOGGER_INFO:
-        case LOGGER_NOTICE:
-            LOGI("[UxPlay] %s", msg);
-            break;
-        default:
-            LOGD("[UxPlay] %s", msg);
-            break;
+    if (std::strncmp(msg, "Remote: ", 8) == 0) {
+        std::string ip(msg + 8);
+        while (!ip.empty() && (ip.back() == '\r' || ip.back() == '\n' || ip.back() == ' ' || ip.back() == '\t')) {
+            ip.pop_back();
+        }
+        if (ip.rfind("::ffff:", 0) == 0) {
+            ip = ip.substr(7);
+        }
+        const auto pct = ip.find('%');
+        if (pct != std::string::npos) {
+            ip = ip.substr(0, pct);
+        }
+        if (!ip.empty()) {
+            std::lock_guard<std::mutex> lock(g_ctx.mutex);
+            g_ctx.activeClientIp = ip;
+        }
+    }
+    // Upstream messages can include private client names, URLs, or packet contents.
+    if (std::strncmp(msg, "RTSP stage=", 11) == 0) {
+        LOGI("%s", msg);
+    } else if (level <= LOGGER_WARNING) {
+        LOGW("AirPlay receiver warning (level=%d)", level);
     }
 }
 
-void cbReportClientRequest(void * /*cls*/, char * /*deviceid*/, char * /*model*/, char *name, bool *admit) {
-    if (name && name[0] != '\0') {
+void cbReportClientRequest(void * /*cls*/, char * /*deviceid*/, char *model, char *name, bool *admit) {
+    {
         std::lock_guard<std::mutex> lock(g_ctx.mutex);
-        g_ctx.activeClientName = name;
+        if (name && name[0] != '\0') {
+            g_ctx.activeClientName = name;
+        }
+        if (model && model[0] != '\0') {
+            g_ctx.activeClientModel = model;
+        }
     }
     if (admit) {
         *admit = g_ctx.running.load();
@@ -340,13 +368,38 @@ void cbConnInit(void * /*cls*/) {
 
 void notifySessionEnded(const char *reason) {
     g_ctx.mirrorActive.store(false);
+    g_ctx.hlsVideoActive.store(false);
     g_ctx.lastMirrorVideoPtsUs.store(0);
+    g_ctx.rxVideoBytes.store(0);
+    g_ctx.rxVideoFrames.store(0);
+    g_ctx.rxAudioBytes.store(0);
+    {
+        std::lock_guard<std::mutex> lock(g_ctx.mutex);
+        g_ctx.activeClientName = "Apple 设备";
+        g_ctx.activeClientIp.clear();
+        g_ctx.activeClientModel.clear();
+    }
     if (!g_ctx.vm || !g_ctx.callbackObj || !g_ctx.onSessionEnded) return;
     ScopedJniEnv scoped(g_ctx.vm);
     JNIEnv *env = scoped.get();
     if (!env) return;
     jstring jReason = env->NewStringUTF(reason ? reason : "airplay_ended");
     env->CallVoidMethod(g_ctx.callbackObj, g_ctx.onSessionEnded, jReason);
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    if (jReason) env->DeleteLocalRef(jReason);
+}
+
+void notifyMirrorEnded(void *context, const char *reason) {
+    auto owner = reinterpret_cast<uintptr_t>(context);
+    if (!owner || !g_ctx.mirrorOwner.compare_exchange_strong(owner, 0)) return;
+    g_ctx.mirrorActive.store(false);
+    g_ctx.lastMirrorVideoPtsUs.store(0);
+    if (!g_ctx.vm || !g_ctx.callbackObj || !g_ctx.onMirrorEnded) return;
+    ScopedJniEnv scoped(g_ctx.vm);
+    JNIEnv *env = scoped.get();
+    if (!env) return;
+    jstring jReason = env->NewStringUTF(reason ? reason : "airplay_mirror_ended");
+    env->CallVoidMethod(g_ctx.callbackObj, g_ctx.onMirrorEnded, jReason, static_cast<jlong>(owner));
     if (env->ExceptionCheck()) env->ExceptionClear();
     if (jReason) env->DeleteLocalRef(jReason);
 }
@@ -358,29 +411,45 @@ void cbConnDestroy(void * /*cls*/) {
         count = 0;
     }
     LOGI("UxPlay client disconnected (open=%d)", count);
-    if (count == 0) {
+    if (count == 0 && g_ctx.running.load()) {
+        g_ctx.hlsVideoActive.store(false);
         notifySessionEnded("airplay_disconnected");
     }
 }
 
-void cbConnReset(void * /*cls*/, int reason) {
+void cbConnReset(void *context, int reason) {
     LOGI("UxPlay connection reset (reason=%d)", reason);
-    notifySessionEnded("airplay_reset");
+    if (reason == 1) {
+        notifyMirrorEnded(context, "airplay_mirror_reset");
+    } else {
+        g_ctx.hlsVideoActive.store(false);
+        notifySessionEnded("airplay_play_reset");
+    }
 }
 
-void cbVideoReset(void * /*cls*/, reset_type_t resetType) {
+void cbVideoReset(void *context, reset_type_t resetType) {
     LOGI("UxPlay video_reset (type=%d)", static_cast<int>(resetType));
     g_ctx.lastMirrorVideoPtsUs.store(0);
-    if (resetType == RESET_TYPE_RTP_SHUTDOWN || resetType == RESET_TYPE_HLS_SHUTDOWN ||
-        resetType == RESET_TYPE_HLS_EOS) {
+    if (resetType == RESET_TYPE_RTP_TO_HLS_TEARDOWN || resetType == RESET_TYPE_RTP_SHUTDOWN) {
+        notifyMirrorEnded(context,
+            resetType == RESET_TYPE_RTP_TO_HLS_TEARDOWN
+                ? "airplay_rtp_to_hls_handoff"
+                : "airplay_mirror_stopped"
+        );
+    } else if (resetType == RESET_TYPE_HLS_SHUTDOWN || resetType == RESET_TYPE_HLS_EOS) {
+        g_ctx.hlsVideoActive.store(false);
         notifySessionEnded("airplay_video_stopped");
     }
 }
 
-bool ensureMirrorAdmitted(JNIEnv *env, bool isHevc, int width, int height) {
-    if (g_ctx.mirrorActive.load()) return true;
+bool ensureMirrorAdmitted(void *context, JNIEnv *env, bool isHevc, int width, int height) {
+    auto owner = reinterpret_cast<uintptr_t>(context);
+    if (!owner || owner < g_ctx.mirrorOwner.load()) return false;
+    if (g_ctx.mirrorActive.load() && g_ctx.mirrorOwner.load() == owner) return true;
     if (!env || !g_ctx.callbackObj || (!g_ctx.onMirrorStartWithFormat && !g_ctx.onMirrorStart)) return false;
-    if (!g_ctx.mirrorActive.exchange(true)) {
+    {
+        g_ctx.mirrorOwner.store(owner);
+        g_ctx.mirrorActive.store(true);
         g_ctx.lastMirrorVideoPtsUs.store(0);
         std::string clientName;
         {
@@ -396,7 +465,7 @@ bool ensureMirrorAdmitted(JNIEnv *env, bool isHevc, int width, int height) {
                 jClient,
                 isHevc ? JNI_TRUE : JNI_FALSE,
                 static_cast<jint>(width),
-                static_cast<jint>(height)
+                static_cast<jint>(height), static_cast<jlong>(owner)
             );
         } else if (g_ctx.onMirrorStart) {
             admitted = env->CallBooleanMethod(g_ctx.callbackObj, g_ctx.onMirrorStart, jClient);
@@ -406,16 +475,18 @@ bool ensureMirrorAdmitted(JNIEnv *env, bool isHevc, int width, int height) {
             admitted = JNI_FALSE;
         }
         if (jClient) env->DeleteLocalRef(jClient);
+        LOGI("AirPlay mirror admission=%s", admitted ? "accepted" : "declined");
         if (!admitted) {
             g_ctx.mirrorActive.store(false);
             return false;
         }
+        g_ctx.hlsVideoActive.store(false);
     }
     return true;
 }
 
 int cbVideoSetCodecAndSize(
-    void * /*cls*/,
+    void *context,
     video_codec_t codec,
     unsigned short widthSource,
     unsigned short heightSource,
@@ -433,7 +504,7 @@ int cbVideoSetCodecAndSize(
     int w = (widthSource > 0) ? widthSource : width;
     int h = (heightSource > 0) ? heightSource : height;
 
-    if (!ensureMirrorAdmitted(env, isHevcBool, w, h)) return -1;
+    if (!ensureMirrorAdmitted(context, env, isHevcBool, w, h)) return -1;
 
     jboolean isHevc = isHevcBool ? JNI_TRUE : JNI_FALSE;
     env->CallVoidMethod(g_ctx.callbackObj, g_ctx.onVideoFormat, isHevc, static_cast<jint>(w), static_cast<jint>(h));
@@ -441,7 +512,7 @@ int cbVideoSetCodecAndSize(
     return 0;
 }
 
-void cbVideoProcess(void * /*cls*/, raop_ntp_t * /*ntp*/, video_decode_struct *data) {
+void cbVideoProcess(void *context, raop_ntp_t * /*ntp*/, video_decode_struct *data) {
     if (!g_ctx.running.load() || !data || !data->data || data->data_len <= 0) return;
     if (!g_ctx.vm || !g_ctx.callbackObj) return;
 
@@ -449,7 +520,10 @@ void cbVideoProcess(void * /*cls*/, raop_ntp_t * /*ntp*/, video_decode_struct *d
     JNIEnv *env = scoped.get();
     if (!env) return;
 
-    if (!ensureMirrorAdmitted(env, data->is_h265, 0, 0)) return;
+    if (!ensureMirrorAdmitted(context, env, data->is_h265, 0, 0)) return;
+
+    g_ctx.rxVideoBytes.fetch_add(static_cast<uint64_t>(data->data_len));
+    g_ctx.rxVideoFrames.fetch_add(1ULL);
 
     bool hasCsd = false;
     bool hasIdr = false;
@@ -499,21 +573,47 @@ void cbVideoProcess(void * /*cls*/, raop_ntp_t * /*ntp*/, video_decode_struct *d
     }
 }
 
-void cbAudioProcess(void * /*cls*/, raop_ntp_t * /*ntp*/, audio_decode_struct *data) {
+// Each RTP stream owns one worker. Its final callback must not end a newer stream.
+std::atomic<uintptr_t> nextMediaId{0};
+std::atomic<jlong> nextAudioStreamId{0};
+thread_local jlong audioStreamId = 0;
+
+void cbAudioProcess(void *context, raop_ntp_t * /*ntp*/, audio_decode_struct *data) {
     if (!g_ctx.running.load() || !data || !data->data || data->data_len <= 0) return;
+    g_ctx.rxAudioBytes.fetch_add(static_cast<uint64_t>(data->data_len));
     if (!g_ctx.vm || !g_ctx.callbackObj || !g_ctx.onRaopAudio) return;
+
+    const uint8_t *payload = data->data;
+    int length = data->data_len;
+    jint ct = data->ct;
+#ifdef HAVE_QUICKSCREEN_CORE
+    // ALAC is optional in Android MediaCodec. Decode on the RTP worker, then use
+    // the same PCM path and sender timestamps as uncompressed AirPlay audio.
+    constexpr jint kAlac = 2, kPcm = 1;
+    uint8_t pcm[QS_RAOP_PCM_BYTES]{};
+    if (ct == kAlac) {
+        length = qs_raop_decode_alac(payload, length, pcm, sizeof(pcm));
+        if (length <= 0 || length > static_cast<int>(sizeof(pcm))) return;
+        payload = pcm;
+        ct = kPcm;
+        if (!audioStreamId) LOGI("RAOP ALAC software decoder active (44100 Hz, stereo)");
+    }
+#endif
 
     ScopedJniEnv scoped(g_ctx.vm);
     JNIEnv *env = scoped.get();
     if (!env) return;
 
-    jbyteArray arr = env->NewByteArray(static_cast<jsize>(data->data_len));
+    jbyteArray arr = env->NewByteArray(length);
     if (!arr) return;
-    env->SetByteArrayRegion(arr, 0, static_cast<jsize>(data->data_len), reinterpret_cast<const jbyte *>(data->data));
+    env->SetByteArrayRegion(arr, 0, length, reinterpret_cast<const jbyte *>(payload));
 
     const uint64_t fallbackRealtimeNs = (data->ntp_time_local > 0ULL) ? 0ULL : currentRealtimeNs();
     jlong ptsMs = static_cast<jlong>(resolveRaopAudioPtsMs(data->ntp_time_local, fallbackRealtimeNs));
-    env->CallVoidMethod(g_ctx.callbackObj, g_ctx.onRaopAudio, static_cast<jint>(data->ct), arr, ptsMs);
+    if (!audioStreamId) audioStreamId = ++nextAudioStreamId;
+    env->CallVoidMethod(g_ctx.callbackObj, g_ctx.onRaopAudio, ct, arr, ptsMs, audioStreamId,
+                        static_cast<jlong>(reinterpret_cast<uintptr_t>(context)),
+                        g_ctx.screenAudioOwner.load() == reinterpret_cast<uintptr_t>(context) ? JNI_TRUE : JNI_FALSE);
     if (env->ExceptionCheck()) env->ExceptionClear();
     env->DeleteLocalRef(arr);
 }
@@ -527,70 +627,14 @@ void cbAudioFlush(void * /*cls*/) {
     if (env->ExceptionCheck()) env->ExceptionClear();
 }
 
-static bool parseDmapHeader(const uint8_t *hdr, char tagOut[5], int &lenOut) {
-    for (int i = 0; i < 4; ++i) {
-        if (hdr[i] < 0x20 || hdr[i] > 0x7E) return false;
-        tagOut[i] = static_cast<char>(hdr[i]);
-    }
-    tagOut[4] = '\0';
-    lenOut = (static_cast<int>(hdr[4]) << 24) |
-             (static_cast<int>(hdr[5]) << 16) |
-             (static_cast<int>(hdr[6]) << 8) |
-             static_cast<int>(hdr[7]);
-    return lenOut >= 0;
-}
-
-void cbAudioSetMetadata(void * /*cls*/, const void *buffer, int buflen) {
-    if (!buffer || buflen < 8) return;
-    const auto *p = static_cast<const uint8_t *>(buffer);
-    char tag[5] = {0};
-    int len = 0;
-    if (!parseDmapHeader(p, tag, len) || std::strcmp(tag, "mlit") != 0) return;
-    p += 8;
-    buflen -= 8;
-    if (len < buflen) buflen = len;
-
-    std::string title, artist, album;
-    while (buflen >= 8) {
-        int itemLen = 0;
-        if (!parseDmapHeader(p, tag, itemLen)) break;
-        p += 8;
-        buflen -= 8;
-        if (itemLen > buflen) break;
-        if (std::strcmp(tag, "minm") == 0) {
-            title.assign(reinterpret_cast<const char *>(p), static_cast<size_t>(itemLen));
-        } else if (std::strcmp(tag, "asar") == 0) {
-            artist.assign(reinterpret_cast<const char *>(p), static_cast<size_t>(itemLen));
-        } else if (std::strcmp(tag, "asal") == 0) {
-            album.assign(reinterpret_cast<const char *>(p), static_cast<size_t>(itemLen));
-        }
-        p += itemLen;
-        buflen -= itemLen;
-    }
-
-    if (title.empty() && artist.empty() && album.empty()) return;
-    if (!g_ctx.vm || !g_ctx.callbackObj || !g_ctx.onAudioMetadata) return;
-
+void cbAudioStreamEnded(void * /*cls*/) {
+    if (!audioStreamId || !g_ctx.running.load() || !g_ctx.vm ||
+        !g_ctx.callbackObj || !g_ctx.onRaopAudioEnded) return;
     ScopedJniEnv scoped(g_ctx.vm);
     JNIEnv *env = scoped.get();
     if (!env) return;
-
-    std::string clientName;
-    {
-        std::lock_guard<std::mutex> lock(g_ctx.mutex);
-        clientName = g_ctx.activeClientName;
-    }
-
-    jstring jClient = env->NewStringUTF(clientName.c_str());
-    jstring jTitle = env->NewStringUTF(title.c_str());
-    jstring jArtist = env->NewStringUTF(artist.c_str());
-    jstring jAlbum = env->NewStringUTF(album.c_str());
-    env->CallVoidMethod(g_ctx.callbackObj, g_ctx.onAudioMetadata, jClient, jTitle, jArtist, jAlbum);
+    env->CallVoidMethod(g_ctx.callbackObj, g_ctx.onRaopAudioEnded, audioStreamId);
     if (env->ExceptionCheck()) env->ExceptionClear();
-    if (jClient) env->DeleteLocalRef(jClient);
-    if (jTitle) env->DeleteLocalRef(jTitle);
-    if (jArtist) env->DeleteLocalRef(jArtist);
-    if (jAlbum) env->DeleteLocalRef(jAlbum);
 }
 
 void cbOnVideoPlay(void * /*cls*/, const char *location, const float startPosition) {
@@ -606,10 +650,17 @@ void cbOnVideoPlay(void * /*cls*/, const char *location, const float startPositi
     }
     {
         std::lock_guard<std::mutex> lock(g_ctx.hlsMutex);
-        g_ctx.hlsPlayback.isPlaying = true;
-        g_ctx.hlsPlayback.positionSec = static_cast<double>(startPosition);
+        g_ctx.hlsPlayback.playWhenReady = true;
+        g_ctx.hlsPlayback.isPlaying = false;
+        g_ctx.hlsPlayback.isReady = false;
+        g_ctx.hlsPlayback.isBuffering = true;
+        g_ctx.hlsPlayback.positionSec = std::max(0.0, static_cast<double>(startPosition));
         g_ctx.hlsPlayback.durationSec = 0.0;
     }
+    LOGI("UxPlay on_video_play: start=%.3f", startPosition);
+    g_ctx.mirrorActive.store(false);
+    g_ctx.lastMirrorVideoPtsUs.store(0);
+    g_ctx.hlsVideoActive.store(true);
 
     jstring jClient = env->NewStringUTF(clientName.c_str());
     jstring jUrl = env->NewStringUTF(location);
@@ -620,6 +671,11 @@ void cbOnVideoPlay(void * /*cls*/, const char *location, const float startPositi
 }
 
 void cbOnVideoScrub(void * /*cls*/, const float position) {
+    {
+        std::lock_guard<std::mutex> lock(g_ctx.hlsMutex);
+        g_ctx.hlsPlayback.positionSec = std::max(0.0, static_cast<double>(position));
+    }
+    LOGI("UxPlay on_video_scrub: %.3f", position);
     if (!g_ctx.vm || !g_ctx.callbackObj || !g_ctx.onHlsScrub) return;
     ScopedJniEnv scoped(g_ctx.vm);
     JNIEnv *env = scoped.get();
@@ -629,6 +685,15 @@ void cbOnVideoScrub(void * /*cls*/, const float position) {
 }
 
 void cbOnVideoRate(void * /*cls*/, const float rate) {
+    const bool wantPlay = (rate > 0.01f);
+    {
+        std::lock_guard<std::mutex> lock(g_ctx.hlsMutex);
+        g_ctx.hlsPlayback.playWhenReady = wantPlay;
+        if (!wantPlay) {
+            g_ctx.hlsPlayback.isPlaying = false;
+        }
+    }
+    LOGI("UxPlay on_video_rate: %.3f (wantPlay=%d)", rate, wantPlay ? 1 : 0);
     if (!g_ctx.vm || !g_ctx.callbackObj || !g_ctx.onHlsRate) return;
     ScopedJniEnv scoped(g_ctx.vm);
     JNIEnv *env = scoped.get();
@@ -638,9 +703,12 @@ void cbOnVideoRate(void * /*cls*/, const float rate) {
 }
 
 void cbOnVideoStop(void * /*cls*/) {
+    g_ctx.hlsVideoActive.store(false);
     {
         std::lock_guard<std::mutex> lock(g_ctx.hlsMutex);
+        g_ctx.hlsPlayback.playWhenReady = false;
         g_ctx.hlsPlayback.isPlaying = false;
+        g_ctx.hlsPlayback.isBuffering = false;
     }
     if (!g_ctx.vm || !g_ctx.callbackObj || !g_ctx.onHlsStop) return;
     ScopedJniEnv scoped(g_ctx.vm);
@@ -657,15 +725,16 @@ void cbOnVideoAcquirePlaybackInfo(void * /*cls*/, playback_info_t *info) {
         std::lock_guard<std::mutex> lock(g_ctx.hlsMutex);
         snap = g_ctx.hlsPlayback;
     }
+    const bool effectiveActiveRate = snap.isPlaying || (snap.playWhenReady && snap.isBuffering);
     info->duration = snap.durationSec;
     info->position = snap.positionSec;
     info->seek_start = 0.0;
     info->seek_duration = snap.durationSec;
-    info->rate = snap.isPlaying ? 1.0f : 0.0f;
+    info->rate = effectiveActiveRate ? 1.0f : 0.0f;
     info->ready_to_play = true;
-    info->playback_buffer_empty = false;
-    info->playback_buffer_full = true;
-    info->playback_likely_to_keep_up = true;
+    info->playback_buffer_empty = (snap.isBuffering && !snap.isReady);
+    info->playback_buffer_full = (snap.isReady && !snap.isBuffering);
+    info->playback_likely_to_keep_up = (snap.isReady || !snap.isBuffering);
 }
 
 float cbOnVideoPlaylistRemove(void * /*cls*/) {
@@ -724,31 +793,19 @@ void cbVideoFlush(void * /*cls*/) {
     LOGD("UxPlay video_flush");
 }
 
-void cbAudioSetCoverart(void * /*cls*/, const void * /*buffer*/, int buflen) {
-    LOGD("UxPlay audio_set_coverart (%d bytes)", buflen);
-}
-
-void cbAudioStopCoverartRendering(void * /*cls*/) {
-    LOGD("UxPlay audio_stop_coverart_rendering");
-}
-
-void cbAudioRemoteControlId(void * /*cls*/, const char *dacpId, const char *activeRemoteHeader) {
-    LOGD("UxPlay audio_remote_control_id (dacp=%s, activeRemote=%s)",
-         dacpId ? dacpId : "", activeRemoteHeader ? activeRemoteHeader : "");
-}
-
 void cbAudioSetProgress(void * /*cls*/, uint32_t * /*start*/, uint32_t * /*curr*/, uint32_t * /*end*/) {
     // Optional playback progress update for RAOP audio
 }
 
 void cbAudioGetFormat(
-    void * /*cls*/,
+    void *context,
     unsigned char *ct,
     unsigned short *spf,
     bool *usingScreen,
     bool *isMedia,
     uint64_t *audioFormat
 ) {
+    if (usingScreen && *usingScreen) g_ctx.screenAudioOwner.store(reinterpret_cast<uintptr_t>(context));
     LOGD("UxPlay audio_get_format (ct=%u, spf=%u, screen=%d, media=%d, fmt=%llu)",
          ct ? static_cast<unsigned>(*ct) : 0U,
          spf ? static_cast<unsigned>(*spf) : 0U,
@@ -766,9 +823,8 @@ void cbDisplayPin(void * /*cls*/, char *pin) {
     LOGI("UxPlay display_pin requested (len=%zu)", pin ? std::strlen(pin) : 0U);
 }
 
-void cbRegisterClient(void * /*cls*/, const char *deviceId, const char * /*pkStr*/, const char *name) {
-    LOGI("UxPlay register_client (device=%s, name=%s)",
-         deviceId ? deviceId : "", name ? name : "");
+void cbRegisterClient(void *, const char *, const char *, const char *) {
+    // Do not log sender identifiers.
 }
 
 bool cbCheckRegister(void * /*cls*/, const char * /*pkStr*/) {
@@ -790,6 +846,7 @@ raop_callbacks_t buildRaopCallbacks() {
     raop_callbacks_t raopCbs{};
     std::memset(&raopCbs, 0, sizeof(raopCbs));
     raopCbs.cls = &g_ctx;
+    raopCbs.new_media_context = []() -> void * { return reinterpret_cast<void *>(++nextMediaId); };
     raopCbs.audio_process = cbAudioProcess;
     raopCbs.video_process = cbVideoProcess;
     raopCbs.video_pause = cbVideoPause;
@@ -804,10 +861,8 @@ raop_callbacks_t buildRaopCallbacks() {
     raopCbs.video_flush = cbVideoFlush;
     raopCbs.audio_set_client_volume = cbAudioSetClientVolume;
     raopCbs.audio_set_volume = cbAudioSetVolume;
-    raopCbs.audio_set_metadata = cbAudioSetMetadata;
-    raopCbs.audio_set_coverart = cbAudioSetCoverart;
-    raopCbs.audio_stop_coverart_rendering = cbAudioStopCoverartRendering;
-    raopCbs.audio_remote_control_id = cbAudioRemoteControlId;
+    raopCbs.audio_stream_ended = cbAudioStreamEnded;
+    // Public displays do not subscribe to track metadata, artwork or remote IDs.
     raopCbs.audio_set_progress = cbAudioSetProgress;
     raopCbs.audio_get_format = cbAudioGetFormat;
     raopCbs.mirror_video_running = cbMirrorVideoRunning;
@@ -848,10 +903,7 @@ bool validateRaopCallbacks(const raop_callbacks_t &cbs) {
         {"video_flush", cbs.video_flush != nullptr},
         {"audio_set_client_volume", cbs.audio_set_client_volume != nullptr},
         {"audio_set_volume", cbs.audio_set_volume != nullptr},
-        {"audio_set_metadata", cbs.audio_set_metadata != nullptr},
-        {"audio_set_coverart", cbs.audio_set_coverart != nullptr},
-        {"audio_stop_coverart_rendering", cbs.audio_stop_coverart_rendering != nullptr},
-        {"audio_remote_control_id", cbs.audio_remote_control_id != nullptr},
+        {"audio_stream_ended", cbs.audio_stream_ended != nullptr},
         {"audio_set_progress", cbs.audio_set_progress != nullptr},
         {"audio_get_format", cbs.audio_get_format != nullptr},
         {"mirror_video_running", cbs.mirror_video_running != nullptr},
@@ -913,24 +965,31 @@ bool reinitAndRegisterDnssdLocked() {
     return (r1 == 0 && r2 == 0);
 }
 
-void teardownNativeLocked() {
+// Start/stop are serialized. HTTP shutdown joins workers whose callbacks need mutex.
+void teardownNativeLocked(std::unique_lock<std::mutex> &lock) {
     g_ctx.running.store(false);
     g_ctx.mirrorActive.store(false);
+    g_ctx.mirrorOwner.store(0);
+    g_ctx.hlsVideoActive.store(false);
     g_ctx.mirrorVideoRunning.store(false);
     g_ctx.videoPaused.store(false);
-    g_ctx.openConnections.store(0);
     g_ctx.lastMirrorVideoPtsUs.store(0);
-    if (g_ctx.dnssd) {
-        dnssd_unregister_raop(g_ctx.dnssd);
-        dnssd_unregister_airplay(g_ctx.dnssd);
-        dnssd_destroy(g_ctx.dnssd);
-        g_ctx.dnssd = nullptr;
+    auto *raop = g_ctx.raop;
+    auto *dns = g_ctx.dnssd;
+    g_ctx.raop = nullptr;
+    g_ctx.dnssd = nullptr;
+    lock.unlock();
+    if (raop) {
+        raop_stop_httpd(raop);
+        raop_destroy(raop);
     }
-    if (g_ctx.raop) {
-        raop_stop_httpd(g_ctx.raop);
-        raop_destroy(g_ctx.raop);
-        g_ctx.raop = nullptr;
+    if (dns) {
+        dnssd_unregister_raop(dns);
+        dnssd_unregister_airplay(dns);
+        dnssd_destroy(dns);
     }
+    lock.lock();
+    g_ctx.openConnections.store(0);
     g_ctx.boundPort = 0;
     android_dnssd_set_callbacks(nullptr, nullptr);
 }
@@ -950,10 +1009,12 @@ Java_com_quickscreen_tv_airplay_UxPlayBridge_nativeStart(
     jint airplayPort,
     jint raopPort
 ) {
-    std::lock_guard<std::mutex> lock(g_ctx.mutex);
+    std::lock_guard<std::mutex> lifecycle(g_ctx.lifecycle);
+    std::unique_lock<std::mutex> lock(g_ctx.mutex);
+    g_ctx.hlsVideoActive.store(false);
     g_ctx.lastMirrorVideoPtsUs.store(0);
 #ifdef HAVE_UXPLAY_CORE
-    teardownNativeLocked();
+    teardownNativeLocked(lock);
 #endif
 
     env->GetJavaVM(&g_ctx.vm);
@@ -966,16 +1027,17 @@ Java_com_quickscreen_tv_airplay_UxPlayBridge_nativeStart(
     g_ctx.onRegisterMdns = env->GetMethodID(cls, "onNativeRegisterMdns", "(Ljava/lang/String;Ljava/lang/String;I[B)Z");
     g_ctx.onUnregisterMdns = env->GetMethodID(cls, "onNativeUnregisterMdns", "(Ljava/lang/String;)V");
     g_ctx.onMirrorStart = env->GetMethodID(cls, "onNativeMirrorStart", "(Ljava/lang/String;)Z");
-    g_ctx.onMirrorStartWithFormat = env->GetMethodID(cls, "onNativeMirrorStartWithFormat", "(Ljava/lang/String;ZII)Z");
+    g_ctx.onMirrorStartWithFormat = env->GetMethodID(cls, "onNativeMirrorStartWithFormat", "(Ljava/lang/String;ZIIJ)Z");
     g_ctx.onVideoFormat = env->GetMethodID(cls, "onNativeVideoFormat", "(ZII)V");
     g_ctx.onVideoNal = env->GetMethodID(cls, "onNativeVideoNal", "([BJZZZ)V");
     g_ctx.onHlsUrl = env->GetMethodID(cls, "onNativeHlsUrl", "(Ljava/lang/String;Ljava/lang/String;D)Z");
     g_ctx.onHlsScrub = env->GetMethodID(cls, "onNativeHlsScrub", "(D)V");
     g_ctx.onHlsRate = env->GetMethodID(cls, "onNativeHlsRate", "(F)V");
     g_ctx.onHlsStop = env->GetMethodID(cls, "onNativeHlsStop", "()V");
-    g_ctx.onRaopAudio = env->GetMethodID(cls, "onNativeRaopAudio", "(I[BJ)V");
+    g_ctx.onRaopAudio = env->GetMethodID(cls, "onNativeRaopAudio", "(I[BJJJZ)V");
     g_ctx.onAudioFlush = env->GetMethodID(cls, "onNativeAudioFlush", "()V");
-    g_ctx.onAudioMetadata = env->GetMethodID(cls, "onNativeAudioMetadata", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V");
+    g_ctx.onRaopAudioEnded = env->GetMethodID(cls, "onNativeRaopAudioEnded", "(J)V");
+    g_ctx.onMirrorEnded = env->GetMethodID(cls, "onNativeMirrorEnded", "(Ljava/lang/String;J)V");
     g_ctx.onSessionEnded = env->GetMethodID(cls, "onNativeSessionEnded", "(Ljava/lang/String;)V");
     env->DeleteLocalRef(cls);
 
@@ -1009,7 +1071,7 @@ Java_com_quickscreen_tv_airplay_UxPlayBridge_nativeStart(
     );
     if (!g_ctx.dnssd || dnssdErr != DNSSD_ERROR_NOERROR) {
         LOGE("dnssd_init failed: err=%d", dnssdErr);
-        teardownNativeLocked();
+        teardownNativeLocked(lock);
         return 0;
     }
     configureDnssdFeatures(g_ctx.dnssd);
@@ -1017,14 +1079,14 @@ Java_com_quickscreen_tv_airplay_UxPlayBridge_nativeStart(
     raop_callbacks_t raopCbs = buildRaopCallbacks();
     if (!validateRaopCallbacks(raopCbs)) {
         LOGE("Aborting UxPlay startup because raop_callbacks_t validation failed");
-        teardownNativeLocked();
+        teardownNativeLocked(lock);
         return 0;
     }
 
     g_ctx.raop = raop_init(&raopCbs);
     if (!g_ctx.raop) {
         LOGE("raop_init failed");
-        teardownNativeLocked();
+        teardownNativeLocked(lock);
         return 0;
     }
     raop_set_log_callback(g_ctx.raop, uxplayLogCb, nullptr);
@@ -1032,7 +1094,7 @@ Java_com_quickscreen_tv_airplay_UxPlayBridge_nativeStart(
 
     if (raop_init2(g_ctx.raop, 1 /* nohold */, g_ctx.hwAddrStr.c_str(), "") != 0) {
         LOGE("raop_init2 failed");
-        teardownNativeLocked();
+        teardownNativeLocked(lock);
         return 0;
     }
 
@@ -1057,7 +1119,7 @@ Java_com_quickscreen_tv_airplay_UxPlayBridge_nativeStart(
     }
     if (started <= 0 || boundPort == 0) {
         LOGE("raop_start_httpd failed completely (rc=%d)", started);
-        teardownNativeLocked();
+        teardownNativeLocked(lock);
         return 0;
     }
 
@@ -1171,7 +1233,6 @@ Java_com_quickscreen_tv_airplay_UxPlayBridge_nativeSelfTestCallbacks(
 
     // Exercise auxiliary optional callbacks safely
     cbs.video_flush(cbs.cls);
-    cbs.audio_stop_coverart_rendering(cbs.cls);
     const char *customProfile = nullptr;
     cbs.get_custom_profile(cbs.cls, &customProfile);
     if (!customProfile || std::strstr(customProfile, "VP9:0,0") == nullptr) {
@@ -1217,6 +1278,7 @@ Java_com_quickscreen_tv_airplay_UxPlayBridge_nativeDisconnectCurrent(
     std::string reasonStr = jstringToStd(env, reason);
     LOGI("UxPlay disconnecting active sessions (reason='%s')", reasonStr.c_str());
     g_ctx.mirrorActive.store(false);
+    g_ctx.hlsVideoActive.store(false);
     g_ctx.lastMirrorVideoPtsUs.store(0);
 #ifdef HAVE_UXPLAY_CORE
     if (g_ctx.raop) {
@@ -1230,14 +1292,68 @@ JNIEXPORT void JNICALL
 Java_com_quickscreen_tv_airplay_UxPlayBridge_nativeReportHlsPlayback(
     JNIEnv * /*env*/,
     jobject /*thiz*/,
+    jboolean playWhenReady,
     jboolean isPlaying,
+    jboolean isReady,
+    jboolean isBuffering,
     jdouble positionSec,
     jdouble durationSec
 ) {
     std::lock_guard<std::mutex> lock(g_ctx.hlsMutex);
+    g_ctx.hlsPlayback.playWhenReady = (playWhenReady == JNI_TRUE);
     g_ctx.hlsPlayback.isPlaying = (isPlaying == JNI_TRUE);
-    g_ctx.hlsPlayback.positionSec = positionSec;
-    g_ctx.hlsPlayback.durationSec = durationSec;
+    g_ctx.hlsPlayback.isReady = (isReady == JNI_TRUE);
+    g_ctx.hlsPlayback.isBuffering = (isBuffering == JNI_TRUE);
+    g_ctx.hlsPlayback.positionSec = std::max(0.0, static_cast<double>(positionSec));
+    if (durationSec > 0.0) {
+        g_ctx.hlsPlayback.durationSec = static_cast<double>(durationSec);
+    }
+}
+
+static std::string escapeJsonString(const std::string &in) {
+    std::string out;
+    out.reserve(in.size() + 8);
+    for (char c : in) {
+        switch (c) {
+            case '\\': out += "\\\\"; break;
+            case '"': out += "\\\""; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (static_cast<unsigned char>(c) >= 0x20) {
+                    out += c;
+                }
+                break;
+        }
+    }
+    return out;
+}
+
+JNIEXPORT jstring JNICALL
+Java_com_quickscreen_tv_airplay_UxPlayBridge_nativeGetDiagnosticsJson(
+    JNIEnv *env,
+    jobject /*thiz*/
+) {
+    std::string clientName;
+    std::string clientIp;
+    std::string clientModel;
+    {
+        std::lock_guard<std::mutex> lock(g_ctx.mutex);
+        clientName = g_ctx.activeClientName;
+        clientIp = g_ctx.activeClientIp;
+        clientModel = g_ctx.activeClientModel;
+    }
+    const unsigned long long vBytes = static_cast<unsigned long long>(g_ctx.rxVideoBytes.load());
+    const unsigned long long vFrames = static_cast<unsigned long long>(g_ctx.rxVideoFrames.load());
+    const unsigned long long aBytes = static_cast<unsigned long long>(g_ctx.rxAudioBytes.load());
+    std::string json = "{\"client_name\":\"" + escapeJsonString(clientName) +
+        "\",\"client_ip\":\"" + escapeJsonString(clientIp) +
+        "\",\"client_model\":\"" + escapeJsonString(clientModel) +
+        "\",\"rx_video_bytes\":" + std::to_string(vBytes) +
+        ",\"rx_video_frames\":" + std::to_string(vFrames) +
+        ",\"rx_audio_bytes\":" + std::to_string(aBytes) + "}";
+    return env->NewStringUTF(json.c_str());
 }
 
 JNIEXPORT void JNICALL
@@ -1245,9 +1361,10 @@ Java_com_quickscreen_tv_airplay_UxPlayBridge_nativeStop(
     JNIEnv *env,
     jobject /*thiz*/
 ) {
-    std::lock_guard<std::mutex> lock(g_ctx.mutex);
+    std::lock_guard<std::mutex> lifecycle(g_ctx.lifecycle);
+    std::unique_lock<std::mutex> lock(g_ctx.mutex);
 #ifdef HAVE_UXPLAY_CORE
-    teardownNativeLocked();
+    teardownNativeLocked(lock);
 #else
     g_ctx.running.store(false);
 #endif

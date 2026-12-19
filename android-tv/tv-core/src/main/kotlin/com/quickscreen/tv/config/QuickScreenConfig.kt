@@ -193,6 +193,7 @@ data class SystemConfig(
     @SerialName("auto_start_on_boot") val autoStartOnBoot: Boolean = true,
     @SerialName("keep_screen_on") val keepScreenOn: Boolean = true,
     @SerialName("oled_pixel_shift") val oledPixelShift: Boolean = false,
+    @SerialName("show_diagnostics_hud") val showDiagnosticsHud: Boolean = false,
     @SerialName("web_port") val webPort: Int = DEFAULT_WEB_PORT,
     @SerialName("control_port") val controlPort: Int = DEFAULT_CONTROL_PORT,
 ) {

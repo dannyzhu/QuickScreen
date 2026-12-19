@@ -139,7 +139,7 @@ raop_handler_info(raop_conn_t *conn,
     plist_t name_node = plist_new_string(name);
     plist_dict_set_item(res_node, "name", name_node);
 
-    plist_t pi_node = plist_new_string(AIRPLAY_PI);
+    plist_t pi_node = plist_new_string(raop->dnssd->pairing_id);
     plist_dict_set_item(res_node, "pi", pi_node);
 
     plist_t vv_node = plist_new_uint(strtol(AIRPLAY_VV, NULL, 10));
@@ -998,9 +998,14 @@ raop_handler_setup(raop_conn_t *conn,
         conn->raop_ntp = raop_ntp_init(raop->logger, &raop->callbacks, remote,
                                        conn->remotelen, (unsigned short) timing_rport, &time_protocol);
         raop_ntp_start(conn->raop_ntp, &timing_lport);
-        conn->raop_rtp = raop_rtp_init(raop->logger, &raop->callbacks, conn->raop_ntp,
+        raop_callbacks_t media_callbacks = raop->callbacks;
+        if (media_callbacks.new_media_context) {
+            media_callbacks.cls = media_callbacks.new_media_context();
+        }
+        conn->media_cls = media_callbacks.cls;
+        conn->raop_rtp = raop_rtp_init(raop->logger, &media_callbacks, conn->raop_ntp,
                                        remote, conn->remotelen, aeskey, aesiv);
-        conn->raop_rtp_mirror = raop_rtp_mirror_init(raop->logger, &raop->callbacks,
+        conn->raop_rtp_mirror = raop_rtp_mirror_init(raop->logger, &media_callbacks,
                                                      conn->raop_ntp, remote, conn->remotelen, aeskey);
 
         /* the event port is not used in mirror mode or audio mode */
@@ -1103,7 +1108,7 @@ raop_handler_setup(raop_conn_t *conn,
                         usingScreen = false;
                     }
 
-                    raop->callbacks.audio_get_format(raop->callbacks.cls, &ct, &spf, &usingScreen, &isMedia, &audioFormat);
+                    raop->callbacks.audio_get_format(conn->media_cls, &ct, &spf, &usingScreen, &isMedia, &audioFormat);
                 }
 
                 if (conn->raop_rtp) {
@@ -1241,6 +1246,7 @@ raop_handler_set_parameter(raop_conn_t *conn,
         }
     } else if (!strcmp(content_type, "image/jpeg") || !strcmp(content_type, "image/png")) {
         logger_log(raop->logger, LOGGER_DEBUG, "Got image data of %d bytes", datalen);
+        if (!raop->callbacks.audio_set_coverart) return;
         if (conn->raop_rtp) {
             raop_rtp_set_coverart(conn->raop_rtp, data, datalen);
         } else {
@@ -1248,6 +1254,7 @@ raop_handler_set_parameter(raop_conn_t *conn,
         }
     } else if (!strcmp(content_type, "application/x-dmap-tagged")) {
         logger_log(raop->logger, LOGGER_DEBUG, "Got metadata of %d bytes", datalen);
+        if (!raop->callbacks.audio_set_metadata) return;
         if (conn->raop_rtp) {
             raop_rtp_set_metadata(conn->raop_rtp, data, datalen);
         } else {
@@ -1360,7 +1367,11 @@ raop_handler_teardown(raop_conn_t *conn,
     logger_log(raop->logger, LOGGER_DEBUG, "TEARDOWN request,  96=%d, 110=%d", teardown_96, teardown_110);
   
     http_response_add_header(response, "Connection", "close");
-  
+
+    bool hls_handoff_active = raop->hls_pending ||
+                              (raop->current_video >= 0) ||
+                              (httpd_count_connection_type(raop->httpd, CONNECTION_TYPE_AIRPLAY) > 0);
+
     if (teardown_96) {
         if (conn->raop_rtp) {
             /* Stop our audio RTP session */
@@ -1371,10 +1382,10 @@ raop_handler_teardown(raop_conn_t *conn,
             }
         }
     } else if (teardown_110) {
-        if (raop->hls_pending) {
-            raop->callbacks.video_reset(raop->callbacks.cls, RESET_TYPE_RTP_TO_HLS_TEARDOWN);
+        if (hls_handoff_active) {
+            raop->callbacks.video_reset(conn->media_cls, RESET_TYPE_RTP_TO_HLS_TEARDOWN);
         } else {
-            raop->callbacks.video_reset(raop->callbacks.cls, RESET_TYPE_RTP_SHUTDOWN);
+            raop->callbacks.video_reset(conn->media_cls, RESET_TYPE_RTP_SHUTDOWN);
         }
         if (conn->raop_rtp_mirror) {
         /* Stop our video RTP session */
@@ -1390,11 +1401,15 @@ raop_handler_teardown(raop_conn_t *conn,
             raop_rtp_mirror_destroy(conn->raop_rtp_mirror);
             conn->raop_rtp_mirror = NULL;
             /*fix for iOS >= 27 (does not send teardown_110 when mirrroring is stopped) */
-            raop->callbacks.video_reset(raop->callbacks.cls, RESET_TYPE_RTP_SHUTDOWN);
+            if (hls_handoff_active) {
+                raop->callbacks.video_reset(conn->media_cls, RESET_TYPE_RTP_TO_HLS_TEARDOWN);
+            } else {
+                raop->callbacks.video_reset(conn->media_cls, RESET_TYPE_RTP_SHUTDOWN);
+            }
         }
         /* shut down any HLS connections */
         int hls_count = httpd_count_connection_type(raop->httpd, CONNECTION_TYPE_HLS);
-        if (hls_count) {
+        if (hls_count && !hls_handoff_active) {
             raop->callbacks.video_reset(raop->callbacks.cls, RESET_TYPE_HLS_SHUTDOWN);
         }
     }

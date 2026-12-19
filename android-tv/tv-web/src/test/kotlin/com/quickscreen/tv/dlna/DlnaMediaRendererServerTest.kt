@@ -227,6 +227,13 @@ class DlnaMediaRendererServerTest {
             )
             assertEquals(200, protoResp.statusCode)
             assertTrue(protoResp.body.contains("application/vnd.apple.mpegurl"))
+            assertTrue(protoResp.body.contains("audio/mpegurl"))
+            assertTrue(protoResp.body.contains("audio/x-mpegurl"))
+            assertTrue(protoResp.body.contains("video/x-flv"))
+            assertTrue(protoResp.body.contains("video/flv"))
+            assertTrue(protoResp.body.contains("video/mp2t"))
+            assertTrue(protoResp.body.contains("application/dash+xml"))
+            assertTrue(protoResp.body.contains("http-get:*:*:*"))
 
             // 6. Stop returns coordinator to IDLE
             val stopResp = sendRawHttp(

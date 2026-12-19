@@ -1,0 +1,12 @@
+QuickScreen Windows Virtual Display Driver (IddCx) Third-Party Components
+=========================================================================
+
+1. Virtual Display Driver (MttVDD) 26.12.3
+   - Project: https://github.com/VirtualDrivers/Virtual-Display-Driver
+   - Files: MttVDD.inf, MttVDD.cat, MttVDD.dll, vdd_settings.xml
+   - License: MIT License (SignPath signed open-source IddCx driver)
+
+2. nefcon v1.21.1
+   - Project: https://github.com/nefarius/nefcon
+   - Files: nefconw.exe, nefconc.exe
+   - License: MIT License

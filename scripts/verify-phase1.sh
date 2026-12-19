@@ -96,15 +96,19 @@ verify_core() {
 
   pushd "$ROOT_DIR/core" >/dev/null
   cargo fmt --all -- --check || fail "cargo fmt --all -- --check failed in core/"
-  cargo clippy --all-targets --workspace -- -D warnings || fail "cargo clippy failed in core/"
+  cargo clippy --locked --all-targets --workspace -- -D warnings || fail "cargo clippy failed in core/"
 
   local test_out
-  test_out="$(cargo test --workspace 2>&1 | tee /dev/stderr)"
+  test_out="$(cargo test --locked --workspace 2>&1 | tee /dev/stderr)"
   check_no_deployment_target_warning "verify_core (cargo test)" "$test_out"
   CORE_TEST_COUNT="$(printf "%s\n" "$test_out" | awk '/test result: ok\./ { sum += $4 } END { print sum+0 }')"
   if [[ "$CORE_TEST_COUNT" -le 0 ]]; then
     fail "Expected >0 passing Rust tests in core/"
   fi
+
+  # Run fault injection separately so other sessions never see the test switches.
+  QS_REVIEW_FAIL_WELCOME=1 cargo test --locked --lib review_failed_welcome_releases_receiver -- --ignored
+  QS_REVIEW_SLOW_WRITER=1 cargo test --locked --lib arc_sender_send_bye_and_shutdown_ends_session_immediately_without_grace
 
   local build_out
   if rustup target list --installed 2>/dev/null | grep -q '^aarch64-apple-darwin$' \
@@ -134,6 +138,7 @@ verify_core() {
 
 verify_android() {
   log_section "2. Android TV & Embedded Ktor Web Admin (android-tv/)"
+  "$ROOT_DIR/scripts/test-build-version.sh"
   require_file "$ROOT_DIR/android-tv/LICENSE-GPL3"
   [[ -x "$ROOT_DIR/android-tv/gradlew" ]] || fail "android-tv/gradlew missing or not executable"
 
@@ -337,11 +342,12 @@ verify_emulator() {
   local dylib_path="$ROOT_DIR/core/target/release/libquickscreen_core.dylib"
   require_file "$dylib_path"
 
-  "$adb_bin" -s "$serial" forward --remove tcp:8080 >/dev/null 2>&1 || true
-  "$adb_bin" -s "$serial" forward tcp:9980 tcp:9980 >/dev/null
-  "$adb_bin" -s "$serial" forward tcp:9870 tcp:9870 >/dev/null
-
-  python3 - "$adb_bin" "$serial" "$ffmpeg_bin" "$dylib_path" <<'PY'
+  # Request separate loopback ports so a local relay or a second emulator can keep running.
+  local web_forward control_forward airplay_forward
+  airplay_forward="$("$adb_bin" -s "$serial" forward tcp:0 tcp:5000)"
+  web_forward="$("$adb_bin" -s "$serial" forward tcp:0 tcp:9980)"
+  control_forward="$("$adb_bin" -s "$serial" forward tcp:0 tcp:9870)"
+  python3 - "$adb_bin" "$serial" "$ffmpeg_bin" "$dylib_path" "$web_forward" "$control_forward" "$airplay_forward" "$ROOT_DIR/scripts/test-airplay-discovery.py" <<'PY'
 import base64
 import ctypes
 import json
@@ -352,7 +358,11 @@ import urllib.error
 import urllib.request
 
 adb_bin, serial, ffmpeg_bin, dylib_path = sys.argv[1:5]
-BASE_URL = "http://127.0.0.1:9980"
+import atexit
+web_forward, control_forward, airplay_forward = map(int, sys.argv[5:8])
+for local_port in (web_forward, control_forward, airplay_forward):
+    atexit.register(subprocess.run, [adb_bin, "-s", serial, "forward", "--remove", f"tcp:{local_port}"])
+BASE_URL = f"http://127.0.0.1:{web_forward}"
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
@@ -393,7 +403,7 @@ def wait_for_bootstrap(predicate, timeout_sec=15.0, desc="bootstrap condition"):
         try:
             code, data = http_json("GET", "/api/v1/bootstrap", timeout=2.0)
             if code == 200:
-                last = data
+                last = {k: data.get(k) for k in ("cast_state", "app_in_foreground", "has_first_frame")}
                 if predicate(data):
                     return data
         except Exception as exc:
@@ -543,7 +553,7 @@ def send_video_buf(sender, frame_id, pts_ms, is_key, is_csd, payload: bytes):
 def connect_sender(client_name: str, codecs_csv: str, retries: int = 8):
     params = QsSenderConnectParams(
         host_ip=b"127.0.0.1",
-        tcp_port=9870,
+        tcp_port=control_forward,
         _pad0=0,
         client_id=b"verify-e2e-sender",
         client_name=client_name.encode("utf-8"),
@@ -570,10 +580,7 @@ def connect_sender(client_name: str, codecs_csv: str, retries: int = 8):
             time.sleep(0.5)
             continue
         break
-    raise AssertionError(
-        f"qs_sender_connect_ex failed: status={last_res.status}, codec={last_res.selected_codec}, "
-        f"current_caster={last_res.current_caster}"
-    )
+    raise AssertionError(f"qs_sender_connect_ex failed: status={last_res.status}, codec={last_res.selected_codec}")
 
 
 def stream_until_first_frame(sender, csd: bytes, frames, max_frames=150):
@@ -611,8 +618,9 @@ def stream_until_first_frame(sender, csd: bytes, frames, max_frames=150):
         time.sleep(0.03)
 
     code, boot = http_json("GET", "/api/v1/bootstrap", timeout=2.0)
+    assert not boot.get("active_caster"), "public bootstrap exposed a sender identity"
     assert code == 200 and first_frame_seen, (
-        f"Expected cast_state=='CASTING_QSD' and has_first_frame==True, got bootstrap={boot}"
+        f"Expected cast_state=='CASTING_QSD' and has_first_frame==True, got state={boot.get('cast_state')}"
     )
     return boot
 
@@ -631,8 +639,8 @@ boot = wait_for_bootstrap(lambda b: b.get("app_in_foreground") is True, timeout_
 if boot.get("cast_state") != "IDLE":
     http_json("POST", "/api/v1/session/disconnect")
     boot = wait_for_bootstrap(lambda b: b.get("cast_state") == "IDLE" and b.get("app_in_foreground") is True, timeout_sec=8.0, desc="IDLE")
-assert boot.get("app_in_foreground") is True, f"Expected app_in_foreground==True, got {boot}"
-print(f"  OK: device={boot.get('device_id')} state={boot.get('cast_state')} app_in_foreground={boot.get('app_in_foreground')}")
+assert boot.get("app_in_foreground") is True, f"Expected app_in_foreground==True"
+print(f"  OK: state={boot.get('cast_state')} app_in_foreground={boot.get('app_in_foreground')}")
 
 # --- Stage 2: Managed Pairing Enforcement (403 without approval) + Guaranteed Clean Restore ---
 print("[Stage 2] Verifying Managed Pairing enforcement (HTTP 403 unapproved) + clean config restore...")
@@ -669,9 +677,9 @@ try:
 
     _, boot_after_403 = http_json("GET", "/api/v1/bootstrap")
     assert boot_after_403.get("room_name") == orig_room_name, (
-        f"Unapproved PATCH mutated room_name: {boot_after_403.get('room_name')} != {orig_room_name}"
+        f"Unapproved PATCH mutated room_name"
     )
-    print(f"  OK: unapproved PATCH returned HTTP 403; room_name preserved ({orig_room_name!r}).")
+    print(f"  OK: unapproved PATCH returned HTTP 403; room_name preserved.")
 finally:
     # Always restore original config.json and restart app cleanly
     write_app_file("files/config.json", orig_cfg)
@@ -694,9 +702,12 @@ finally:
     time.sleep(1.0)
     print(f"  OK: restored config cleanly (managed_pairing_required={restored.get('managed_pairing_required')}, app_in_foreground={restored.get('app_in_foreground')}).")
 
-# Synthesize H.264 and HEVC test streams once
+subprocess.run([sys.executable, sys.argv[8], "127.0.0.1", str(airplay_forward)], check=True)
+
+# Validate actual negotiation against the advertised hardware capabilities.
 h264_csd, h264_frames = build_synthetic_stream("h264")
-hevc_csd, hevc_frames = build_synthetic_stream("h265")
+codecs = restored.get("supported_codecs", [])
+assert "h264" in codecs, f"Expected H.264 support, got {codecs}"
 
 # --- Stage 3 & 4: H.264 Stream -> first frame -> Admin Disconnect -> terminated_by_host (NOT connection_lost) ---
 print("[Stage 3a & 4] Streaming synthetic H.264 Annex B -> verifying has_first_frame & admin disconnect terminated_by_host...")
@@ -739,12 +750,14 @@ finally:
     lib.qs_sender_disconnect(sender_h264)
 
 # --- Stage 3b: HEVC Stream -> CASTING_QSD + has_first_frame == true ---
-print("[Stage 3b] Streaming synthetic HEVC Annex B -> verifying CASTING_QSD & has_first_frame == true...")
+expected_codec = "h265" if "h265" in codecs else "h264"
+print(f"[Stage 3b] Offering HEVC/H.264. Advertised codecs={codecs}, expecting {expected_codec}.")
+csd, frames = build_synthetic_stream(expected_codec)
 sender_hevc, res_hevc = connect_sender("Verifier-HEVC", "h265,h264")
 try:
-    assert res_hevc.selected_codec.decode() == "h265", f"Expected h265, got {res_hevc.selected_codec}"
-    boot_hevc = stream_until_first_frame(sender_hevc, hevc_csd, hevc_frames)
-    print(f"  OK (HEVC): cast_state={boot_hevc.get('cast_state')} has_first_frame={boot_hevc.get('has_first_frame')}")
+    assert res_hevc.selected_codec.decode() == expected_codec, f"Expected {expected_codec}, got {res_hevc.selected_codec}"
+    boot_hevc = stream_until_first_frame(sender_hevc, csd, frames)
+    print(f"  OK ({expected_codec}): cast_state={boot_hevc.get('cast_state')} has_first_frame={boot_hevc.get('has_first_frame')}")
 finally:
     lib.qs_sender_disconnect(sender_hevc)
 wait_for_bootstrap(lambda b: b.get("cast_state") == "IDLE", timeout_sec=5.0, desc="IDLE after HEVC disconnect")
@@ -784,7 +797,7 @@ finally:
 print("[PASS] All 5 live emulator E2E stages passed cleanly.")
 PY
 
-  LIVE_EMULATOR_E2E_STATUS="PASSED (5-stage live E2E: foreground, managed-pairing 403, H.264+HEVC first-frame, terminated_by_host, RECONNECT_GRACE countdown)"
+  LIVE_EMULATOR_E2E_STATUS="PASSED (5-stage live E2E: foreground, managed-pairing 403, AirPlay probes, negotiated codec first-frame, terminated_by_host, RECONNECT_GRACE countdown)"
 }
 
 [[ "$RUN_CORE" -eq 1 ]] && verify_core
