@@ -94,8 +94,8 @@ targets:
       properties:
         CFBundleDisplayName: QuickScreen
         CFBundleIconFile: QuickScreenIcon
-        CFBundleShortVersionString: "1.1.2"
-        CFBundleVersion: "100102"
+        CFBundleShortVersionString: "1.1.12"
+        CFBundleVersion: "100112"
         LSMinimumSystemVersion: "14.2"
         NSHighResolutionCapable: true
         NSScreenCaptureUsageDescription: "QuickScreen 需要屏幕录制权限以捕获物理显示器或虚拟扩展副屏画面并投射至局域网电视。"
@@ -103,6 +103,7 @@ targets:
         NSLocalNetworkUsageDescription: "QuickScreen 需要访问本地网络以发现局域网内的 QuickScreen 电视接收端并建立低延迟投屏连接。"
         NSBonjourServices:
           - "_quickscreen._tcp"
+          - "_qsdiagnostic._tcp"
     entitlements:
       path: Resources/QuickScreen.entitlements
       properties:

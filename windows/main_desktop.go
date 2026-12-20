@@ -26,7 +26,7 @@ var embeddedAppIconPNG []byte
 
 // version is the fallback app version (major.minor.patch) when not packaged
 // by mygo build (which injects mygo.json's "version" into mygo.App.Version()).
-var version = "1.1.2"
+var version = "1.1.12"
 
 func resolvedAppVersion() string {
 	if v := strings.TrimSpace(mygo.App.Version()); v != "" {
@@ -51,6 +51,8 @@ func (d *desktop) closeTrayFlyout() {
 		d.trayCtl.Close()
 	}
 }
+
+func (d *desktop) OpenSettings(localURL string) error { return mygo.Shell.OpenExternal(localURL) }
 
 func (d *desktop) OpenMain() {
 	d.closeTrayFlyout()
@@ -196,6 +198,7 @@ func main() {
 			_ = d.main.SetIcon(iconBytes)
 		}
 		d.main.SetSkipTaskbar(initialSnap.TrayOnlyMode)
+		d.main.OnFocus(d.a.RefreshServer)
 
 		// Closing the main window hides to system tray so active casts stay alive.
 		d.main.OnClose(func(e *mygo.CloseEvent) {

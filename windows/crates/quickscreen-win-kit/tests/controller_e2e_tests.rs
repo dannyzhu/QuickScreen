@@ -1405,3 +1405,226 @@ async fn test_e2e_user_disconnect_immediately_ends_tv_session_without_grace_or_l
     assert!(server.session_stats().await.is_none());
     server.shutdown().await;
 }
+
+fn profile_coordinator(dir: &TempDir) -> Arc<AppCoordinator> {
+    let favorites = Arc::new(FavoritesStore::with_path(
+        dir.path().join("profiles-test.json"),
+    ));
+    let certs = Arc::new(TrustedDeviceCertStore::with_path(
+        dir.path().join("certs.json"),
+    ));
+    let discovery = Arc::new(DeviceDiscoveryRegistry::new(favorites.clone()));
+    let controller = CastController::new(
+        MockVdd::installed(),
+        MockCapture::new(),
+        MockAudio::new(false),
+        Arc::new(CoreSenderTransport::new(certs.clone())),
+        Some(certs.clone()),
+        make_displays(),
+        make_windows(),
+        SessionMediaClock::new(),
+        CastControllerConfig::default(),
+    );
+    AppCoordinator::new(favorites, certs, discovery, controller, None)
+}
+
+#[tokio::test]
+async fn profile_round_trip_drives_real_session_and_one_shot_does_not_stick() {
+    let dir = TempDir::new().unwrap();
+    let server = start_receiver(
+        None,
+        CorePreemptionPolicy::LastWins,
+        Duration::from_secs(5),
+        None,
+    )
+    .await;
+    let a = device_for_server("stable-a", &server, "3840x2160@60");
+    let coord = profile_coordinator(&dir);
+    coord.discovery.upsert(a.clone());
+    coord.select_device(Some(a.id.clone()));
+    assert!(coord.device_profile(&a.id, "save", 0, 0).is_err());
+    coord.connect_to_device(a.clone()).await;
+    assert!(matches!(
+        coord.controller.state(),
+        CastSessionState::Streaming { .. }
+    ));
+    coord.disconnect().await;
+    coord.controller.switch_mode(CastMode::Mirror).await;
+    coord
+        .controller
+        .update_mirror_resolution_preset(MirrorResolutionPreset::Uhd4k)
+        .await;
+    coord
+        .controller
+        .update_quality_tier(StreamQualityTier::Smooth);
+    coord.controller.set_audio_to_tv(true).await;
+    coord.controller.set_dual_audio(true);
+    coord.set_fixed_fps(24);
+    coord.set_auto_reduce_resolution(false);
+    coord.device_profile(&a.id, "save", 0, 0).unwrap();
+    coord.toggle_favorite(&a.id);
+    coord.toggle_favorite(&a.id);
+    drop(coord);
+
+    let coord = profile_coordinator(&dir);
+    coord.set_auto_reduce_resolution(true);
+    let mut moved = a.clone();
+    moved.host = "192.168.0.31".into();
+    moved.room_name = "renamed".into();
+    coord.discovery.upsert(moved);
+    coord.select_device(Some(a.id.clone()));
+    let snap = coord.build_ui_snapshot();
+    assert_eq!(snap.profile_status, "enabled");
+    assert_eq!(snap.selected_mode, CastMode::Mirror);
+    assert_eq!(snap.quality_tier, StreamQualityTier::Smooth);
+    assert!(snap.audio_to_tv_enabled && snap.dual_audio_enabled);
+    assert_eq!(snap.fixed_fps, 24);
+    assert!(!snap.auto_reduce_resolution);
+    coord.device_profile(&a.id, "once", 1080, 30).unwrap();
+    let snap = coord.build_ui_snapshot();
+    assert_eq!(
+        snap.mirror_resolution_preset,
+        MirrorResolutionPreset::Hd1080p
+    );
+    assert_eq!(snap.fixed_fps, 30);
+    assert_eq!(snap.session_state, CastSessionState::Idle);
+    coord.discovery.upsert(a.clone());
+    coord.connect_device_by_id(&a.id).await;
+    assert!(
+        matches!(coord.controller.state(),CastSessionState::Streaming{session} if session.mode == CastMode::Mirror && session.height <= 1080)
+    );
+    coord.disconnect().await;
+    let snap = coord.build_ui_snapshot();
+    assert_eq!(snap.mirror_resolution_preset, MirrorResolutionPreset::Uhd4k);
+    assert_eq!(snap.fixed_fps, 24);
+    coord.device_profile(&a.id, "disable", 0, 0).unwrap();
+    assert!(coord.build_ui_snapshot().auto_reduce_resolution);
+    coord.device_profile(&a.id, "enable", 0, 0).unwrap();
+    assert!(!coord.build_ui_snapshot().auto_reduce_resolution);
+    coord.device_profile(&a.id, "reset", 0, 0).unwrap();
+    assert_eq!(coord.build_ui_snapshot().profile_status, "none");
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn profiles_separate_targets_avoid_private_window_and_pause_on_certificate_rotation() {
+    let dir = TempDir::new().unwrap();
+    let c = profile_coordinator(&dir);
+    for id in ["stable-a", "stable-b", "manual-192.168.1.20-9870"] {
+        let device = DiscoveredDevice::new(id, "Same room", "192.168.1.20");
+        c.cert_store.trust_device(&"a".repeat(64), &device);
+        c.discovery.upsert(device);
+    }
+    let select = |id: &str| c.select_device(Some(id.into()));
+    select("stable-a");
+    c.controller.switch_mode(CastMode::AppWindow).await;
+    c.controller.refresh_shareable_windows().await;
+    c.controller.select_shareable_window_by_id(777).await;
+    assert!(c.controller.selected_window().is_some());
+    c.device_profile("stable-a", "save", 0, 0).unwrap();
+    let disk = std::fs::read_to_string(dir.path().join("profiles-test.profiles.json")).unwrap();
+    for secret in ["季度汇报", "PowerPoint", "777", "192.168.1.20", "Same room"] {
+        assert!(!disk.contains(secret));
+    }
+    select("stable-b");
+    assert_eq!(c.build_ui_snapshot().selected_mode, CastMode::Extend);
+    c.device_profile("stable-b", "recommend", 1080, 20).unwrap();
+    select("manual-192.168.1.20-9870");
+    assert!(c
+        .device_profile("manual-192.168.1.20-9870", "save", 0, 0)
+        .is_err());
+    select("stable-a");
+    assert_eq!(c.build_ui_snapshot().selected_mode, CastMode::AppWindow);
+    assert!(c.controller.selected_window().is_none());
+    assert!(c.device_profile("stable-b", "reset", 0, 0).is_err());
+    c.cert_store.trust(&"b".repeat(64), "stable-a", None);
+    select("stable-a");
+    let snap = c.build_ui_snapshot();
+    assert_eq!(snap.profile_status, "changed");
+    assert_eq!(snap.selected_mode, CastMode::Extend);
+    assert!(c.device_profile("stable-a", "enable", 0, 0).is_err());
+    c.device_profile("stable-a", "reset", 0, 0).unwrap();
+    select("stable-b");
+    assert_eq!(c.build_ui_snapshot().fixed_fps, 20);
+}
+
+#[tokio::test]
+async fn profile_corruption_and_write_failure_preserve_existing_settings() {
+    let dir = TempDir::new().unwrap();
+    let file = dir.path().join("profiles-test.profiles.json");
+    let c = profile_coordinator(&dir);
+    let device = DiscoveredDevice::new("stable-test", "TV", "192.168.1.10");
+    c.cert_store.trust_device(&"a".repeat(64), &device);
+    c.discovery.upsert(device.clone());
+    c.select_device(Some(device.id.clone()));
+    c.device_profile(&device.id, "save", 0, 0).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    assert!(c.device_profile(&device.id, "disable", 0, 0).is_err());
+    assert_eq!(c.build_ui_snapshot().profile_status, "enabled");
+    std::fs::remove_dir(&file).unwrap();
+    std::fs::write(&file, "invalid").unwrap();
+    let c = profile_coordinator(&dir);
+    c.discovery.upsert(device.clone());
+    c.select_device(Some(device.id.clone()));
+    assert!(!c.build_ui_snapshot().profile_notice.is_empty());
+    assert!(c.device_profile(&device.id, "save", 0, 0).is_err());
+    assert_eq!(std::fs::read_to_string(file).unwrap(), "invalid");
+}
+
+#[tokio::test]
+async fn diagnostic_only_target_cannot_become_a_cast_or_a_favorite() {
+    use quickscreen_win_kit::{BootstrapProbeMetadata, QuickConnectResult};
+    let dir = TempDir::new().unwrap();
+    let c = profile_coordinator(&dir);
+    let result = c
+        .connect_using_quick_code_with_probe("192.168.1.44", |_| async {
+            Some(BootstrapProbeMetadata {
+                device_id: Some("desktop-diagnostic".into()),
+                diagnostics_only: true,
+                ..Default::default()
+            })
+        })
+        .await
+        .unwrap();
+    assert!(matches!(result, QuickConnectResult::Diagnostic { .. }));
+    let snap = c.build_ui_snapshot();
+    assert!(snap.devices.is_empty() && snap.offline_favorites.is_empty());
+    assert!(snap.resolved_target_device_id.is_none());
+    assert_eq!(snap.diagnostic_target.unwrap().id, "desktop-diagnostic");
+    assert!(c.quality_target("desktop-diagnostic").is_some());
+    assert!(c.favorites.record("desktop-diagnostic").is_none());
+    c.connect_device_by_id("desktop-diagnostic").await;
+    assert_eq!(c.controller.state(), CastSessionState::Idle);
+    c.select_device(None);
+    assert!(c.build_ui_snapshot().diagnostic_target.is_none());
+}
+
+#[tokio::test]
+async fn probe_identity_mismatch_suspends_without_replacing_pin_or_preferences() {
+    let dir = TempDir::new().unwrap();
+    let c = profile_coordinator(&dir);
+    let a = DiscoveredDevice::new("device-a", "Room", "192.168.8.11");
+    c.discovery.upsert(a.clone());
+    c.select_device(Some(a.id.clone()));
+    let fingerprint = "b".repeat(64);
+    c.record_probe_identity(&a, Some(&fingerprint), false);
+    c.set_fixed_fps(20);
+    c.device_profile(&a.id, "save", 0, 0).unwrap();
+    c.record_probe_identity(&a, None, true);
+    assert_eq!(c.build_ui_snapshot().fixed_fps, 0);
+    assert_eq!(c.build_ui_snapshot().profile_status, "blocked");
+    assert!(c.device_profile(&a.id, "save", 0, 0).is_err());
+    c.record_probe_identity(&a, Some(&"c".repeat(64)), false);
+    assert_eq!(
+        c.cert_store.expected_fingerprint_for_device(&a).unwrap(),
+        fingerprint
+    );
+    assert_eq!(c.build_ui_snapshot().profile_status, "blocked");
+    c.record_probe_identity(&a, Some(&fingerprint), false);
+    assert_eq!(c.build_ui_snapshot().fixed_fps, 20);
+    c.select_device(None);
+    c.record_probe_identity(&a, None, true);
+    c.select_device(Some(a.id.clone()));
+    assert_eq!(c.build_ui_snapshot().profile_status, "enabled");
+}

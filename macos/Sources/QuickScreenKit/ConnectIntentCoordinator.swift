@@ -3,6 +3,7 @@ import Observation
 
 public struct BootstrapProbeMetadata: Sendable, Equatable, Decodable {
     public let web_port: UInt16?
+    public let diagnostics_only: Bool?
     public let device_id: String?
     public let room_name: String?
     public let max_res: String?
@@ -15,6 +16,7 @@ public struct BootstrapProbeMetadata: Sendable, Equatable, Decodable {
 
     public init(
         web_port: UInt16? = nil,
+        diagnostics_only: Bool? = nil,
         device_id: String? = nil,
         room_name: String? = nil,
         max_res: String? = nil,
@@ -26,6 +28,7 @@ public struct BootstrapProbeMetadata: Sendable, Equatable, Decodable {
         app_version: String? = nil
     ) {
         self.web_port = web_port
+        self.diagnostics_only = diagnostics_only
         self.device_id = device_id
         self.room_name = room_name
         self.max_res = max_res
@@ -82,8 +85,9 @@ public struct BootstrapProbeMetadata: Sendable, Equatable, Decodable {
             port: endpoint.port,
             webPort: parsed.web_port,
             supportedCodecs: parsedCodecs.isEmpty ? [.h265, .h264] : parsedCodecs,
-            maxResolution: maxRes,
-            codecCapabilities: trimmedCodecCaps
+            maxResolution: parsed.diagnostics_only == true ? "未提供播放" : maxRes,
+            codecCapabilities: trimmedCodecCaps,
+            isBusy: parsed.cast_state?.uppercased() == "BUSY"
         )
         if parsedCodecs.isEmpty && !probeDevice.parsedCodecCapabilities.isEmpty {
             return DiscoveredDevice(
@@ -195,12 +199,33 @@ public final class ConnectIntentCoordinator {
         _ input: String,
         onNeedsWindowPicker: ((DiscoveredDevice) -> Void)? = nil
     ) async throws -> QuickConnectOutcome {
+        guard let device = try await selectUsingQuickCodeOrAddress(input) else {
+            return .cancelledByNewerIntent
+        }
+        castController.clampPresets(for: device)
+        if castController.selectedMode == .appWindow && castController.selectedWindow == nil {
+            onNeedsWindowPicker?(device)
+            return .needsWindowPicker(device)
+        } else {
+            await castController.connect(to: device)
+            return .connected(device)
+        }
+    }
+
+    /// Resolve for diagnostics and profile selection without starting a capture session.
+    public func selectUsingQuickCodeOrAddress(
+        _ input: String,
+        onDiagnosticsOnly: ((DiscoveredDevice) -> Void)? = nil
+    ) async throws -> DiscoveredDevice? {
         let endpoint = try QuickConnectResolver.resolve(input)
         let myIntent = advanceIntent()
         let controllerOp = castController.currentConnectOperationID
 
+        var diagnosticsOnly = false
         let device: DiscoveredDevice
-        if let existing = discovery.findDeviceMatching(host: endpoint.host, port: endpoint.port) {
+        let existing = discovery.findDeviceMatching(host: endpoint.host, port: endpoint.port)
+        // A saved IP can now belong to a different receiver, including a diagnostics-only Mac.
+        if let existing, discovery.hasActiveBonjourService(forDeviceID: existing.id) {
             device = existing
         } else {
             let probe = probeBootstrap
@@ -213,26 +238,24 @@ public final class ConnectIntentCoordinator {
                 inFlightProbeTask = nil
             }
             if let parsed {
+                diagnosticsOnly = parsed.diagnostics_only == true
                 device = BootstrapProbeMetadata.resolveProbedDevice(from: parsed, endpoint: endpoint)
             } else {
-                device = DiscoveredDevice.manual(from: endpoint)
+                device = existing ?? DiscoveredDevice.manual(from: endpoint)
             }
         }
 
         guard connectIntentGeneration == myIntent,
               castController.currentConnectOperationID == controllerOp else {
-            return .cancelledByNewerIntent
+            return nil
         }
 
+        if diagnosticsOnly {
+            onDiagnosticsOnly?(device)
+            return nil
+        }
         discovery.upsertManualDevice(device)
         selectedDeviceID = device.id
-        castController.clampPresets(for: device)
-        if castController.selectedMode == .appWindow && castController.selectedWindow == nil {
-            onNeedsWindowPicker?(device)
-            return .needsWindowPicker(device)
-        } else {
-            await castController.connect(to: device)
-            return .connected(device)
-        }
+        return device
     }
 }

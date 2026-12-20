@@ -8,8 +8,6 @@ struct MainWindowView: View {
     private static let logDirectory = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Logs/QuickScreen", isDirectory: true)
     private static let marker = logDirectory.appendingPathComponent("performance.enabled")
-    @AppStorage("softwareFixedFPS") private var softwareFixedFPS = 0
-    @AppStorage("autoReduceResolution") private var autoReduceResolution = false
 
     private var uses4K: Bool {
         switch castController.selectedMode {
@@ -78,16 +76,35 @@ struct MainWindowView: View {
     }
 
     var body: some View {
-        HStack(spacing: 0) {
-            deviceListPane
-                .frame(width: 340)
-
+        VStack(spacing: 0) {
+            Picker("工作模式", selection: $container.showReceiver) {
+                Label("发送", systemImage: "airplayvideo").tag(false)
+                Label(container.receiver.enabled ? "接收 · 运行中" : "接收", systemImage: "display").tag(true)
+            }
+            .labelsHidden().pickerStyle(.segmented).frame(width: 240).padding(.vertical, 8)
             Divider()
-
-            controlPanelPane
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            if container.showReceiver {
+                DesktopReceiverView(receiver: container.receiver)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                HStack(spacing: 0) {
+                    deviceListPane.frame(width: 340)
+                    Divider()
+                    ScrollView { controlPanelPane }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+            }
         }
-        .frame(width: 760, height: 600)
+        .frame(width: 780, height: 650)
+        .sheet(isPresented: Bindable(container.sender).projectedValue.showDetails) {
+            SenderDetails(tools: container.sender, controller: castController)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)) { _ in
+            container.sender.invalidate()
+        }
+        .onChange(of: container.selectedDevice) { _, target in
+            container.sender.refreshTarget(target)
+        }
         .sheet(isPresented: $container.showQuickConnectSheet) {
             QuickConnectSheet(container: container)
         }
@@ -111,7 +128,9 @@ struct MainWindowView: View {
             container.refreshPermissions()
             castController.refreshPhysicalDisplays()
             castController.clampPresets(for: effectiveCapabilityDevice)
-            Task { await castController.refreshShareableWindows() }
+            if container.hasScreenRecordingPermission {
+                Task { await castController.refreshShareableWindows() }
+            }
         }
         .onChange(of: effectiveCapabilityDevice) { _, newDevice in
             castController.clampPresets(for: newDevice)
@@ -203,10 +222,16 @@ struct MainWindowView: View {
                                         onSelect: {
                                             container.uiAlertMessage = nil
                                             container.selectedDeviceID = device.id
-                                            castController.clampPresets(for: device)
                                         },
                                         onToggleFavorite: { discovery.toggleFavorite(deviceID: device.id) }
                                     )
+                                    .contextMenu {
+                                        Button("检测与设备偏好") {
+                                            container.selectedDeviceID = device.id
+                                            container.sender.showDetails = true
+                                        }
+                                        .disabled(castController.activeTargetDevice != nil)
+                                    }
                                     .id("online-\(device.id)")
                                 }
                             }
@@ -285,6 +310,9 @@ struct MainWindowView: View {
     private var controlPanelPane: some View {
         VStack(alignment: .leading, spacing: 14) {
             statusHeaderBanner
+            if let target = effectiveCapabilityDevice {
+                SenderSummary(container: container, device: target)
+            }
 
             GroupBox("投屏模式") {
                 VStack(alignment: .leading, spacing: 12) {
@@ -392,23 +420,23 @@ struct MainWindowView: View {
                         }
                     }
 
-                    Picker("软编帧率", selection: $softwareFixedFPS) {
+                    Picker("软编帧率", selection: Bindable(container.sender).projectedValue.fixedFPS) {
                         Text("自动").tag(0)
                         ForEach([15, 20, 24, 30], id: \.self) { fps in
                             Text("\(fps) fps").tag(fps)
                         }
                     }
                     .pickerStyle(.segmented)
-                    if softwareFixedFPS != 0 {
+                    if container.sender.fixedFPS != 0 {
                         Text("固定目标受信号源和电脑性能限制，硬编不受影响。")
                             .font(.caption2).foregroundStyle(.secondary)
                     }
 
                     if uses4K {
                         VStack(alignment: .leading, spacing: 3) {
-                            Toggle("4K 软编时自动调整分辨率", isOn: $autoReduceResolution)
+                            Toggle("4K 软编时自动调整分辨率", isOn: Bindable(container.sender).projectedValue.automatic)
                                 .toggleStyle(.checkbox)
-                            Text(autoReduceResolution
+                            Text(container.sender.automatic
                                  ? "持续过载时可降至 1080p。关闭后恢复所选分辨率。"
                                  : "保留所选分辨率，自动模式可降低帧率。")
                                 .font(.caption2).foregroundStyle(.secondary)
@@ -1134,6 +1162,12 @@ private struct QuickConnectSheet: View {
             HStack {
                 Spacer()
                 Button("取消") { dismiss() }
+                Button("仅检测") {
+                    let target = inputText
+                    dismiss()
+                    Task { await container.connectUsingQuickCodeOrAddress(target, inspectOnly: true) }
+                }
+                .disabled(previewEndpoint == nil || container.castController.activeTargetDevice != nil)
                 Button("立即连接") {
                     let target = inputText
                     dismiss()

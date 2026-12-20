@@ -2,6 +2,7 @@
 //! Bridges the native MyGo desktop UI directly to `quickscreen-win-kit` and `quickscreen-win-sys`.
 
 mod mygo;
+mod quality;
 
 use mygo::*;
 use quickscreen_win_kit::{
@@ -277,6 +278,9 @@ impl Engine for NativeEngine {
             }
         });
 
+        let _ = coord.suspend_callback.set(|| {
+            std::thread::spawn(|| { quality::run(r#"{"action":"stop"}"#); });
+        });
         let initial = self.snapshot_json(&coord);
         *self.coordinator.lock().unwrap() = Some(coord);
         Ok(initial)
@@ -284,6 +288,7 @@ impl Engine for NativeEngine {
 
     fn shutdown(&self, _ctx: &Context) -> Result<(), Error> {
         self.stopped.store(true, Ordering::SeqCst);
+        quality::run(r#"{"action":"stop"}"#);
         let coord = self.coordinator.lock().unwrap().take();
         if let Some(coord) = coord {
             self.rt.block_on(async move {
@@ -344,6 +349,47 @@ impl Engine for NativeEngine {
         })
     }
 
+    fn quality(&self, request: String) -> Result<String, Error> {
+        let mut input: serde_json::Value = serde_json::from_str(&request)
+            .map_err(|_| Error::other("无效的检测请求"))?;
+        let coord = self.coord()?;
+        let target = if matches!(input["action"].as_str(), Some("quick" | "full")) {
+            let id = input["device_id"].as_str().ok_or_else(|| Error::other("未选目标"))?;
+            let device = coord.quality_target(id)
+                .filter(|d| Some(d.host.as_str()) == input["host"].as_str()
+                    && Some(d.port as u64) == input["port"].as_u64()
+                    && coord.selected_device_id().as_deref() == Some(id)
+                    && coord.controller.active_target_device().is_none())
+                .ok_or_else(|| Error::other("目标已切换、离线或正在投屏"))?;
+            // Never depend on a UI snapshot for security decisions.
+            if let Some(expected) = coord.cert_store.expected_fingerprint_for_device(&device) {
+                input["fingerprint"] = expected.into();
+            }
+            Some(device)
+        } else { None };
+        let output = quality::run(&input.to_string());
+        if let Some(device) = target {
+            let result = serde_json::from_str::<serde_json::Value>(&output).unwrap_or_default();
+            coord.record_probe_identity(
+                &device, result["verified_fingerprint"].as_str(),
+                result["identity_mismatch"] == true,
+            );
+        }
+        Ok(output)
+    }
+
+    fn device_profile(&self, device_id: String, action: String, height: u32, fps: u32) -> Result<String, Error> {
+        let coord = self.coord()?;
+        coord.device_profile(&device_id, &action, height, fps).map_err(Error::other)?;
+        Ok(self.snapshot_json(&coord))
+    }
+
+    fn resolve_target(&self, _ctx: &Context, input: String) -> Result<String, Error> {
+        let coord = self.coord()?;
+        self.rt.block_on(coord.resolve_target(&input)).map_err(|e| Error::other(e.to_string()))?;
+        Ok(self.snapshot_json(&coord))
+    }
+
     fn select_device(&self, device_id: String) -> Result<String, Error> {
         let coord = self.coord()?;
         let opt = if device_id.trim().is_empty() {
@@ -377,6 +423,13 @@ impl Engine for NativeEngine {
         let coord = self.coord()?;
         let outcome = self.rt.block_on(async {
             match coord.connect_using_quick_code_or_address(&input).await {
+                Ok(QuickConnectResult::Diagnostic { device }) => QuickConnectOutcome {
+                    status: "diagnostic".to_string(),
+                    device_id: device.id,
+                    device_name: device.room_name,
+                    error: String::new(),
+                    state_json: self.snapshot_json(&coord),
+                },
                 Ok(QuickConnectResult::Connected { device }) => QuickConnectOutcome {
                     status: "connected".to_string(),
                     device_id: device.id,
@@ -437,7 +490,7 @@ impl Engine for NativeEngine {
     fn confirm_retrust_cert(&self, _ctx: &Context) -> Result<String, Error> {
         let coord = self.coord()?;
         self.rt.block_on(async {
-            coord.controller.confirm_retrust_and_reconnect().await;
+            coord.confirm_target_certificate().await;
         });
         Ok(self.snapshot_json(&coord))
     }

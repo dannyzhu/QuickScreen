@@ -56,6 +56,19 @@ public enum CastSessionState: Sendable, Equatable {
     case preempted(by: String)
 }
 
+private extension CastSessionState {
+    var target: DiscoveredDevice? {
+        switch self {
+        case .streaming(let s), .reconnectingGrace(let s, _):
+            return s.device
+        case .connecting(let d), .pinRequired(let d, _):
+            return d
+        default:
+            return nil
+        }
+    }
+}
+
 public enum AudioShareStatus: Sendable, Equatable {
     case off
     case systemAudioActive(localMuted: Bool)
@@ -122,7 +135,12 @@ public final class CastController {
     public static let hostTerminatedErrorMessage = "电视端已结束本次投屏"
 
     @ObservationIgnored public var onConnected: ((DiscoveredDevice) -> Void)?
-    public private(set) var state: CastSessionState = .idle
+    @ObservationIgnored public var onTargetChanged: ((DiscoveredDevice?) -> Void)?
+    public private(set) var state: CastSessionState = .idle {
+        didSet {
+            if oldValue.target?.id != state.target?.id { onTargetChanged?(state.target) }
+        }
+    }
     public private(set) var lastError: String?
     public private(set) var telemetry: TelemetrySnapshot = TelemetrySnapshot()
     public private(set) var physicalDisplays: [PhysicalDisplayInfo] = []
@@ -309,16 +327,7 @@ public final class CastController {
         }
     }
 
-    public var activeTargetDevice: DiscoveredDevice? {
-        switch state {
-        case .streaming(let s), .reconnectingGrace(let s, _):
-            return s.device
-        case .connecting(let d), .pinRequired(let d, _):
-            return d
-        default:
-            return nil
-        }
-    }
+    public var activeTargetDevice: DiscoveredDevice? { state.target }
 
     public func clampPresets(for targetDevice: DiscoveredDevice?) {
         let clampedExtend = selectedPreset.clamped(to: targetDevice)

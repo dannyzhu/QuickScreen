@@ -43,7 +43,9 @@ public final class QuickScreenAppDelegate: NSObject, NSApplicationDelegate, NSWi
     }
 
     public func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard let controller = container?.castController, controller.state != .idle else {
+        container?.sender.cancel()
+        guard let container,
+              container.castController.state != .idle || container.receiver.needsShutdown else {
             return .terminateNow
         }
 
@@ -62,7 +64,8 @@ public final class QuickScreenAppDelegate: NSObject, NSApplicationDelegate, NSWi
                 replyOnce()
             }
 
-            await container?.disconnect()
+            await container.receiver.shutdown()
+            await container.disconnect()
             watchdog.cancel()
             replyOnce()
         }

@@ -1,3 +1,4 @@
+mod profile;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -3005,6 +3006,9 @@ pub struct AppCoordinator {
     bootstrap_port: u16,
     app_version: String,
     selected_device_id: Mutex<Option<String>>,
+    profiles: Mutex<profile::Profiles>,
+    diagnostic_target: Mutex<Option<DiscoveredDevice>>,
+    pub suspend_callback: std::sync::OnceLock<fn()>,
     intent_generation: Mutex<u64>,
     change_tx: broadcast::Sender<()>,
 }
@@ -3029,6 +3033,8 @@ impl AppCoordinator {
         controller.screen_capturer.set_fixed_fps(favorites.fixed_fps());
         let _ = controller.connection_history.set(favorites.clone());
         let coordinator = Arc::new(Self {
+            profiles: Mutex::new(profile::Profiles::new(&favorites)),
+            diagnostic_target: Mutex::new(None),
             discovery,
             favorites,
             cert_store,
@@ -3037,6 +3043,7 @@ impl AppCoordinator {
             bootstrap_port: QuickScreenDefaults::BOOTSTRAP_HTTP_PORT,
             app_version: env!("CARGO_PKG_VERSION").to_string(),
             selected_device_id: Mutex::new(None),
+            suspend_callback: std::sync::OnceLock::new(),
             intent_generation: Mutex::new(0),
             change_tx,
         });
@@ -3102,9 +3109,10 @@ impl AppCoordinator {
         let resolved = self
             .discovery
             .resolved_target_device(device_id.as_deref());
-        *self.selected_device_id.lock().unwrap() = device_id;
-        self.controller.clamp_presets(resolved.as_ref());
-        self.notify_change();
+        self.advance_intent();
+        if self.controller.active_target_device().is_none() {
+            self.apply_target(device_id, resolved.as_ref(), false);
+        }
     }
 
     pub fn selected_device_id(&self) -> Option<String> {
@@ -3112,14 +3120,18 @@ impl AppCoordinator {
     }
 
     pub fn set_fixed_fps(&self, value: u32) {
-        self.favorites.set_fixed_fps(value);
-        self.controller.screen_capturer.set_fixed_fps(self.favorites.fixed_fps());
+        let mut profiles = self.profiles.lock().unwrap();
+        profiles.fps = match value { 15 | 20 | 24 | 30 => value, _ => 0 };
+        if !profiles.target_selected() { self.favorites.set_fixed_fps(value); }
+        self.controller.screen_capturer.set_fixed_fps(profiles.fps);
         self.notify_change();
     }
 
     pub fn set_auto_reduce_resolution(&self, enabled: bool) {
         self.controller.screen_capturer.set_auto_reduce_resolution(enabled);
-        self.favorites.set_auto_reduce_resolution(enabled);
+        let mut profiles = self.profiles.lock().unwrap();
+        profiles.adaptive = enabled;
+        if !profiles.target_selected() { self.favorites.set_auto_reduce_resolution(enabled); }
         self.notify_change();
     }
 
@@ -3136,9 +3148,7 @@ impl AppCoordinator {
 
     pub async fn connect_to_device(&self, device: DiscoveredDevice) {
         self.advance_intent();
-        *self.selected_device_id.lock().unwrap() = Some(device.id.clone());
-        self.controller.clamp_presets(Some(&device));
-        self.notify_change();
+        self.apply_target(Some(device.id.clone()), Some(&device), false);
 
         self.controller.connect(device.clone()).await;
 
@@ -3165,11 +3175,60 @@ impl AppCoordinator {
     pub async fn disconnect(&self) {
         self.advance_intent();
         self.controller.disconnect().await;
+        self.restore_after_cast();
     }
 
     pub async fn handle_system_sleep_or_screen_lock(&self) {
         self.advance_intent();
+        if let Some(callback) = self.suspend_callback.get() { callback(); }
         self.controller.handle_system_sleep_or_screen_lock().await;
+        self.restore_after_cast();
+    }
+
+    pub fn quality_target(&self, id: &str) -> Option<DiscoveredDevice> {
+        if self.selected_device_id().as_deref() != Some(id) { return None; }
+        self.diagnostic_target.lock().unwrap().clone()
+            .or_else(|| self.discovery.resolve_locked_device(Some(id)))
+    }
+
+    // A diagnostic desktop must never become an ordinary cast destination.
+    fn select_diagnostic(&self, device: DiscoveredDevice) {
+        self.apply_target(None, None, false);
+        *self.diagnostic_target.lock().unwrap() = Some(device.clone());
+        *self.selected_device_id.lock().unwrap() = Some(device.id);
+        self.notify_change();
+    }
+
+    async fn metadata_for_target(&self, endpoint: &ResolvedEndpoint) -> Option<BootstrapProbeMetadata> {
+        if endpoint.port == 9970 && self.bootstrap_port == 9980 {
+            let fallback = fetch_bootstrap_metadata_with_port(
+                &endpoint.host, 10080, DEFAULT_BOOTSTRAP_PROBE_TIMEOUT,
+            ).await;
+            if fallback.as_ref().is_some_and(|m| m.diagnostics_only) { return fallback; }
+        }
+        fetch_bootstrap_metadata_with_port(
+            &endpoint.host, self.bootstrap_port, DEFAULT_BOOTSTRAP_PROBE_TIMEOUT,
+        ).await
+    }
+
+    /// Resolve without opening a cast or requesting screen permissions.
+    pub async fn resolve_target(&self, input: &str) -> Result<(), String> {
+        let endpoint = QuickConnectResolver::resolve(input).map_err(|e| e.to_string())?;
+        let intent = self.advance_intent();
+        let metadata = self.metadata_for_target(&endpoint).await;
+        let diagnostic = metadata.as_ref().is_some_and(|m| m.diagnostics_only);
+        let device = metadata.map(|m| m.resolve_probed_device(&endpoint))
+            .unwrap_or_else(|| DiscoveredDevice::manual(&endpoint, None, None));
+        if *self.intent_generation.lock().unwrap() != intent || self.controller.active_target_device().is_some() {
+            return Err("已取消检测".into());
+        }
+        if diagnostic {
+            self.select_diagnostic(device);
+        } else {
+            self.discovery.upsert(device.clone());
+            self.select_device(Some(device.id));
+        }
+        Ok(())
     }
 
     pub async fn connect_using_quick_code_or_address(
@@ -3177,12 +3236,7 @@ impl AppCoordinator {
         input: &str,
     ) -> Result<QuickConnectResult, QuickConnectError> {
         self.connect_using_quick_code_with_probe(input, |ep| async move {
-            fetch_bootstrap_metadata_with_port(
-                &ep.host,
-                self.bootstrap_port,
-                DEFAULT_BOOTSTRAP_PROBE_TIMEOUT,
-            )
-            .await
+            self.metadata_for_target(&ep).await
         })
         .await
     }
@@ -3200,26 +3254,26 @@ impl AppCoordinator {
         let my_intent = self.advance_intent();
         let controller_op = self.controller.current_connect_operation_id();
 
-        let device = if let Some(existing) = self
-            .discovery
-            .find_device_matching(&endpoint.host, endpoint.port)
-        {
-            existing
-        } else if let Some(parsed) = probe(endpoint.clone()).await {
-            parsed.resolve_probed_device(&endpoint)
-        } else {
-            DiscoveredDevice::manual(&endpoint, None, None)
-        };
+        // Re-resolve the address before consulting history: IPs can be reused.
+        let metadata = probe(endpoint.clone()).await;
+        let diagnostic = metadata.as_ref().is_some_and(|m| m.diagnostics_only);
+        let device = metadata.map(|m| m.resolve_probed_device(&endpoint))
+            .or_else(|| self.discovery.snapshot().devices.into_iter()
+                .find(|d| d.host == endpoint.host && d.port == endpoint.port))
+            .unwrap_or_else(|| DiscoveredDevice::manual(&endpoint, None, None));
 
         let intent_matches = *self.intent_generation.lock().unwrap() == my_intent;
         if !intent_matches || self.controller.current_connect_operation_id() != controller_op {
             return Ok(QuickConnectResult::Cancelled);
         }
 
+        if diagnostic {
+            if self.controller.active_target_device().is_some() { return Ok(QuickConnectResult::Cancelled); }
+            self.select_diagnostic(device.clone());
+            return Ok(QuickConnectResult::Diagnostic { device });
+        }
         self.discovery.upsert_manual_device(device.clone());
-        *self.selected_device_id.lock().unwrap() = Some(device.id.clone());
-        self.controller.clamp_presets(Some(&device));
-        self.notify_change();
+        self.apply_target(Some(device.id.clone()), Some(&device), false);
 
         if self.controller.selected_mode() == CastMode::AppWindow
             && self.controller.selected_window().is_none()
@@ -3232,6 +3286,7 @@ impl AppCoordinator {
     }
 
     pub fn build_ui_snapshot(&self) -> UiAppStateSnapshot {
+        let profiles = self.profiles.lock().unwrap();
         let disc = self.discovery.snapshot();
         let ctrl = self.controller.snapshot();
         let selected_device_id = self.selected_device_id();
@@ -3261,7 +3316,13 @@ impl AppCoordinator {
         };
         let quality_detail_description = ctrl.quality_tier.detail_description(max_w, max_h).to_string();
 
+        let target_fingerprint = selected_device_id.as_deref()
+            .and_then(|id| self.cert_store.expected_fingerprint(id, None)).unwrap_or_default();
         UiAppStateSnapshot {
+            diagnostic_target: self.diagnostic_target.lock().unwrap().clone(),
+            profile_status: profiles.status(selected_device_id.as_deref().unwrap_or_default(), &target_fingerprint).into(),
+            profile_notice: profiles.notice.clone(),
+            target_fingerprint,
             devices: disc.devices,
             offline_favorites: disc.offline_favorites,
             starred_device_ids: disc.starred_device_ids,
@@ -3294,8 +3355,8 @@ impl AppCoordinator {
             pending_cert_verification: ctrl.pending_cert_verification,
             last_error: ctrl.last_error,
             tray_only_mode: self.favorites.tray_only_mode(),
-            fixed_fps: self.favorites.fixed_fps(),
-            auto_reduce_resolution: self.favorites.auto_reduce_resolution(),
+            fixed_fps: profiles.fps,
+            auto_reduce_resolution: profiles.adaptive,
             app_version: self.app_version.clone(),
         }
     }

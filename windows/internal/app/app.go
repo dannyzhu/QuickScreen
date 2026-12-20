@@ -17,6 +17,7 @@ type Host interface {
 
 // App owns the main-thread QuickScreen UI state. Only the UI main thread touches it.
 type App struct {
+	tools   desktopTools
 	Snap    Snapshot
 	Be      Backend
 	Host    Host
@@ -74,8 +75,10 @@ func New(initial Snapshot, be Backend, host Host) *App {
 
 // ApplySnapshot updates the UI state from a new Rust coordinator snapshot on the main thread.
 func (a *App) ApplySnapshot(next Snapshot) {
+	wasBusy := a.Snap.IsActiveOrConnecting()
 	prevTrayOnly := a.Snap.TrayOnlyMode
 	a.Snap = next
+	a.updateTools(wasBusy)
 	a.syncControlsFromSnapshot()
 
 	if next.SessionState.Kind == "pin_required" {
@@ -137,6 +140,17 @@ func (a *App) ToggleFavoriteOptimistic(deviceID string) {
 
 // SelectDevice updates selection immediately and notifies Rust.
 func (a *App) SelectDevice(deviceID string) {
+	if a.Snap.IsActiveOrConnecting() {
+		return
+	}
+	a.cancelQuality()
+	a.tools.target = qualityTarget{}
+	a.tools.report = qualityResult{}
+	a.tools.profileError = ""
+	a.Snap.DiagnosticTarget = nil
+	a.Snap.ProfileStatus = ""
+	a.Snap.ProfileNotice = ""
+	a.Snap.TargetFingerprint = ""
 	idCopy := deviceID
 	a.Snap.SelectedDeviceID = &idCopy
 	isOnline := false
@@ -184,7 +198,7 @@ func (a *App) SubmitQuickConnect() {
 			a.ApplySnapshot(*res.Snapshot)
 		}
 		switch res.Status {
-		case "connected":
+		case "connected", "diagnostic":
 			a.quickModalOpen = false
 			a.quickInput = ""
 			a.quickError = ""

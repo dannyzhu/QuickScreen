@@ -83,6 +83,7 @@ func (a *App) sidebarView(c *ui.Context, p *Palette) {
 					}
 				})
 			})
+			a.serverCard(c, p)
 		})
 }
 
@@ -208,6 +209,15 @@ func (a *App) onlineDeviceCard(c *ui.Context, p *Palette, dev DiscoveredDevice) 
 		})
 	})
 
+	card.ContextMenu(func(m *ui.Menu) {
+		if m.Item("检测连接质量").Disabled(a.Snap.IsActiveOrConnecting()).Chosen() {
+			if a.tools.target.id == dev.ID {
+				a.startQuality(false)
+			} else {
+				a.SelectDevice(dev.ID)
+			}
+		}
+	})
 	if card.Clicked() && !starClicked {
 		a.SelectDevice(dev.ID)
 	}
@@ -291,9 +301,17 @@ func (a *App) controlPanelView(c *ui.Context, p *Palette) {
 			// Scrollable main settings body so nothing clips even at minimum height.
 			ui.Scroll(c).Grow(1).MinHeight(0).Children(func() {
 				ui.Column(c).Gap(10).Padding(0, 2, 6, 2).Children(func() {
+					if d := a.Snap.DiagnosticTarget; d != nil {
+						ui.Text(c, "仅网络诊断 · "+d.Host).FontSize(fsTitle2).FontWeight(700).TextColor(p.Text)
+						ui.Text(c, "此设备只接收诊断数据，不支持投屏。").FontSize(fsSmall).TextColor(p.Text2)
+						a.qualityCard(c, p)
+						return
+					}
 					a.statusBanner(c, p)
+					a.qualityCard(c, p)
 					a.castModeCard(c, p)
 					a.audioRoutingCard(c, p)
+					a.profileCard(c, p)
 					if a.Snap.LastError != nil && strings.TrimSpace(*a.Snap.LastError) != "" {
 						ui.Row(c).
 							Background(p.DangerSoft).
@@ -311,7 +329,9 @@ func (a *App) controlPanelView(c *ui.Context, p *Palette) {
 			})
 
 			// Centered full-row large primary CTA pill button ABOVE footer.
-			a.primaryActionRow(c, p)
+			if a.Snap.DiagnosticTarget == nil {
+				a.primaryActionRow(c, p)
+			}
 
 			// Footer row: left tray-only mode checkbox, right synchronized version label.
 			a.footerRow(c, p)

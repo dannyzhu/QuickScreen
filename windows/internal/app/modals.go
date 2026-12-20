@@ -101,6 +101,10 @@ func (a *App) quickConnectModal(c *ui.Context, p *Palette) {
 			if actionButton(c, btnSecondary, nil, "取消").Height(34).Clicked() && !a.quickSubmitting {
 				a.quickModalOpen = false
 			}
+			c.Key("qc-test")
+			if actionButton(c, btnSecondary, nil, "选择并检测").Height(34).Disabled(a.quickSubmitting || a.Snap.IsActiveOrConnecting() || strings.TrimSpace(a.quickInput) == "").Clicked() {
+				a.resolveForQuality()
+			}
 			connectLabel := "立即连接"
 			if a.quickSubmitting {
 				connectLabel = "正在连接..."

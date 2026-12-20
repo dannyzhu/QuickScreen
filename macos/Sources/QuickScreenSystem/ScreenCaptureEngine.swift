@@ -59,7 +59,16 @@ public final class ScreenCaptureEngine: NSObject, ScreenCapturing, SCStreamOutpu
     private var windowClosedHandler: (@Sendable () -> Void)?
     private var fallbackAudioHandler: (@Sendable (EncodedAudioPacket) -> Void)?
 
-    public init(sessionClock: SessionMediaClock = SessionMediaClock()) {
+    private let automatic: @Sendable () -> Bool
+    private let fixedFPS: @Sendable () -> Int
+
+    public init(
+        sessionClock: SessionMediaClock = SessionMediaClock(),
+        automatic: @escaping @Sendable () -> Bool = { UserDefaults.standard.bool(forKey: "autoReduceResolution") },
+        fixedFPS: @escaping @Sendable () -> Int = { UserDefaults.standard.integer(forKey: "softwareFixedFPS") }
+    ) {
+        self.automatic = automatic
+        self.fixedFPS = fixedFPS
         self.sessionClock = sessionClock
         super.init()
     }
@@ -275,6 +284,8 @@ public final class ScreenCaptureEngine: NSObject, ScreenCapturing, SCStreamOutpu
             ),
             quality: qualityTier.encoderQuality,
             onFrame: onFrame,
+            automatic: automatic,
+            fixedFPS: fixedFPS,
             sendQueue: lock.withLock { sendQueue }
         )
 

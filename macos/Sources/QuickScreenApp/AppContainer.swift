@@ -14,9 +14,19 @@ public final class AppContainer {
     public let castController: CastController
     public let intentCoordinator: ConnectIntentCoordinator
 
+    let sender: SenderTools
+    let receiver = DesktopReceiver()
+    var showReceiver = false
+
     public var selectedDeviceID: String? {
         get { intentCoordinator.selectedDeviceID }
-        set { intentCoordinator.selectedDeviceID = newValue }
+        set {
+            intentCoordinator.advanceIntent()
+            intentCoordinator.selectedDeviceID = newValue
+            if castController.activeTargetDevice == nil, let selectedDevice {
+                sender.select(selectedDevice)
+            }
+        }
     }
     public var showQuickConnectSheet: Bool = false
     public var showWindowPickerSheet: Bool = false
@@ -43,9 +53,12 @@ public final class AppContainer {
         self.certStore = certs
         let favorites = FavoritesStore()
         let discoveryRegistry = DeviceDiscoveryRegistry(favorites: favorites)
+        let encoder = EncoderPreferences()
         let controller = CastController(
             virtualDisplay: VirtualDisplayManager(),
-            screenCapturer: ScreenCaptureEngine(sessionClock: clock),
+            screenCapturer: ScreenCaptureEngine(
+                sessionClock: clock, automatic: { encoder.automatic }, fixedFPS: { encoder.fps }
+            ),
             audioCapturer: SystemAudioTapEngine(sessionClock: clock),
             transport: RustCoreCastTransport(certStore: certs),
             certStore: certs,
@@ -53,7 +66,7 @@ public final class AppContainer {
             shareableWindowsProvider: { await ShareableWindowEnumerator.activeWindows() },
             sessionClock: clock
         )
-        controller.onConnected = { favorites.rememberConnection($0) }
+        self.sender = SenderTools(controller: controller, certs: certs, encoder: encoder)
         self.discovery = discoveryRegistry
         self.castController = controller
         self.intentCoordinator = ConnectIntentCoordinator(
@@ -65,6 +78,20 @@ public final class AppContainer {
         )
         self.menuBarOnlyMode = UserDefaults.standard.bool(forKey: "QuickScreen.menuBarOnlyMode")
 
+        controller.onConnected = { [weak self] device in
+            favorites.rememberConnection(device)
+            self?.sender.connected(device)
+        }
+        controller.onTargetChanged = { [weak self] active in
+            guard let self else { return }
+            self.receiver.setSending(active != nil)
+            if active == nil {
+                self.sender.ended()
+                if let target = self.selectedDevice, target.id != self.sender.target?.id {
+                    self.sender.select(target)
+                }
+            }
+        }
         installSystemLifecycleObservers()
         discovery.startBonjourScan()
         startOfflineFavoritesProbeLoop()
@@ -100,18 +127,49 @@ public final class AppContainer {
 
     public func connect(to device: DiscoveredDevice) async {
         uiAlertMessage = nil
+        let token = intentCoordinator.advanceIntent()
+        intentCoordinator.selectedDeviceID = device.id
+        guard await sender.prepare(device) else {
+            if sender.conflict { sender.showDetails = true }
+            return
+        }
+        guard token == intentCoordinator.connectIntentGeneration else { return }
+        if castController.selectedMode == .appWindow && castController.selectedWindow == nil {
+            openWindowPicker(autoStartCast: true, targetDeviceID: device.id)
+            return
+        }
+        await receiver.prepareToSend()
+        guard token == intentCoordinator.connectIntentGeneration else {
+            receiver.setSending(castController.activeTargetDevice != nil)
+            return
+        }
         await intentCoordinator.connect(to: device)
+        receiver.setSending(castController.activeTargetDevice != nil)
     }
 
     public func disconnect() async {
         await intentCoordinator.disconnect()
     }
 
-    public func connectUsingQuickCodeOrAddress(_ input: String) async {
+    public func connectUsingQuickCodeOrAddress(_ input: String, inspectOnly: Bool = false) async {
         uiAlertMessage = nil
         do {
-            _ = try await intentCoordinator.connectUsingQuickCodeOrAddress(input) { [weak self] device in
-                self?.openWindowPicker(autoStartCast: true, targetDeviceID: device.id)
+            let selection = try await intentCoordinator.selectUsingQuickCodeOrAddress(input) { [weak self] device in
+                guard let self else { return }
+                if self.castController.activeTargetDevice == nil {
+                    self.sender.inspect(device)
+                    self.openMainWindow()
+                } else {
+                    self.uiAlertMessage = "此设备仅支持诊断，请在本次投屏结束后检测。"
+                }
+            }
+            guard let device = selection else { return }
+            if inspectOnly {
+                guard castController.activeTargetDevice == nil else { return }
+                sender.select(device)
+                sender.showDetails = true
+            } else {
+                await connect(to: device)
             }
         } catch {
             uiAlertMessage = error.localizedDescription
@@ -119,6 +177,9 @@ public final class AppContainer {
     }
 
     private static func fetchBootstrapMetadata(for endpoint: ResolvedEndpoint, webPort: UInt16? = nil) async -> BootstrapProbeMetadata? {
+        if endpoint.port == 9970, webPort == nil,
+           let fallback = await fetchBootstrapMetadata(for: endpoint, webPort: 10080),
+           fallback.diagnostics_only == true { return fallback }
         guard let url = URL(string: "http://\(endpoint.host):\(webPort ?? 9980)/api/v1/bootstrap") else {
             return nil
         }
@@ -162,6 +223,12 @@ public final class AppContainer {
         }
     }
 
+    private func suspendServices() async {
+        sender.cancel()
+        await intentCoordinator.handleSystemSleepOrScreenLock()
+        await receiver.shutdown()
+    }
+
     private func installSystemLifecycleObservers() {
         let sleepObs = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.willSleepNotification,
@@ -169,7 +236,7 @@ public final class AppContainer {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                await self?.intentCoordinator.handleSystemSleepOrScreenLock()
+                await self?.suspendServices()
             }
         }
         workspaceObservers.append(sleepObs)
@@ -180,7 +247,7 @@ public final class AppContainer {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                await self?.intentCoordinator.handleSystemSleepOrScreenLock()
+                await self?.suspendServices()
             }
         }
         workspaceObservers.append(screenSleepObs)
@@ -191,7 +258,7 @@ public final class AppContainer {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                await self?.intentCoordinator.handleSystemSleepOrScreenLock()
+                await self?.suspendServices()
             }
         }
     }
@@ -230,7 +297,7 @@ public final class AppContainer {
             if let parsed {
                 let trimmedParsedID = parsed.device_id?.trimmingCharacters(in: .whitespacesAndNewlines)
                 let idMatches = (!id.isEmpty && trimmedParsedID == id)
-                if idMatches {
+                if idMatches && parsed.diagnostics_only != true {
                     let record = FavoriteDeviceRecord(
                         id: dev.id,
                         roomName: dev.roomName,

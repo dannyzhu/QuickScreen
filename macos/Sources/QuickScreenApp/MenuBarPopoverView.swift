@@ -821,7 +821,13 @@ struct MenuBarPopoverView: View {
             .font(.caption)
             .foregroundStyle(showInlineQuickConnect ? Color.accentColor : Color.primary)
 
+            Button(container.receiver.enabled ? "接收中" : "接收") {
+                container.showReceiver = true
+                openWindow(id: "main")
+                container.openMainWindow()
+            }.font(.caption)
             Button("打开主窗口") {
+                container.showReceiver = false
                 openWindow(id: "main")
                 container.openMainWindow()
             }

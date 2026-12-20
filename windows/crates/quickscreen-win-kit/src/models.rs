@@ -1347,6 +1347,7 @@ impl Default for CastSessionState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum QuickConnectResult {
+    Diagnostic { device: DiscoveredDevice },
     Connected { device: DiscoveredDevice },
     NeedsWindowPicker { device: DiscoveredDevice },
     Cancelled,
@@ -1355,6 +1356,14 @@ pub enum QuickConnectResult {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UiAppStateSnapshot {
+    #[serde(default)]
+    pub diagnostic_target: Option<DiscoveredDevice>,
+    #[serde(default)]
+    pub profile_status: String,
+    #[serde(default)]
+    pub profile_notice: String,
+    #[serde(default)]
+    pub target_fingerprint: String,
     pub devices: Vec<DiscoveredDevice>,
     pub offline_favorites: Vec<FavoriteDeviceRecord>,
     pub starred_device_ids: Vec<String>,

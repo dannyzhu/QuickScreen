@@ -46,6 +46,9 @@ type Engine interface {
 	// favorites, displays, windows, or telemetry change.
 	WatchState(ctx context.Context) iter.Seq2[string, error]
 
+	Quality(request string) (string, error)
+	DeviceProfile(deviceID string, action string, height uint32, fps uint32) (string, error)
+	ResolveTarget(ctx context.Context, input string) (string, error)
 	SelectDevice(deviceID string) (string, error)
 	ToggleFavorite(deviceID string) (string, error)
 	ConnectDevice(ctx context.Context, deviceID string) (string, error)

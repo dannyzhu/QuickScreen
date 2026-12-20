@@ -19,6 +19,7 @@ type DeviceResolutionSpec struct {
 
 // DiscoveredDevice mirrors quickscreen_win_kit::DiscoveredDevice serialized DTO.
 type DiscoveredDevice struct {
+	WebPort            uint16               `json:"webPort"`
 	ID                 string               `json:"id"`
 	RoomName           string               `json:"roomName"`
 	OrganizationName   string               `json:"organizationName"`
@@ -175,6 +176,10 @@ func (status VddStatus) canExtend() bool {
 
 // Snapshot mirrors quickscreen_win_kit::UiAppStateSnapshot.
 type Snapshot struct {
+	DiagnosticTarget               *DiscoveredDevice        `json:"diagnosticTarget"`
+	ProfileStatus                  string                   `json:"profileStatus"`
+	ProfileNotice                  string                   `json:"profileNotice"`
+	TargetFingerprint              string                   `json:"targetFingerprint"`
 	Devices                        []DiscoveredDevice       `json:"devices"`
 	OfflineFavorites               []FavoriteDeviceRecord   `json:"offlineFavorites"`
 	StarredDeviceIDs               []string                 `json:"starredDeviceIds"`

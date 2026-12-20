@@ -2538,3 +2538,52 @@ extension CastControllerTests {
         await controller.disconnect()
     }
 }
+
+extension CastControllerTests {
+    func testDiagnosticsSelectionByCodeAndIPDoesNotConnectOrCapture() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let discovery = DeviceDiscoveryRegistry(favorites: FavoritesStore(storageURL: url))
+        let (controller, _, capture, _, _) = makeController()
+        let coordinator = ConnectIntentCoordinator(discovery: discovery, castController: controller) { _ in
+            BootstrapProbeMetadata(device_id: "stable-id", room_name: "Test")
+        }
+        let quick = try QuickConnectResolver.encode(host: "192.168.8.56", port: 9870)
+        for input in [quick, "192.168.8.56"] {
+            let target = try await coordinator.selectUsingQuickCodeOrAddress(input)
+            XCTAssertEqual(target?.id, "stable-id")
+            XCTAssertEqual(coordinator.selectedDeviceID, "stable-id")
+            XCTAssertEqual(controller.state, .idle)
+            XCTAssertTrue(capture.startedDisplays.isEmpty)
+            XCTAssertTrue(capture.startedTargets.isEmpty)
+        }
+    }
+}
+
+extension CastControllerTests {
+    func testDiagnosticsOnlyBootstrapCannotPopulateQuickConnectListOrStartCapture() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let discovery = DeviceDiscoveryRegistry(favorites: FavoritesStore(storageURL: url))
+        let (controller, _, capture, _, _) = makeController()
+        let coordinator = ConnectIntentCoordinator(discovery: discovery, castController: controller) { _ in
+            BootstrapProbeMetadata(diagnostics_only: true, device_id: "diagnostic-target")
+        }
+        coordinator.selectedDeviceID = "existing-target"
+        var diagnostic: DiscoveredDevice?
+        let target = try await coordinator.selectUsingQuickCodeOrAddress("192.168.8.56") { diagnostic = $0 }
+        XCTAssertNil(target)
+        XCTAssertEqual(diagnostic?.id, "diagnostic-target")
+        XCTAssertEqual(coordinator.selectedDeviceID, "existing-target")
+        XCTAssertTrue(discovery.devices.isEmpty)
+        let result = try await coordinator.connectUsingQuickCodeOrAddress("192.168.8.56")
+        XCTAssertEqual(result, .cancelledByNewerIntent)
+        XCTAssertTrue(discovery.devices.isEmpty)
+        discovery.upsertManualDevice(DiscoveredDevice(id: "old", roomName: "", host: "192.168.8.56"))
+        let previous = try await coordinator.selectUsingQuickCodeOrAddress("192.168.8.56")
+        XCTAssertNil(previous, "a persisted address cannot bypass diagnostics-only bootstrap")
+        XCTAssertEqual(controller.state, .idle)
+        XCTAssertTrue(capture.startedDisplays.isEmpty)
+        XCTAssertTrue(capture.startedTargets.isEmpty)
+    }
+}

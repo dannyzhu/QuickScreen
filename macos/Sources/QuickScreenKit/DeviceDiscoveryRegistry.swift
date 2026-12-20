@@ -139,7 +139,7 @@ public final class DeviceDiscoveryRegistry {
                 }
                 for await (record, result) in group {
                     guard !Task.isCancelled, deviceMap[record.id] == nil, let result,
-                          !record.id.isEmpty,
+                          result.diagnostics_only != true, !record.id.isEmpty,
                           result.device_id?.trimmingCharacters(in: .whitespacesAndNewlines) == record.id else { continue }
                     upsertUnicastProbedDevice(BootstrapProbeMetadata.resolveProbedFavoriteDevice(from: result, record: record))
                 }
@@ -227,6 +227,7 @@ public final class DeviceDiscoveryRegistry {
             }
         }
 
+        guard !["true", "1"].contains(txtDict["diagnostics_only"]?.lowercased() ?? "") else { return }
         let capturedTxt = txtDict
 
         // Resolve endpoint address asynchronously via NWConnection probe (no payload sent)

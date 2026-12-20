@@ -15,6 +15,8 @@ pub const DEFAULT_BOOTSTRAP_PROBE_TIMEOUT: Duration = Duration::from_millis(700)
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BootstrapProbeMetadata {
+    #[serde(default)]
+    pub diagnostics_only: bool,
     pub device_id: Option<String>,
     pub web_port: Option<u16>,
     pub room_name: Option<String>,
