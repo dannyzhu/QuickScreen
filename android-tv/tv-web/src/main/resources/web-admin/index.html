@@ -374,6 +374,12 @@
         </div>
         <p id="pin-error" class="error-text hidden" role="alert" aria-live="assertive"></p>
 
+        <label class="switch-row">
+          <span>允许电脑在投屏前进行完整检测</span>
+          <input id="toggle-diagnostics-enabled" type="checkbox" />
+        </label>
+        <p class="hint">仅空闲时接收静音测试视频并在后台解码，开始投屏时自动停止检测。远程开启前请先设置管理员密码或启用受管配对。</p>
+
         <div class="field">
           <span id="preempt-label">多人投屏并发策略</span>
           <div class="segmented" id="preempt-segment" role="radiogroup" aria-labelledby="preempt-label">

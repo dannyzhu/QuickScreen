@@ -130,6 +130,74 @@ Java_com_quickscreen_tv_airplay_QuickScreenCoreBridge_nativeGetStatsJson(
 #endif
 }
 
+JNIEXPORT jint JNICALL
+Java_com_quickscreen_tv_airplay_QuickScreenCoreBridge_nativeSetDiagnosticId(
+    JNIEnv *env, jobject, jlong handlePtr, jstring deviceId
+) {
+#ifdef HAVE_QUICKSCREEN_CORE
+    auto *handle = reinterpret_cast<QsReceiverHandle *>(handlePtr);
+    const auto id = jstringToStd(env, deviceId);
+    if (!handle || id.empty()) return -1;
+    return qs_receiver_set_diagnostic_id(handle, id.c_str());
+#else
+    (void)env; (void)handlePtr; (void)deviceId;
+    return -1;
+#endif
+}
+
+JNIEXPORT jint JNICALL
+Java_com_quickscreen_tv_airplay_QuickScreenCoreBridge_nativeEnableDiagnostics(
+    JNIEnv *, jobject, jlong handlePtr, jboolean enabled
+) {
+#ifdef HAVE_QUICKSCREEN_CORE
+    auto *handle = reinterpret_cast<QsReceiverHandle *>(handlePtr);
+    return handle ? qs_receiver_enable_diagnostics(handle, enabled ? 1 : 0) : -1;
+#else
+    (void)handlePtr; (void)enabled;
+    return -1;
+#endif
+}
+
+JNIEXPORT jint JNICALL
+Java_com_quickscreen_tv_airplay_QuickScreenCoreBridge_nativePollDiagnosticFrame(
+    JNIEnv *env, jobject, jlong handlePtr, jobject out, jlongArray runId
+) {
+#ifdef HAVE_QUICKSCREEN_CORE
+    auto *handle = reinterpret_cast<QsReceiverHandle *>(handlePtr);
+    if (!handle || !out || !runId || env->GetArrayLength(runId) < 1) return -1;
+    auto *buffer = static_cast<uint8_t *>(env->GetDirectBufferAddress(out));
+    const jlong capacity = env->GetDirectBufferCapacity(out);
+    if (!buffer || capacity <= 0 || capacity > 1024 * 1024) return -1;
+    uint64_t id = 0;
+    const int32_t result = qs_receiver_poll_diagnostic_frame(handle, &id, buffer, static_cast<size_t>(capacity));
+    if (result > capacity) return -2;
+    // -3 is a run-specific end of input. Preserve both the status and the run ID.
+    if (result > 0 || result == -3) {
+        const auto value = static_cast<jlong>(id);
+        env->SetLongArrayRegion(runId, 0, 1, &value);
+    }
+    return result;
+#else
+    (void)env; (void)handlePtr; (void)out; (void)runId;
+    return -1;
+#endif
+}
+
+JNIEXPORT jint JNICALL
+Java_com_quickscreen_tv_airplay_QuickScreenCoreBridge_nativeReportDiagnosticDecode(
+    JNIEnv *, jobject, jlong handlePtr, jlong runId, jint frames, jlong totalUs, jint hardware
+) {
+#ifdef HAVE_QUICKSCREEN_CORE
+    auto *handle = reinterpret_cast<QsReceiverHandle *>(handlePtr);
+    if (!handle || frames <= 0 || totalUs < 0) return -1;
+    return qs_receiver_report_diagnostic_decode(handle, static_cast<uint64_t>(runId),
+        static_cast<uint32_t>(frames), static_cast<uint64_t>(totalUs), hardware);
+#else
+    (void)handlePtr; (void)runId; (void)frames; (void)totalUs; (void)hardware;
+    return -1;
+#endif
+}
+
 JNIEXPORT jstring JNICALL
 Java_com_quickscreen_tv_airplay_QuickScreenCoreBridge_nativePollEvent(
     JNIEnv *env,

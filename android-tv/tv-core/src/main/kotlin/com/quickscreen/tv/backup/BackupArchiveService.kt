@@ -232,6 +232,8 @@ class BackupArchiveService(
                     parsed.room
                 }
                 parsed.copy(
+                    // Permission to accept diagnostic traffic belongs to this device.
+                    security = parsed.security.copy(diagnosticsEnabled = false),
                     deviceId = currentConfig.deviceId,
                     room = mergedRoom,
                 ).clamped()

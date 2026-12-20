@@ -72,6 +72,7 @@ android {
 
     defaultConfig {
         applicationId = "com.quickscreen.tv"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         minSdk = 24
         targetSdk = 35
         versionCode = versionCodeFor(buildVersion)
@@ -212,4 +213,6 @@ dependencies {
     implementation("io.coil-kt:coil-svg:2.7.0")
 
     testImplementation("junit:junit:4.13.2")
+    androidTestImplementation("androidx.test:runner:1.6.2")
+    androidTestImplementation("junit:junit:4.13.2")
 }

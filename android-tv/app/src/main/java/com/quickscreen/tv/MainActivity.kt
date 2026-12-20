@@ -657,6 +657,12 @@ class MainActivity : ComponentActivity() {
                                 it.copy(system = it.system.copy(oledPixelShift = enabled))
                             }
                         },
+                        onToggleDiagnosticsEnabled = { enabled ->
+                            val updated = svc.configRepository.update {
+                                it.copy(security = it.security.copy(diagnosticsEnabled = enabled))
+                            }
+                            svc.coordinator.onConfigUpdated(updated)
+                        },
                         onToggleDiagnosticsHud = { enabled ->
                             svc.configRepository.update {
                                 it.copy(system = it.system.copy(showDiagnosticsHud = enabled))

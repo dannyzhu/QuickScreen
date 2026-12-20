@@ -173,6 +173,7 @@ data class SecurityConfig(
     @SerialName("cast_pin_static") val castPinStatic: String = DEFAULT_STATIC_PIN,
     @SerialName("preemption_policy") val preemptionPolicy: String = "last_wins",
     @SerialName("managed_pairing_required") val managedPairingRequired: Boolean = false,
+    @SerialName("diagnostics_enabled") val diagnosticsEnabled: Boolean = false,
 ) {
     fun clamped(fallbackStaticPin: String = DEFAULT_STATIC_PIN): SecurityConfig {
         val safeFallback = if (isValidStaticPin(fallbackStaticPin)) fallbackStaticPin else DEFAULT_STATIC_PIN

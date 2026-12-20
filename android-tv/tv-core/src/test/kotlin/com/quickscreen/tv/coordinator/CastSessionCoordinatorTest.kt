@@ -16,6 +16,20 @@ import org.junit.jupiter.api.Test
 @OptIn(ExperimentalCoroutinesApi::class)
 class CastSessionCoordinatorTest {
 
+    @Test
+    fun diagnosticsAreOptInAndOnlyPublishedAfterTheNativePinPolicy() = runTest {
+        val initial = QuickScreenConfig()
+        val coordinator = CastSessionCoordinator(initial, this)
+        var authorizedWhenPinApplied: Boolean? = null
+        coordinator.addPolicyListener { _, _ -> authorizedWhenPinApplied = coordinator.diagnosticsEnabled.value }
+        assertFalse(coordinator.diagnosticsEnabled.value)
+        coordinator.onConfigUpdated(initial.copy(security = SecurityConfig(castPinEnabled = true, diagnosticsEnabled = true)))
+        assertEquals(false, authorizedWhenPinApplied)
+        assertTrue(coordinator.diagnosticsEnabled.value)
+        coordinator.onConfigUpdated(initial)
+        assertFalse(coordinator.diagnosticsEnabled.value)
+    }
+
     private class RecordingSink : EngineEventSink {
         val events = mutableListOf<String>()
 

@@ -3,8 +3,10 @@ package com.quickscreen.tv.service
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.hardware.display.DisplayManager
 import android.media.MediaCodecList
@@ -17,6 +19,7 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
+import android.os.PowerManager
 import android.os.SystemClock
 import android.os.Looper
 import android.util.DisplayMetrics
@@ -50,7 +53,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
@@ -385,6 +391,7 @@ class QuickScreenForegroundService : Service() {
         val tlsDir = File(filesDir, "tls")
         val qsdStarted = coreBridge.startReceiverWithFallback(
             baseTcpPort = cfg.system.controlPort.takeIf { it > 0 } ?: DEFAULT_CONTROL_PORT,
+            deviceId = cfg.deviceId,
             pinOrNull = coordinator.currentRequiredPin(),
             preemptionPolicy = if (cfg.security.preemptionPolicy == "first_locked") 1 else 0,
             tlsCertFile = File(tlsDir, "receiver.crt"),
@@ -489,6 +496,7 @@ class QuickScreenForegroundService : Service() {
         }
         startDiscoveryMonitor()
         observeForegroundActivation()
+        if (qsdStarted) observeDiagnostics()
         ActiveRuntime.attach(this)
     }
 
@@ -636,6 +644,33 @@ class QuickScreenForegroundService : Service() {
         Log.i(TAG, "Discovery refresh reason=${repair.reason} services=${repair.services}")
     }
 
+    private var screenReceiver: BroadcastReceiver? = null
+
+    private fun observeDiagnostics() {
+        val power = getSystemService(PowerManager::class.java)
+        val interactive = MutableStateFlow(power?.isInteractive == true)
+        screenReceiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                interactive.value = intent?.action == Intent.ACTION_SCREEN_ON && power?.isInteractive == true
+            }
+        }
+        registerReceiver(screenReceiver, IntentFilter(Intent.ACTION_SCREEN_ON).apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
+        })
+        serviceScope.launch {
+            combine(
+                coordinator.diagnosticsEnabled,
+                coordinator.state,
+                pairingRegistry.pendingRequests,
+                interactive,
+            ) { allowed, session, pending, awake ->
+                allowed && !destroyed && awake && session.state == CastState.IDLE && pending.isEmpty()
+            }.distinctUntilChanged().collect { enabled ->
+                coreBridge.setDiagnosticsEnabled(enabled && !destroyed)
+            }
+        }
+    }
+
     private fun observeForegroundActivation() {
         serviceScope.launch {
             var lastActivatedSessionId: String? = null
@@ -744,6 +779,9 @@ class QuickScreenForegroundService : Service() {
 
     override fun onDestroy() {
         destroyed = true
+        screenReceiver?.let { unregisterReceiver(it) }
+        screenReceiver = null
+        if (::coreBridge.isInitialized) coreBridge.setDiagnosticsEnabled(false)
         updateDiscoveryWifiLock(false)
         ActiveRuntime.detach(this)
         displayListener?.let { listener ->
@@ -914,6 +952,7 @@ class QuickScreenForegroundService : Service() {
                 maxWallpaperWidthProvider = { detectTvDisplayResolution().first },
                 maxWallpaperHeightProvider = { detectTvDisplayResolution().second },
                 controlPortProvider = { boundDirectPort },
+                diagnosticsAvailable = { coreBridge.diagnosticsAvailable },
                 apkInstallTrigger = { apkPath -> apkInstaller.launchSystemInstaller(apkPath) },
                 staticAssetsProvider = assetLoader,
                 host = "0.0.0.0",

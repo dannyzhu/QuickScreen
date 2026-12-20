@@ -167,6 +167,9 @@ class CastSessionCoordinator(
     private val _engineHealth = MutableStateFlow(EngineHealth())
     val engineHealth: StateFlow<EngineHealth> = _engineHealth.asStateFlow()
 
+    private val _diagnosticsEnabled = MutableStateFlow(config.security.diagnosticsEnabled)
+    val diagnosticsEnabled: StateFlow<Boolean> = _diagnosticsEnabled.asStateFlow()
+
     private val _activePinFlow = MutableStateFlow<String?>(null)
     val activePinFlow: StateFlow<String?> = _activePinFlow.asStateFlow()
 
@@ -991,6 +994,9 @@ class CastSessionCoordinator(
         if (policyNotification != null) {
             notifyPolicyListeners(policyNotification.first, policyNotification.second)
         }
+        // A single patch may enable both mandating a PIN and accepting diagnostics.
+        // Publish diagnostic permission only after the receiver gets its new PIN.
+        _diagnosticsEnabled.value = synchronized(lock) { config.security.diagnosticsEnabled }
     }
 
     private fun runSideEffects(effects: PendingSideEffects) {

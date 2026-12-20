@@ -768,6 +768,7 @@ function applyConfigToUi(cfg, { preserveFocused = false } = {}) {
   updatePinControlVisibility(cfg.security.cast_pin_enabled, cfg.security.cast_pin_mode);
   setSegmentActive('preempt-segment', 'preempt', cfg.security.preemption_policy);
   setCheckboxIfNotFocused('toggle-hide-qr', cfg.security.hide_standby_qr, preserveFocused);
+  setCheckboxIfNotFocused('toggle-diagnostics-enabled', Boolean(cfg.security.diagnostics_enabled), preserveFocused);
   setCheckboxIfNotFocused('toggle-managed-pairing', Boolean(cfg.security.managed_pairing_required), preserveFocused);
 
   const clearPassBtn = $('btn-clear-admin-pass');
@@ -1227,6 +1228,17 @@ function bindEvents() {
       patchConfig({ security: { preemption_policy: btn.dataset.preempt } })
     );
   });
+  $('toggle-diagnostics-enabled').addEventListener('change', async () => {
+    const checkbox = $('toggle-diagnostics-enabled');
+    checkbox.disabled = true;
+    try {
+      const res = await patchConfig({ security: { diagnostics_enabled: checkbox.checked } });
+      checkbox.checked = Boolean((res?.config ?? currentConfig)?.security?.diagnostics_enabled);
+    } finally {
+      checkbox.disabled = false;
+    }
+  });
+
   $('toggle-managed-pairing').addEventListener('change', async () => {
     const enabled = $('toggle-managed-pairing').checked;
     const res = await patchConfig({ security: { managed_pairing_required: enabled } });

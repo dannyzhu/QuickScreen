@@ -74,6 +74,7 @@ fun RemoteAdminDrawer(
     onToggleKeepScreenOn: (Boolean) -> Unit,
     onToggleOledShift: (Boolean) -> Unit,
     onToggleDiagnosticsHud: (Boolean) -> Unit = {},
+    onToggleDiagnosticsEnabled: (Boolean) -> Unit = {},
     onToggleWallpaperHdr: (Boolean) -> Unit = {},
     onToggleWallpaperUhd: (Boolean) -> Unit = {},
     onToggleWallpaperMotion: (Boolean) -> Unit = {},
@@ -186,6 +187,7 @@ fun RemoteAdminDrawer(
                     }
                     DrawerToggle("保持常亮防休眠", uiState.config.system.keepScreenOn, onToggleKeepScreenOn)
                     DrawerToggle("OLED 像素微移防烧屏", uiState.config.system.oledPixelShift, onToggleOledShift)
+                    DrawerToggle("允许投屏前完整检测", uiState.config.security.diagnosticsEnabled, onToggleDiagnosticsEnabled)
                     DrawerToggle("性能与参数调试浮层", uiState.config.system.showDiagnosticsHud, onToggleDiagnosticsHud)
                     DrawerToggle("背景图片灵动动效", uiState.config.wallpapers.dynamicMotion, onToggleWallpaperMotion)
                     DrawerToggle("HDR 壁纸（自动适配）", uiState.config.wallpapers.hdrEnabled, onToggleWallpaperHdr)

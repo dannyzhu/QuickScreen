@@ -76,6 +76,9 @@ data class BootstrapResponse(
     @SerialName("max_res") val maxRes: String = "1920x1080@60",
     @SerialName("codec_caps") val codecCaps: String = "",
     @SerialName("supported_codecs") val supportedCodecs: List<String> = emptyList(),
+    @SerialName("diagnostics_supported") val diagnosticsSupported: Boolean = false,
+    @SerialName("diagnostics_v1") val diagnosticsV1: Boolean = false,
+    @SerialName("diagnostics_pin_required") val diagnosticsPinRequired: Boolean = false,
     @SerialName("managed_pairing_required") val managedPairingRequired: Boolean = false,
     @SerialName("pairing_authorized") val pairingAuthorized: Boolean = true,
     @SerialName("pairing_session") val pairingSession: PairingSessionDto? = null,
@@ -166,6 +169,7 @@ data class SecurityPatch(
     @SerialName("new_admin_password") val newAdminPassword: String? = null,
     @SerialName("clear_admin_password") val clearAdminPassword: Boolean? = null,
     @SerialName("managed_pairing_required") val managedPairingRequired: Boolean? = null,
+    @SerialName("diagnostics_enabled") val diagnosticsEnabled: Boolean? = null,
 )
 
 @Serializable

@@ -10,6 +10,7 @@ import com.quickscreen.tv.config.QuickScreenConfig
 import com.quickscreen.tv.config.QuickScreenConfigRepository
 import com.quickscreen.tv.config.SecurityConfig
 import com.quickscreen.tv.coordinator.CastSessionCoordinator
+import com.quickscreen.tv.coordinator.CastState
 import com.quickscreen.tv.security.ManagedPairingRegistry
 import com.quickscreen.tv.security.PairingPollResult
 import io.ktor.http.ContentDisposition
@@ -104,6 +105,8 @@ class WebAdminServer(
     private val previewIdleTimeoutMs: Long = 10_000L,
     private val pairingRegistry: ManagedPairingRegistry = ManagedPairingRegistry(),
     private val pairingApprovedProvider: (() -> Boolean)? = null,
+    // null means that the listening receiver does not implement diagnostics.
+    private val diagnosticsAvailable: () -> Boolean? = { null },
 ) {
     private data class WsClientSession(
         val session: DefaultWebSocketServerSession,
@@ -212,6 +215,7 @@ class WebAdminServer(
                     val snap = coordinator.state.value
                     val lanIp = lanIpProvider()
                     val activeControlPort = controlPortProvider()
+                    val diagnostics = diagnosticsAvailable()
                     val pairingToken = call.request.headers[HEADER_PAIRING_TOKEN]?.trim()
                     val pairingSession = pairingRegistry.findSessionByToken(pairingToken)
                     val managedRequired = cfg.security.managedPairingRequired
@@ -236,6 +240,10 @@ class WebAdminServer(
                             maxRes = coordinator.maxResolution(),
                             codecCaps = coordinator.codecCapabilities(),
                             supportedCodecs = coordinator.supportedCodecsList(),
+                            diagnosticsSupported = diagnostics != null,
+                            diagnosticsV1 = diagnostics == true && cfg.security.diagnosticsEnabled &&
+                                snap.state == CastState.IDLE,
+                            diagnosticsPinRequired = cfg.security.castPinEnabled,
                             managedPairingRequired = managedRequired,
                             pairingAuthorized = pairingAuthorized,
                             pairingSession = pairingSession?.toDto(),
@@ -372,6 +380,13 @@ class WebAdminServer(
                     val passwordMutated = patch.security?.clearAdminPassword == true ||
                         !patch.security?.newAdminPassword.isNullOrBlank()
                     val prevManagedPairing = configRepository.current.security.managedPairingRequired
+
+                    if (patch.security?.diagnosticsEnabled == true &&
+                        !mayEnableDiagnostics(configRepository.current.security, call.request.local.remoteAddress)
+                    ) {
+                        call.respond(HttpStatusCode.Forbidden, ErrorResponse("请先设置管理员密码或启用受管配对，再允许完整检测"))
+                        return@patch
+                    }
 
                     // Validate static PIN before committing anything
                     patch.security?.castPinStatic?.let { SecurityConfig.requireValidStaticPin(it) }
@@ -1114,6 +1129,7 @@ class WebAdminServer(
                 castPinStatic = nextPin,
                 preemptionPolicy = s.preemptionPolicy ?: cfg.security.preemptionPolicy,
                 managedPairingRequired = s.managedPairingRequired ?: cfg.security.managedPairingRequired,
+                diagnosticsEnabled = s.diagnosticsEnabled ?: cfg.security.diagnosticsEnabled,
             )
         } ?: cfg.security
 
@@ -1291,3 +1307,9 @@ class GitHubReleaseUpdateChecker(
         }
     }
 }
+
+// Called only after requireAuthorized has checked the current password and pairing policy.
+// Anonymous first-time setup over the LAN must not opt the TV into receiving test traffic.
+internal fun mayEnableDiagnostics(security: SecurityConfig, remoteAddress: String): Boolean =
+    !security.adminPasswordHash.isNullOrBlank() || security.managedPairingRequired ||
+        remoteAddress in setOf("127.0.0.1", "::1", "0:0:0:0:0:0:0:1")

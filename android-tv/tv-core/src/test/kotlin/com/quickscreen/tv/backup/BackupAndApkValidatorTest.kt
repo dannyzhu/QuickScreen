@@ -171,6 +171,7 @@ class BackupAndApkValidatorTest {
             room = RoomConfig(roomName = "Template Room"),
             wallpapers = WallpapersConfig(items = listOf(WallpaperItem("wp-def", "builtin://aurora-grid", "Default"))),
             security = SecurityConfig(
+                diagnosticsEnabled = true,
                 adminPasswordHash = "pbkdf2_sha256\$65536\$src\$hash",
                 castPinEnabled = true,
                 castPinMode = "static",
@@ -214,6 +215,7 @@ class BackupAndApkValidatorTest {
         val targetMediaFull = tempDir.resolve("dst-media-full").also { Files.createDirectories(it) }
         val full = service.importBackup(backupZip, targetMediaFull, targetConfig, keepRoomName = true, fullRestore = true)
         assertEquals("qs-target", full.deviceId)
+        assertEquals(false, full.security.diagnosticsEnabled)
         assertEquals("pbkdf2_sha256\$65536\$src\$hash", full.security.adminPasswordHash)
         assertTrue(full.security.castPinEnabled)
         assertEquals("9999", full.security.castPinStatic)

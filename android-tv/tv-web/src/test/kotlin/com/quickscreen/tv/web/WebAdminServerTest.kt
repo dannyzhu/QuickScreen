@@ -2,6 +2,7 @@ package com.quickscreen.tv.web
 
 import com.quickscreen.tv.backup.ApkUpdateValidator
 import com.quickscreen.tv.config.QuickScreenConfigRepository
+import com.quickscreen.tv.config.SecurityConfig
 import com.quickscreen.tv.coordinator.CastSessionCoordinator
 import com.quickscreen.tv.coordinator.CastState
 import com.quickscreen.tv.coordinator.IncomingQsdSession
@@ -128,6 +129,7 @@ class WebAdminServerTest {
         pairingRegistry: ManagedPairingRegistry = ManagedPairingRegistry(),
         apkUpdateValidator: ApkUpdateValidator = ApkUpdateValidator(),
         configRepository: QuickScreenConfigRepository? = null,
+        diagnosticsAvailable: () -> Boolean? = { null },
         block: suspend (baseUrl: String, wsUrl: String, server: WebAdminServer, coordinator: CastSessionCoordinator, client: HttpClient, mdnsNames: MutableList<String>) -> Unit,
     ) = runBlocking {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -144,6 +146,7 @@ class WebAdminServerTest {
         )
         val server = WebAdminServer(
             configRepository = repo,
+            diagnosticsAvailable = diagnosticsAvailable,
             coordinator = coordinator,
             mediaDir = tempDir.resolve("media"),
             updatesDir = tempDir.resolve("updates"),
@@ -171,6 +174,53 @@ class WebAdminServerTest {
             client.close()
             server.stop()
             scope.cancel()
+        }
+    }
+
+    @Test
+    fun diagnosticAuthorizationChecksExistingAdminOrLocalTrust() {
+        val initial = SecurityConfig()
+        assertFalse(mayEnableDiagnostics(initial, "192.168.1.10"))
+        assertFalse(mayEnableDiagnostics(initial, ""))
+        assertTrue(mayEnableDiagnostics(initial, "127.0.0.1"))
+        assertTrue(mayEnableDiagnostics(initial.copy(adminPasswordHash = "configured"), "192.168.1.10"))
+        assertTrue(mayEnableDiagnostics(initial.copy(managedPairingRequired = true), "192.168.1.10"))
+    }
+
+    @Test
+    fun diagnosticsRequireExplicitPermissionIdleReceiverAndActiveEngine(@TempDir tempDir: Path) {
+        val available = java.util.concurrent.atomic.AtomicReference<Boolean?>(true)
+        withRunningServer(tempDir, diagnosticsAvailable = available::get) { baseUrl, _, _, coordinator, client, _ ->
+            suspend fun bootstrap() = json.parseToJsonElement(client.get("$baseUrl/api/v1/bootstrap").bodyAsText()).jsonObject
+            suspend fun security(params: String) = client.patch("$baseUrl/api/v1/config") {
+                contentType(ContentType.Application.Json)
+                setBody("""{"security":{$params}}""")
+            }
+            assertTrue(client.get("$baseUrl/").bodyAsText().contains("toggle-diagnostics-enabled"))
+            val initial = bootstrap()
+            assertTrue(initial.getValue("diagnostics_supported").jsonPrimitive.boolean)
+            assertFalse(initial.getValue("diagnostics_v1").jsonPrimitive.boolean)
+            assertFalse(initial.getValue("diagnostics_pin_required").jsonPrimitive.boolean)
+            val result = security(""""diagnostics_enabled":true, "cast_pin_enabled":true,"cast_pin_mode":"static","cast_pin_static":"4829"""")
+            assertEquals(HttpStatusCode.OK, result.status)
+            val ready = bootstrap()
+            assertTrue(ready.getValue("diagnostics_v1").jsonPrimitive.boolean)
+            assertTrue(ready.getValue("diagnostics_pin_required").jsonPrimitive.boolean)
+            assertFalse(ready.containsKey("cast_pin_static"))
+            assertFalse(ready.containsKey("active_pin"))
+            available.set(null)
+            assertFalse(bootstrap().getValue("diagnostics_supported").jsonPrimitive.boolean)
+            assertFalse(bootstrap().getValue("diagnostics_v1").jsonPrimitive.boolean)
+            available.set(false)
+            assertFalse(bootstrap().getValue("diagnostics_v1").jsonPrimitive.boolean)
+            available.set(true)
+            assertEquals(HttpStatusCode.OK, security(""""diagnostics_enabled":false""").status)
+            assertFalse(bootstrap().getValue("diagnostics_v1").jsonPrimitive.boolean)
+            assertEquals(HttpStatusCode.OK, security(""""diagnostics_enabled":true,"cast_pin_enabled":false""").status)
+            coordinator.requestAirPlayMirror("private-test-sender")
+            assertFalse(bootstrap().getValue("diagnostics_v1").jsonPrimitive.boolean)
+            assertEquals(HttpStatusCode.OK, security(""""new_admin_password":"secret-room-pass"""").status)
+            assertEquals(HttpStatusCode.Unauthorized, security(""""diagnostics_enabled":false""").status)
         }
     }
 

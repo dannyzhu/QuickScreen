@@ -6,6 +6,7 @@ import com.quickscreen.tv.config.DEFAULT_CONTROL_PORT
 import com.quickscreen.tv.config.DEFAULT_MEDIA_PORT
 import com.quickscreen.tv.coordinator.CastSessionCoordinator
 import com.quickscreen.tv.coordinator.CastState
+import com.quickscreen.tv.media.DiagnosticDecodeWorker
 import com.quickscreen.tv.media.LowLatencyAudioSink
 import com.quickscreen.tv.media.LowLatencySurfaceDecoder
 import kotlinx.serialization.json.Json
@@ -14,6 +15,7 @@ import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import java.io.File
+import java.nio.ByteBuffer
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -59,6 +61,11 @@ class QuickScreenCoreBridge(
     private var eventThread: Thread? = null
     private var videoThread: Thread? = null
     private var audioThread: Thread? = null
+    private var diagnosticWorker: DiagnosticDecodeWorker? = null
+
+    @Volatile
+    var diagnosticsAvailable: Boolean? = null
+        private set
 
     @Volatile
     internal var forceDisconnectHookForTest: (() -> Boolean)? = null
@@ -90,6 +97,7 @@ class QuickScreenCoreBridge(
         preemptionPolicy: Int = 0,
         tlsCertFile: File? = null,
         tlsKeyFile: File? = null,
+        deviceId: String,
     ): Boolean {
         if (!nativeLoaded) return false
         stopReceiver()
@@ -129,6 +137,14 @@ class QuickScreenCoreBridge(
 
         synchronized(handleLock) {
             handlePtr = ptr
+            diagnosticsAvailable = if (nativeSetDiagnosticId(ptr, deviceId) == 0) false else null
+            if (diagnosticsAvailable != null) {
+                val active = ptr
+                diagnosticWorker = DiagnosticDecodeWorker(
+                    poll = { buffer, id -> nativePollDiagnosticFrame(active, buffer, id) },
+                    report = { run, count, us, hw -> nativeReportDiagnosticDecode(active, run, count, us, hw) },
+                )
+            }
             val codecsCsv = cachedSupportedCodecs.joinToString(",")
             if (codecsCsv.isNotBlank()) {
                 val rc = nativeSetSupportedCodecs(ptr, codecsCsv)
@@ -273,6 +289,18 @@ class QuickScreenCoreBridge(
         return runCatching { nativeGetStatsJson(activePtr) }.getOrNull()
     }
 
+    fun setDiagnosticsEnabled(enabled: Boolean) {
+        synchronized(handleLock) {
+            if (!isListening || handlePtr == 0L || diagnosticsAvailable == null) return
+            val allow = enabled && coordinator.state.value.state == CastState.IDLE
+            if (diagnosticsAvailable == allow) return
+            val ptr = handlePtr
+            val ok = nativeEnableDiagnostics(ptr, allow) == 0
+            diagnosticsAvailable = ok && allow
+            diagnosticWorker?.enable(ok && allow)
+        }
+    }
+
     /**
      * S7: Stop polling, signal Rust receiver shutdown (waking blocked polls),
      * and cleanly join all poll threads before returning.
@@ -285,17 +313,22 @@ class QuickScreenCoreBridge(
         val eThread: Thread?
         val vThread: Thread?
         val aThread: Thread?
+        val diagnostics: DiagnosticDecodeWorker?
         synchronized(handleLock) {
             ptrToStop = handlePtr
             handlePtr = 0L
             eThread = eventThread
             vThread = videoThread
+            diagnostics = diagnosticWorker
+            diagnosticWorker = null
+            diagnosticsAvailable = null
             aThread = audioThread
             eventThread = null
             videoThread = null
             audioThread = null
         }
 
+        diagnostics?.close()
         if (nativeLoaded && ptrToStop != 0L) {
             nativeReceiverStop(ptrToStop)
         }
@@ -418,6 +451,10 @@ class QuickScreenCoreBridge(
 
     private external fun nativeGetCertSha256(handlePtr: Long): String?
     private external fun nativeGetStatsJson(handlePtr: Long): String?
+    private external fun nativeSetDiagnosticId(handlePtr: Long, deviceId: String): Int
+    private external fun nativeEnableDiagnostics(handlePtr: Long, enabled: Boolean): Int
+    private external fun nativePollDiagnosticFrame(handlePtr: Long, out: ByteBuffer, runId: LongArray): Int
+    private external fun nativeReportDiagnosticDecode(handlePtr: Long, runId: Long, frames: Int, totalUs: Long, hardware: Int): Int
     private external fun nativePollEvent(handlePtr: Long, timeoutMs: Int): String?
     private external fun nativePollVideoFrame(handlePtr: Long, timeoutMs: Int, outMeta: LongArray): ByteArray?
     private external fun nativePollAudioFrame(handlePtr: Long, timeoutMs: Int, outPtsMs: LongArray): ByteArray?
