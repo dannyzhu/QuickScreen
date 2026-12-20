@@ -9,6 +9,7 @@ pub mod discovery;
 pub mod ffi;
 pub mod media;
 pub mod performance;
+pub mod quality;
 pub mod quick_code;
 pub mod session;
 pub mod tls;

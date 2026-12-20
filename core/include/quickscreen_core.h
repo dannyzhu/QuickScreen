@@ -220,6 +220,14 @@ int32_t qs_receiver_get_cert_sha256(
     char *out_buf,
     size_t buf_len
 );
+/* Opt-in preflight. Poll returns bytes, 0 waiting, -1 inactive, -2 too small, -3 drain decoder (run_id set). */
+int32_t qs_receiver_set_diagnostic_id(QsReceiverHandle *handle, const char *device_id);
+int32_t qs_receiver_enable_diagnostics(QsReceiverHandle *handle, int32_t enabled);
+int32_t qs_receiver_poll_diagnostic_frame(QsReceiverHandle *handle, uint64_t *run_id, uint8_t *out, size_t capacity);
+int32_t qs_receiver_report_diagnostic_decode(QsReceiverHandle *handle, uint64_t run_id, uint32_t decoded_frames, uint64_t decode_total_us, int32_t hardware);
+/* Frames are an optional series of big endian u32 lengths and Annex-B access units. */
+int32_t qs_quality_run(const char *request, const uint8_t *frames, size_t length, uint64_t encoder_elapsed_us, char *out, size_t capacity);
+
 int32_t qs_receiver_get_stats_json(
     QsReceiverHandle *handle,
     char *out_json_buf,

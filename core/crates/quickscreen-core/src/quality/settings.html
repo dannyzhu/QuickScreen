@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>QuickScreen · 本机接收设置</title>
+<style>
+:root{color-scheme:light dark;font:16px/1.6 system-ui,sans-serif}
+body{max-width:38rem;padding:8vh 6vw;margin:auto}
+h1{font-size:1.7rem;margin:.25rem 0 1.6rem}b{color:#3486ee}
+section{padding:1.3rem 0;border-top:1px solid #8995aa66}p{margin:.45rem 0;opacity:.8}
+label{display:flex;align-items:center;justify-content:space-between;font-weight:600}
+input{width:1.35rem;height:1.35rem;accent-color:#1177ee}small{opacity:.7}
+</style>
+<b>QuickScreen</b>
+<h1>本机接收设置</h1>
+<section><strong id="state" role="status">正在读取状态…</strong>
+<p>接收总开关由桌面应用控制，启动应用时默认关闭。此版本仅提供网络诊断，不播放画面或声音。</p></section>
+<section><label>允许局域网设备发起完整检测<input id="allow" type="checkbox" disabled></label>
+<p>开启后，同一局域网的设备可通过本机 IP 测量往返时间、带宽、丢包和抖动。仅在可信网络使用。</p>
+<p>每次最多 20 秒、64 MiB，峰值 50 Mbps。关闭此选项会终止当前检测。</p>
+<output id="activity"></output></section>
+<small>此页面只在本机有效，10 分钟后请从应用重新打开。</small>
+<script>
+const key=location.hash.slice(1),allow=document.querySelector('#allow'),state=document.querySelector('#state')
+history.replaceState(null,'','/')
+let pending=false
+async function update(path){
+ if(pending)return
+ pending=true
+ try{
+  const response=await fetch('/'+path,{method:'POST',headers:{Authorization:'Bearer '+key}})
+  if(!response.ok)throw Error()
+  const data=await response.json()
+  state.textContent=data.status
+  allow.checked=data.enabled
+  allow.disabled=false
+  document.querySelector('#activity').textContent=data.testing?'正在检测':''
+ }catch{state.textContent='连接已关闭或设置未保存，请从应用重新打开';allow.disabled=true;clearInterval(timer)}
+ finally{pending=false}
+}
+allow.onchange=()=>update(allow.checked?'enable':'disable')
+const timer=setInterval(()=>update('status'),3000)
+update('status')
+</script>
+</html>

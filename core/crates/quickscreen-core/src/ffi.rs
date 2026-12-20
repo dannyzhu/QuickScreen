@@ -46,7 +46,7 @@ pub const QS_PREEMPT_FIRST_LOCKED: u8 = 1;
 pub const QS_TRANSPORT_UDP: u32 = 1;
 pub const QS_TRANSPORT_TCP_FALLBACK: u32 = 2;
 
-fn shared_runtime() -> &'static Runtime {
+pub(crate) fn shared_runtime() -> &'static Runtime {
     static RT: OnceLock<Runtime> = OnceLock::new();
     RT.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
@@ -2584,4 +2584,106 @@ pub unsafe extern "C" fn qs_sender_disconnect(handle: *mut QsSenderHandle) {
             let _ = client.bye("user_disconnect").await;
         }
     });
+}
+
+fn diagnostic_gate(handle: *mut QsReceiverHandle) -> Option<Arc<crate::quality::Gate>> {
+    let entry = lookup_receiver(handle).ok()?;
+    shared_runtime().block_on(async {
+        entry
+            .server
+            .read()
+            .await
+            .as_ref()
+            .map(|s| s.diagnostics.clone())
+    })
+}
+
+/// # Safety
+/// device_id must be a NUL-terminated string.
+#[no_mangle]
+pub unsafe extern "C" fn qs_receiver_set_diagnostic_id(
+    handle: *mut QsReceiverHandle,
+    device_id: *const c_char,
+) -> i32 {
+    let (Some(g), Ok(id)) = (diagnostic_gate(handle), cstr_to_str(device_id)) else {
+        return -1;
+    };
+    if id.is_empty() || id.len() > 128 {
+        return -1;
+    }
+    g.set_identity(id);
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn qs_receiver_enable_diagnostics(
+    handle: *mut QsReceiverHandle,
+    enabled: i32,
+) -> i32 {
+    let Some(g) = diagnostic_gate(handle) else {
+        return -1;
+    };
+    g.enable(enabled == 1);
+    0
+}
+
+/// # Safety
+/// run_id and out must be writable for one u64 and capacity bytes respectively.
+#[no_mangle]
+pub unsafe extern "C" fn qs_receiver_poll_diagnostic_frame(
+    handle: *mut QsReceiverHandle,
+    run_id: *mut u64,
+    out: *mut u8,
+    capacity: usize,
+) -> i32 {
+    let Some(g) = diagnostic_gate(handle) else {
+        return -1;
+    };
+    if run_id.is_null() || out.is_null() || capacity > isize::MAX as usize {
+        return -1;
+    }
+    g.poll(&mut *run_id, std::slice::from_raw_parts_mut(out, capacity))
+}
+
+#[no_mangle]
+pub extern "C" fn qs_receiver_report_diagnostic_decode(
+    handle: *mut QsReceiverHandle,
+    id: u64,
+    frames: u32,
+    total_us: u64,
+    hardware: i32,
+) -> i32 {
+    let Some(g) = diagnostic_gate(handle) else {
+        return -1;
+    };
+    g.report(id, frames, total_us, hardware)
+}
+
+/// # Safety
+/// Pass a NUL-terminated request, length readable bytes (or NULL if empty) and capacity writable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn qs_quality_run(
+    request: *const c_char,
+    frames: *const u8,
+    length: usize,
+    elapsed_us: u64,
+    out: *mut c_char,
+    capacity: usize,
+) -> i32 {
+    let Ok(request) = cstr_to_str(request) else {
+        return QS_ERR_INVALID_INPUT;
+    };
+    if length > 8 * 1024 * 1024 || (length != 0 && frames.is_null()) {
+        return QS_ERR_INVALID_INPUT;
+    }
+    let bytes = if length == 0 {
+        &[]
+    } else {
+        std::slice::from_raw_parts(frames, length)
+    };
+    write_cstr_out(
+        &crate::quality::run_json(request, bytes, elapsed_us),
+        out,
+        capacity,
+    )
 }

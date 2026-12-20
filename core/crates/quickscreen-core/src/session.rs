@@ -50,6 +50,9 @@ pub enum TransportMode {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum ControlMessage {
+    DiagnosticOpen {
+        full: bool,
+    },
     Hello {
         protocol_version: u8,
         client_id: String,
@@ -215,7 +218,7 @@ pub async fn read_tcp_frame<R: AsyncRead + Unpin>(
     Ok((channel, payload))
 }
 
-async fn write_control_msg<W: AsyncWrite + Unpin>(
+pub(crate) async fn write_control_msg<W: AsyncWrite + Unpin>(
     writer: &mut W,
     msg: &ControlMessage,
 ) -> Result<(), SessionError> {
@@ -229,7 +232,7 @@ async fn write_control_msg<W: AsyncWrite + Unpin>(
     write_tcp_frame(writer, TCP_CHANNEL_CONTROL, &bytes).await
 }
 
-async fn read_control_msg<R: AsyncRead + Unpin>(
+pub(crate) async fn read_control_msg<R: AsyncRead + Unpin>(
     reader: &mut R,
 ) -> Result<ControlMessage, SessionError> {
     let (channel, payload) = read_tcp_frame(reader).await?;
@@ -492,6 +495,7 @@ fn query_tcp_rtt_ms(_fd: i32) -> Option<(f64, f64)> {
 }
 
 struct ServerState {
+    diagnostics: Arc<crate::quality::Gate>,
     next_conn_id: u64,
     next_grace_gen: u64,
     active: Option<ActiveSession>,
@@ -532,6 +536,7 @@ fn emit_control_event(
 }
 
 pub struct ReceiverServer {
+    pub(crate) diagnostics: Arc<crate::quality::Gate>,
     tcp_addr: SocketAddr,
     udp_addr: SocketAddr,
     cert_sha256: String,
@@ -564,7 +569,9 @@ impl ReceiverServer {
         let (control_event_tx, _) = broadcast::channel(256);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
+        let diagnostics = Arc::new(crate::quality::Gate::default());
         let state = Arc::new(Mutex::new(ServerState {
+            diagnostics: diagnostics.clone(),
             next_conn_id: 1,
             next_grace_gen: 1,
             active: None,
@@ -762,6 +769,7 @@ impl ReceiverServer {
         };
 
         Ok(Self {
+            diagnostics,
             tcp_addr,
             udp_addr,
             cert_sha256,
@@ -802,6 +810,9 @@ impl ReceiverServer {
 
     pub async fn update_policy(&self, pin: Option<String>, preemption_policy: PreemptionPolicy) {
         let mut guard = self.policy.write().await;
+        if guard.pin != pin {
+            self.diagnostics.abort();
+        }
         guard.pin = pin;
         guard.preemption_policy = preemption_policy;
     }
@@ -818,6 +829,9 @@ impl ReceiverServer {
     pub async fn set_external_busy(&self, caster_name: Option<String>) {
         let mut guard = self.state.lock().await;
         guard.external_busy_caster = caster_name.filter(|s| !s.is_empty());
+        if guard.external_busy_caster.is_some() {
+            guard.diagnostics.abort();
+        }
     }
 
     pub async fn preempt_active(&self, by_client_name: &str) -> bool {
@@ -904,6 +918,7 @@ impl ReceiverServer {
     }
 
     pub async fn shutdown(self) {
+        self.diagnostics.enable(false);
         let _ = self.shutdown_tx.send(true);
         let _ = self.accept_task.await;
         let _ = self.udp_task.await;
@@ -943,6 +958,27 @@ async fn handle_tcp_connection(
         .map_err(|_| SessionError::Timeout)??;
 
     let (session_id, conn_id, mut ctrl_rx) = match first_msg {
+        ControlMessage::DiagnosticOpen { full } => {
+            let pin = policy.read().await.pin.clone();
+            let (gate, busy) = {
+                let guard = state.lock().await;
+                let busy = guard.active.is_some() || guard.external_busy_caster.is_some();
+                (guard.diagnostics.clone(), busy)
+            };
+            let check = || async {
+                let policy = policy.read().await;
+                let guard = state.lock().await;
+                if guard.active.is_some()
+                    || guard.external_busy_caster.is_some()
+                    || policy.pin != pin
+                {
+                    return None;
+                }
+                gate.begin()
+            };
+            crate::quality::serve(&mut stream, full, &gate, busy, pin.as_deref(), check).await;
+            return Ok(());
+        }
         ControlMessage::Hello {
             client_id,
             client_name,
@@ -1070,6 +1106,7 @@ async fn handle_tcp_connection(
                 let conn_id = guard.next_conn_id;
                 guard.next_conn_id += 1;
                 let initial_rtt = query_tcp_rtt_ms(tcp_raw_fd);
+                guard.diagnostics.abort();
                 guard.active = Some(ActiveSession {
                     session_id: session_id.clone(),
                     session_token: session_token.clone(),
@@ -1632,7 +1669,7 @@ pub struct SenderClient {
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
-async fn connect_tls_client(
+pub(crate) async fn connect_tls_client(
     tcp_addr: SocketAddr,
     expected_server_cert_sha256: Option<String>,
     connect_timeout: Duration,
