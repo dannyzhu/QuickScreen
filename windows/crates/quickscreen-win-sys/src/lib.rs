@@ -3,11 +3,16 @@
 //! monitor/window enumeration, power/lock monitoring, and deterministic non-Windows host
 //! preview & test backends.
 
+#[cfg(any(windows, test))]
+mod load_control;
 pub mod mock_backends;
 pub mod mute_state;
 pub mod nal_annexb;
 pub mod png_encode;
 pub mod vdd_protocol;
+
+#[cfg(any(windows, test))]
+mod vmware;
 
 #[cfg(windows)]
 pub mod win;

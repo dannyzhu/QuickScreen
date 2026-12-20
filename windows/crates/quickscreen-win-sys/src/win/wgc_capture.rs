@@ -33,9 +33,9 @@ use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
-    D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE,
-    D3D11_MAP_READ, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_CPU_ACCESS_READ,
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_SDK_VERSION,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
@@ -55,9 +55,11 @@ use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemIntero
 use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
 use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsWindow};
 
+use crate::load_control::{SoftwareLoad, LatestInput};
 use crate::nal_annexb::{bgra_to_nv12_into, fit_macroblock_dimensions, scale_bgra_bilinear_into};
 use crate::win::display_enum::WinDisplayEnumerator;
 use crate::win::mf_encoder::MfVideoEncoder;
+use quickscreen_win_kit::MediaSendQueue;
 
 /// `PW_RENDERFULLCONTENT` (Windows 8.1+) captures DWM/DirectComposition window contents cleanly.
 const PW_RENDERFULLCONTENT: PRINT_WINDOW_FLAGS = PRINT_WINDOW_FLAGS(2);
@@ -69,7 +71,10 @@ pub struct WinScreenCaptureBackend {
     force_keyframe: Arc<AtomicBool>,
     target_bitrate_kbps: Arc<AtomicU32>,
     bitrate_dirty: Arc<AtomicBool>,
+    fixed_fps: Arc<AtomicU32>,
+    auto_reduce_resolution: Arc<AtomicBool>,
     worker: Mutex<Option<JoinHandle<()>>>,
+    queue: Mutex<std::sync::Weak<MediaSendQueue>>,
 }
 
 impl WinScreenCaptureBackend {
@@ -80,13 +85,38 @@ impl WinScreenCaptureBackend {
             force_keyframe: Arc::new(AtomicBool::new(true)),
             target_bitrate_kbps: Arc::new(AtomicU32::new(16_000)),
             bitrate_dirty: Arc::new(AtomicBool::new(false)),
+            fixed_fps: Arc::new(AtomicU32::new(0)),
+            auto_reduce_resolution: Arc::new(AtomicBool::new(false)),
             worker: Mutex::new(None),
+            queue: Mutex::default(),
         }
     }
 }
 
 #[async_trait]
 impl ScreenCaptureBackend for WinScreenCaptureBackend {
+    fn set_fixed_fps(&self, fps: u32) {
+        self.fixed_fps.store(fps, Ordering::Relaxed);
+    }
+
+    fn set_auto_reduce_resolution(&self, enabled: bool) {
+        self.auto_reduce_resolution
+            .store(enabled, Ordering::Relaxed);
+    }
+
+    fn bind_send_queue(&self, queue: std::sync::Weak<MediaSendQueue>) {
+        *self.queue.lock().unwrap() = queue;
+    }
+
+    fn supports_hardware_hevc(&self, width: u32, height: u32, fps: u32) -> bool {
+        if unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_err() {
+            return false;
+        }
+        let available = MfVideoEncoder::probe_hardware_hevc(width, height, fps);
+        unsafe { RoUninitialize() };
+        available
+    }
+
     async fn start_capture(
         &self,
         target: CaptureTarget,
@@ -100,12 +130,19 @@ impl ScreenCaptureBackend for WinScreenCaptureBackend {
             CaptureTarget::Display {
                 id,
                 preserves_aspect_ratio,
+                require_secondary,
             } => {
                 let mon = WinDisplayEnumerator::find_monitor_by_id(id).ok_or_else(|| {
                     CaptureBackendError::TargetUnavailable(format!(
                         "找不到显示器 ID {id} 对应的 HMONITOR"
                     ))
                 })?;
+                // GDI names can be reused during a guest display reset.
+                if require_secondary && mon.info.is_main {
+                    return Err(CaptureBackendError::TargetUnavailable(
+                        "副屏已变为主屏，已取消捕获。".into(),
+                    ));
+                }
                 ResolvedTarget::Monitor {
                     hmonitor_raw: mon.hmonitor_raw,
                     preserves_aspect_ratio,
@@ -136,7 +173,10 @@ impl ScreenCaptureBackend for WinScreenCaptureBackend {
         let force_keyframe = self.force_keyframe.clone();
         let target_bitrate_kbps = self.target_bitrate_kbps.clone();
         let bitrate_dirty = self.bitrate_dirty.clone();
+        let fixed_fps = self.fixed_fps.clone();
+        let auto_reduce_resolution = self.auto_reduce_resolution.clone();
         let clock = self.clock.clone();
+        let queue = self.queue.lock().unwrap().clone();
 
         let (init_tx, init_rx) = std::sync::mpsc::channel::<Result<(), CaptureBackendError>>();
 
@@ -154,6 +194,9 @@ impl ScreenCaptureBackend for WinScreenCaptureBackend {
                         force_keyframe,
                         target_bitrate_kbps,
                         bitrate_dirty,
+                        fixed_fps,
+                        auto_reduce_resolution,
+                        queue,
                         init_tx,
                     );
                 }));
@@ -242,6 +285,7 @@ struct ActiveWgcState {
     session: windows::Graphics::Capture::GraphicsCaptureSession,
     closed_flag: Arc<AtomicBool>,
     frame_arrived_flag: Arc<AtomicBool>,
+    replacement: Option<windows::Graphics::Capture::Direct3D11CaptureFrame>,
     staging_tex: Option<(ID3D11Texture2D, u32, u32)>,
     last_pool_size: windows::Graphics::SizeInt32,
     started_at: Instant,
@@ -264,6 +308,9 @@ fn run_capture_worker(
     force_keyframe: Arc<AtomicBool>,
     target_bitrate_kbps: Arc<AtomicU32>,
     bitrate_dirty: Arc<AtomicBool>,
+    fixed_fps: Arc<AtomicU32>,
+    auto_reduce_resolution: Arc<AtomicBool>,
+    queue: std::sync::Weak<MediaSendQueue>,
     init_tx: std::sync::mpsc::Sender<Result<(), CaptureBackendError>>,
 ) {
     let ro_inited = unsafe { RoInitialize(RO_INIT_MULTITHREADED).is_ok() };
@@ -314,244 +361,420 @@ fn run_capture_worker(
         preserves_aspect,
     );
 
-    let mut encoder = match MfVideoEncoder::new(
-        init_enc_w,
-        init_enc_h,
-        config.fps,
-        config.codec,
-        config.bitrate_kbps,
-    ) {
-        Ok(enc) => enc,
-        Err(err) => {
-            if let Some(wgc) = wgc_opt.take() {
-                wgc.close();
+    // Ensure the worker wakes even if capture unwinds before the join.
+    struct CloseOnDrop(Arc<LatestInput<Prepared>>);
+    impl Drop for CloseOnDrop {
+        fn drop(&mut self) { self.0.close(); }
+    }
+    let jobs = Arc::new(LatestInput::<Prepared>::default());
+    let close_jobs = CloseOnDrop(jobs.clone());
+    let receiver = jobs.clone();
+    let (feedback, replies) = std::sync::mpsc::channel::<Feedback>();
+    let (ready, wait) = std::sync::mpsc::channel();
+    // Encoder and its COM objects are created, used and destroyed in one MTA.
+    // At most one picture waits while another is in the MFT. Transfer ownership
+    // of the NV12 buffer and recycle the previous picture instead of copying 4K.
+    let requested = config;
+    let initial = requested.clone();
+    let active = running.clone();
+    let idr = force_keyframe.clone();
+    let encoder_thread = std::thread::spawn(move || {
+        let _runtime = EncoderRuntime(unsafe { RoInitialize(RO_INIT_MULTITHREADED).is_ok() });
+        let encoder = match MfVideoEncoder::new(
+            init_enc_w,
+            init_enc_h,
+            initial.fps,
+            initial.codec,
+            initial.bitrate_kbps,
+        ) {
+            Ok(e) => e,
+            Err(e) => {
+                let _ = ready.send(Err(e));
+                return;
             }
-            let _ = init_tx.send(Err(err));
-            if ro_inited {
-                unsafe { RoUninitialize() };
-            }
+        };
+        if ready.send(Ok(!encoder.is_hardware())).is_err() {
             return;
         }
-    };
-
-    let _ = init_tx.send(Ok(()));
-
-    append_capture_log(&format!(
-        "Capture started: mode={} src={}x{} -> enc={}x{}@{}fps codec={:?} ({})",
-        if wgc_opt.is_some() { "WGC" } else { "GDI" },
-        init_src_w,
-        init_src_h,
-        init_enc_w,
-        init_enc_h,
-        config.fps,
-        config.codec,
-        encoder.input_layout_summary()
-    ));
-
-    let mut gdi_capturer = GdiCapturer::new();
-    let mut scaled_bgra_buf: Vec<u8> = Vec::new();
-    let mut nv12_buf: Vec<u8> = Vec::new();
-    let mut has_cached_nv12 = false;
-    let mut emitted_video_frames: u64 = 0;
-    let mut encode_error_count: u32 = 0;
-    let mut last_encode_time = Instant::now() - Duration::from_secs(1);
-    let frame_interval = Duration::from_micros(1_000_000 / config.fps.clamp(1, 120) as u64);
-
-    while running.load(Ordering::SeqCst) {
-        // Detect target window closure via both WinRT Closed event and Win32 IsWindow()
-        let wgc_closed = wgc_opt
-            .as_ref()
-            .is_some_and(|w| w.closed_flag.load(Ordering::SeqCst));
-        let window_closed = wgc_closed
-            || target_hwnd.is_some_and(|h| unsafe { !IsWindow(Some(h)).as_bool() });
-        if window_closed {
-            if let Some(cb) = &on_closed_cb {
-                cb();
+        encode_jobs(encoder, receiver, feedback, active, idr, on_frame);
+    });
+    let init = wait.recv().unwrap_or_else(|_| {
+        Err(CaptureBackendError::InitializationFailed(
+            "encoder stopped during startup".into(),
+        ))
+    });
+    if let Ok(mut software) = init {
+        let _ = init_tx.send(Ok(()));
+        let mut gdi = GdiCapturer::new();
+        let mut scaled = Vec::new();
+        let mut pool = vec![Vec::new(), Vec::new(), Vec::new()];
+        let mut replaced = 0u64;
+        let mut readback_replacements = 0u64;
+        let mut load = SoftwareLoad::default();
+        let mut config = requested.clone();
+        let mut next_capture = Instant::now();
+        let mut waiting_for_source = false;
+        let mut last_submit = Instant::now();
+        let mut submitted = 0u64;
+        let mut cached = false;
+        let mut outstanding = 0usize;
+        let mut skips = 0u64;
+        let mut failures = 0;
+        let mut blocked = false;
+        while running.load(Ordering::Acquire) && !encoder_thread.is_finished() {
+            if wgc_opt
+                .as_ref()
+                .is_some_and(|w| w.closed_flag.load(Ordering::SeqCst))
+                || target_hwnd.is_some_and(|h| unsafe { !IsWindow(Some(h)).as_bool() })
+            {
+                if let Some(cb) = &on_closed_cb {
+                    cb();
+                }
+                break;
             }
-            break;
-        }
-
-        if bitrate_dirty.swap(false, Ordering::SeqCst) {
-            encoder.update_bitrate(target_bitrate_kbps.load(Ordering::Relaxed));
-        }
-
-        // Primary path: Windows Graphics Capture (WGC) with automatic live failover to GDI
-        if let Some(wgc) = wgc_opt.as_mut() {
-            let mut failover_reason: Option<String> = None;
-
-            match wgc.frame_pool.TryGetNextFrame() {
-                Ok(frame) => {
-                    let content_size = frame.ContentSize().unwrap_or(wgc.last_pool_size);
-                    if content_size.Width > 0 && content_size.Height > 0 {
-                        if content_size.Width != wgc.last_pool_size.Width
-                            || content_size.Height != wgc.last_pool_size.Height
+            load.fixed_fps = fixed_fps.load(Ordering::Relaxed);
+            let auto = auto_reduce_resolution.load(Ordering::Relaxed);
+            let rate = target_bitrate_kbps.load(Ordering::Relaxed);
+            let old_size = (config.width, config.height);
+            while let Ok(reply) = replies.try_recv() {
+                outstanding -= 1;
+                if let Some(buffer) = reply.buffer {
+                    pool.push(buffer);
+                }
+                software = reply.software;
+                if reply.failed {
+                    cached = false;
+                }
+                if software {
+                    config = load.step(&requested, rate, auto, reply.work, reply.key_bytes);
+                }
+            }
+            if software {
+                config = load.step(&requested, rate, auto, 0, 0);
+            } else if bitrate_dirty.swap(false, Ordering::AcqRel) {
+                config.bitrate_kbps = rate;
+            }
+            let now = Instant::now();
+            if old_size != (config.width, config.height) {
+                cached = false;
+                if let Some(wgc) = wgc_opt.as_mut() {
+                    wgc.started_at = now;
+                }
+                force_keyframe.store(true, Ordering::Release);
+            }
+            if now < next_capture {
+                std::thread::sleep((next_capture - now).min(Duration::from_millis(10)));
+                continue;
+            }
+            if outstanding >= 3 || queue.upgrade().is_some_and(|q| q.video_backlogged()) {
+                if !blocked {
+                    skips += 1;
+                    blocked = true;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+                continue;
+            }
+            blocked = false;
+            let mut pixels = pool.pop().expect("three reusable planes");
+            let mut timing = quickscreen_win_kit::FrameTiming {
+                pipeline_skips: skips,
+                ..Default::default()
+            };
+            let mut tag = "WGC";
+            let mut fresh = false;
+            if let Some(wgc) = wgc_opt.as_mut() {
+                let mut fail = None;
+                let replacing = wgc.replacement.is_some();
+                if let Some(frame) = wgc.replacement.take().or_else(|| wgc.frame_pool.TryGetNextFrame().ok()) {
+                    let frame = if let Ok(newer) = wgc.frame_pool.TryGetNextFrame() {
+                        let _ = frame.Close();
+                        newer
+                    } else {
+                        frame
+                    };
+                    let size = frame.ContentSize().unwrap_or(wgc.last_pool_size);
+                    if size.Width > 0 && size.Height > 0 {
+                        if size.Width != wgc.last_pool_size.Width
+                            || size.Height != wgc.last_pool_size.Height
                         {
                             let _ = wgc.frame_pool.Recreate(
                                 &wgc.winrt_device,
                                 DirectXPixelFormat::B8G8R8A8UIntNormalized,
                                 2,
-                                content_size,
+                                size,
                             );
-                            wgc.last_pool_size = content_size;
+                            wgc.last_pool_size = size;
                         }
-
                         match extract_wgc_frame_to_nv12(
                             wgc,
                             &frame,
-                            content_size,
+                            !cached || replacing,
+                            size,
                             &config,
                             preserves_aspect,
-                            &target_bitrate_kbps,
-                            &mut encoder,
-                            &mut scaled_bgra_buf,
-                            &mut nv12_buf,
+                            &mut timing,
+                            &mut scaled,
+                            &mut pixels,
                         ) {
-                            Ok(()) => {
-                                has_cached_nv12 = true;
-                                encode_and_emit_frame(
-                                    &mut encoder,
-                                    &nv12_buf,
-                                    &clock,
-                                    &force_keyframe,
-                                    &on_frame,
-                                    &mut emitted_video_frames,
-                                    &mut encode_error_count,
-                                    &mut last_encode_time,
-                                    "WGC",
-                                );
+                            Ok(true) => fresh = true,
+                            Ok(false) => {
+                                // The newer WGC frame is held for the next iteration.
+                                let _ = frame.Close();
+                                readback_replacements += 1;
+                                skips += 1;
+                                pool.push(pixels);
+                                continue;
                             }
-                            Err(reason) => {
-                                failover_reason = Some(reason);
-                            }
+                            Err(reason) => fail = Some(reason),
                         }
                     }
                     let _ = frame.Close();
+                } else if !cached && wgc.started_at.elapsed() >= Duration::from_millis(300) {
+                    fail = Some(format!(
+                        "no WGC frame within 300ms (arrival={})",
+                        wgc.frame_arrived_flag.load(Ordering::Acquire)
+                    ));
                 }
-                Err(_) => {
-                    // If WGC has delivered 0 mapped frames after 300ms (common on virtual display
-                    // adapters or x64-on-ARM64 Prism emulation), switch live to GDI capture.
-                    if !has_cached_nv12 && wgc.started_at.elapsed() >= Duration::from_millis(300) {
-                        let arrived = wgc.frame_arrived_flag.load(Ordering::SeqCst);
-                        failover_reason = Some(format!(
-                            "WGC produced 0 frames within 300ms (frame_arrived={arrived})"
-                        ));
-                    } else if has_cached_nv12 {
-                        // WGC is damage-driven: re-feed cached NV12 during startup flush,
-                        // explicit FORCE_IDR, and 4 Hz idle keepalive.
-                        let want_idr = force_keyframe.load(Ordering::SeqCst);
-                        let startup_flush = emitted_video_frames < 8
-                            && last_encode_time.elapsed() >= Duration::from_millis(20);
-                        let idle_keepalive = last_encode_time.elapsed() >= Duration::from_millis(250);
-                        if want_idr || startup_flush || idle_keepalive {
-                            encode_and_emit_frame(
-                                &mut encoder,
-                                &nv12_buf,
-                                &clock,
-                                &force_keyframe,
-                                &on_frame,
-                                &mut emitted_video_frames,
-                                &mut encode_error_count,
-                                &mut last_encode_time,
-                                "WGC-cached",
-                            );
-                        }
-                        std::thread::sleep(Duration::from_millis(2));
-                        continue;
-                    } else {
-                        std::thread::sleep(Duration::from_millis(2));
-                        continue;
+                if let Some(reason) = fail {
+                    append_capture_log(&format!("Switching WGC to GDI: {reason}"));
+                    if let Some(w) = wgc_opt.take() {
+                        w.close();
                     }
                 }
             }
-
-            if let Some(reason) = failover_reason {
-                append_capture_log(&format!(
-                    "Switching live from WGC to GDI BitBlt/PrintWindow fallback: {reason}"
-                ));
-                if let Some(old_wgc) = wgc_opt.take() {
-                    old_wgc.close();
+            if wgc_opt.is_none() {
+                tag = "GDI";
+                match gdi.capture_to_nv12(
+                    &target,
+                    &config,
+                    preserves_aspect,
+                    &mut timing,
+                    &mut scaled,
+                    &mut pixels,
+                ) {
+                    Ok(()) => fresh = true,
+                    Err(err) => {
+                        if failures < 8 {
+                            append_capture_log(&format!("GDI frame error: {err}"));
+                        }
+                        failures += 1;
+                    }
                 }
-                // Fall through immediately to capture the first GDI frame right now.
+            }
+            if fresh {
+                cached = true;
+                let stages = timing.readback_us + timing.scale_us + timing.convert_us;
+                timing.capture_us = (now.elapsed().as_micros() as u64).saturating_sub(stages);
             } else {
-                std::thread::sleep(frame_interval.min(Duration::from_millis(8)));
-                continue;
-            }
-        }
-
-        // Fallback path: GDI StretchBlt (Monitor) / PrintWindow+BitBlt (Window)
-        let loop_start = Instant::now();
-        match gdi_capturer.capture_to_nv12(
-            &target,
-            &config,
-            preserves_aspect,
-            &target_bitrate_kbps,
-            &mut encoder,
-            &mut scaled_bgra_buf,
-            &mut nv12_buf,
-        ) {
-            Ok(()) => {
-                has_cached_nv12 = true;
-                encode_and_emit_frame(
-                    &mut encoder,
-                    &nv12_buf,
-                    &clock,
-                    &force_keyframe,
-                    &on_frame,
-                    &mut emitted_video_frames,
-                    &mut encode_error_count,
-                    &mut last_encode_time,
-                    "GDI",
-                );
-            }
-            Err(err) => {
-                if encode_error_count < 8 {
-                    append_capture_log(&format!("GDI capture frame error: {err}"));
+                pool.push(pixels);
+                let due = last_submit.elapsed()
+                    >= Duration::from_millis(if submitted < 8 { 20 } else { 250 });
+                if !cached || outstanding > 0 || (!due && !force_keyframe.load(Ordering::Acquire)) {
+                    waiting_for_source = true;
+                    std::thread::sleep(Duration::from_millis(if wgc_opt.is_some() {
+                        2
+                    } else {
+                        16
+                    }));
+                    continue;
                 }
-                encode_error_count = encode_error_count.saturating_add(1);
-                if has_cached_nv12 && last_encode_time.elapsed() >= Duration::from_millis(250) {
-                    encode_and_emit_frame(
-                        &mut encoder,
-                        &nv12_buf,
-                        &clock,
-                        &force_keyframe,
-                        &on_frame,
-                        &mut emitted_video_frames,
-                        &mut encode_error_count,
-                        &mut last_encode_time,
-                        "GDI-cached",
-                    );
-                }
+                pixels = Vec::new();
+                timing = quickscreen_win_kit::FrameTiming {
+                    cached: 1,
+                    pipeline_skips: skips,
+                    ..Default::default()
+                };
             }
+            if software {
+                load.apply_profile(&mut timing);
+            }
+            if fresh && !waiting_for_source {
+                timing.scheduler_late_us = now.saturating_duration_since(next_capture).as_micros() as u64;
+            }
+            waiting_for_source = false;
+            timing.replaced_inputs = replaced;
+            timing.readback_replacements = readback_replacements;
+            timing.fps = config.fps;
+            let frame = Prepared {
+                pixels,
+                timing,
+                config: config.clone(),
+                start: now,
+                ready: Instant::now(),
+                pts_ms: clock.pts_ms(),
+                tag,
+            };
+            if let Some(old) = jobs.replace(frame) {
+                outstanding -= 1;
+                if old.timing.cached == 0 { pool.push(old.pixels); }
+                replaced += 1;
+                skips += 1;
+            }
+            submitted += 1;
+            outstanding += 1;
+            last_submit = now;
+            next_capture = now + crate::load_control::next_delay(
+                config.fps, now.saturating_duration_since(next_capture),
+            );
         }
-
-        let elapsed = loop_start.elapsed();
-        if elapsed < frame_interval {
-            std::thread::sleep(frame_interval - elapsed);
+    } else {
+        let _ = init_tx.send(init.map(|_| ()));
+    }
+    drop(close_jobs);
+    if encoder_thread.join().is_err() {
+        append_capture_log("encoder thread terminated unexpectedly");
+        running.store(false, Ordering::Release);
+        if let Some(cb) = &on_closed_cb {
+            cb();
         }
     }
-
     if let Some(wgc) = wgc_opt.take() {
         wgc.close();
     }
-    drop(gdi_capturer);
-    drop(encoder);
     if ro_inited {
         unsafe { RoUninitialize() };
     }
+}
+
+fn encode_jobs(
+    mut encoder: MfVideoEncoder,
+    receiver: Arc<LatestInput<Prepared>>,
+    feedback: std::sync::mpsc::Sender<Feedback>,
+    active: Arc<AtomicBool>,
+    idr: Arc<AtomicBool>,
+    on_frame: VideoFrameCallback,
+) {
+    let mut last = Vec::new();
+    let mut pending = std::collections::VecDeque::new();
+    let mut distance = 0u32;
+    let mut emitted = 0;
+    let mut errors = 0;
+    let mut rate = encoder.bitrate_kbps();
+    while let Some(mut job) = receiver.take() {
+        if !active.load(Ordering::Acquire) {
+            break;
+        }
+        let cached = job.timing.cached != 0;
+        let mut returned = None;
+        let mut work = 0;
+        let mut key_bytes = 0;
+        if !cached {
+            let dims = (job.timing.width, job.timing.height);
+            if encoder.dimensions() != dims {
+                if let Err(reason) =
+                    ensure_encoder_dimensions(&mut encoder, dims.0, dims.1, &job.config)
+                {
+                    append_capture_log(&reason);
+                    // Never pass a resized plane to the old transform.
+                    if feedback
+                        .send(Feedback {
+                            software: !encoder.is_hardware(),
+                            work,
+                            key_bytes,
+                            buffer: Some(job.pixels),
+                            failed: true,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                    continue;
+                }
+                rate = job.config.bitrate_kbps;
+                pending.clear();
+                idr.store(true, Ordering::Release);
+            }
+            returned = Some(std::mem::replace(&mut last, job.pixels));
+        }
+        if rate != job.config.bitrate_kbps {
+            rate = job.config.bitrate_kbps;
+            encoder.update_bitrate(rate);
+        }
+        if !last.is_empty() {
+            let start = Instant::now();
+            let prep = job.ready.duration_since(job.start);
+            job.timing.pipeline_wait_us = start.duration_since(job.ready).as_micros() as u64;
+            job.timing.prepare_us = start.duration_since(job.start).as_micros() as u64;
+            // Keep the negotiated media type. Only submission cadence and
+            // sample duration change, so a rate change never forces an IDR.
+            encoder.set_sample_fps(job.config.fps);
+            job.timing.fps = job.config.fps;
+            job.timing.target_kbps = rate;
+            if !encoder.is_hardware() {
+                job.timing.burst_bytes = quickscreen_win_kit::burst_budget(rate);
+                encoder.apply_software_controls(&mut job.timing);
+            }
+            key_bytes = encode_and_emit_frame(
+                &mut encoder,
+                &last,
+                job.pts_ms,
+                &idr,
+                &on_frame,
+                &mut distance,
+                &mut emitted,
+                &mut errors,
+                job.timing,
+                &mut pending,
+                job.tag,
+            );
+            if !cached {
+                work = prep.max(start.elapsed()).as_micros() as u64;
+            }
+        }
+        if feedback
+            .send(Feedback {
+                software: !encoder.is_hardware(),
+                work,
+                key_bytes,
+                buffer: returned,
+                failed: false,
+            })
+            .is_err()
+        {
+            break;
+        }
+    }
+}
+
+struct EncoderRuntime(bool);
+impl Drop for EncoderRuntime {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { RoUninitialize() };
+        }
+    }
+}
+
+struct Prepared {
+    pixels: Vec<u8>,
+    timing: quickscreen_win_kit::FrameTiming,
+    config: VideoCaptureConfig,
+    start: Instant,
+    ready: Instant,
+    pts_ms: u32,
+    tag: &'static str,
+}
+
+struct Feedback {
+    software: bool,
+    work: u64,
+    key_bytes: u32,
+    buffer: Option<Vec<u8>>,
+    failed: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
 fn extract_wgc_frame_to_nv12(
     wgc: &mut ActiveWgcState,
     frame: &windows::Graphics::Capture::Direct3D11CaptureFrame,
+    must_finish: bool,
     content_size: windows::Graphics::SizeInt32,
     config: &VideoCaptureConfig,
     preserves_aspect: bool,
-    target_bitrate_kbps: &AtomicU32,
-    encoder: &mut MfVideoEncoder,
+    timing: &mut quickscreen_win_kit::FrameTiming,
     scaled_bgra_buf: &mut Vec<u8>,
     nv12_buf: &mut Vec<u8>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let surface = frame
         .Surface()
         .map_err(|e| format!("frame.Surface() failed: {e}"))?;
@@ -571,8 +794,11 @@ fn extract_wgc_frame_to_nv12(
         ));
     }
 
-    let src_w = (content_size.Width as u32).min(desc.Width).max(2);
-    let src_h = (content_size.Height as u32).min(desc.Height).max(2);
+    if desc.Width < 2 || desc.Height < 2 || content_size.Width < 2 || content_size.Height < 2 {
+        return Err("WGC frame has no usable content".into());
+    }
+    let src_w = (content_size.Width as u32).min(desc.Width);
+    let src_h = (content_size.Height as u32).min(desc.Height);
 
     let need_new_staging = match &wgc.staging_tex {
         Some((_, sw, sh)) => *sw != desc.Width || *sh != desc.Height,
@@ -589,32 +815,62 @@ fn extract_wgc_frame_to_nv12(
         return Err("staging texture missing".to_string());
     };
 
-    let (enc_w, enc_h) = compute_encoded_size(
-        src_w,
-        src_h,
-        config.width,
-        config.height,
-        preserves_aspect,
-    );
-    ensure_encoder_dimensions(encoder, enc_w, enc_h, config, target_bitrate_kbps);
+    let (enc_w, enc_h) =
+        compute_encoded_size(src_w, src_h, config.width, config.height, preserves_aspect);
+    (timing.width, timing.height) = (enc_w, enc_h);
 
     unsafe {
-        wgc.d3d_ctx.CopyResource(staging, &src_tex);
+        let readback = Instant::now();
+        if src_w < desc.Width || src_h < desc.Height {
+            // WGC can retain the old, larger pool texture while a window shrinks.
+            // Only move the valid content rectangle to CPU-readable memory.
+            let area = windows::Win32::Graphics::Direct3D11::D3D11_BOX {
+                left: 0, top: 0, front: 0, right: src_w, bottom: src_h, back: 1,
+            };
+            wgc.d3d_ctx.CopySubresourceRegion(staging, 0, 0, 0, 0, &src_tex, 0, Some(&area));
+        } else {
+            wgc.d3d_ctx.CopyResource(staging, &src_tex);
+        }
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-        wgc.d3d_ctx
-            .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-            .map_err(|e| format!("ID3D11DeviceContext::Map failed: {e}"))?;
+        use windows::Win32::Graphics::Direct3D11::D3D11_MAP_FLAG_DO_NOT_WAIT;
+        use windows::Win32::Graphics::Dxgi::DXGI_ERROR_WAS_STILL_DRAWING;
+        let mut poll = !must_finish && (enc_w.max(enc_h) > 1920 || enc_w.min(enc_h) > 1080);
+        if poll {
+            wgc.d3d_ctx.Flush();
+        }
+        loop {
+            let flags = if poll { D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32 } else { 0 };
+            match wgc.d3d_ctx.Map(staging, 0, D3D11_MAP_READ, flags, Some(&mut mapped)) {
+                Ok(()) => break,
+                Err(e) if poll && e.code() == DXGI_ERROR_WAS_STILL_DRAWING => {
+                    if crate::load_control::may_replace_readback(config.fps, readback.elapsed(), must_finish) {
+                        if let Ok(newer) = wgc.frame_pool.TryGetNextFrame() {
+                            wgc.replacement = Some(newer);
+                            return Ok(false);
+                        }
+                        // Never lose the final change on a now-static desktop.
+                        poll = false;
+                    } else {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+                Err(_) if poll => poll = false, // Driver lacks nonblocking map.
+                Err(e) => return Err(format!("ID3D11DeviceContext::Map failed: {e}")),
+            }
+        }
 
+        timing.readback_us = readback.elapsed().as_micros() as u64;
         let stride = mapped.RowPitch as usize;
         let total_bytes = stride * (src_h as usize);
-        if mapped.pData.is_null() || total_bytes < (src_w as usize) * 4 {
+        if mapped.pData.is_null() || stride < (src_w as usize) * 4 {
             wgc.d3d_ctx.Unmap(staging, 0);
             return Err("Map returned null pData or invalid RowPitch".to_string());
         }
         let raw_bgra = std::slice::from_raw_parts(mapped.pData as *const u8, total_bytes);
 
-        let (target_w, target_h) = encoder.dimensions();
+        let (target_w, target_h) = (enc_w, enc_h);
         if src_w == target_w && src_h == target_h {
+            let convert = Instant::now();
             bgra_to_nv12_into(
                 raw_bgra,
                 target_w as usize,
@@ -622,7 +878,9 @@ fn extract_wgc_frame_to_nv12(
                 stride,
                 nv12_buf,
             );
+            timing.convert_us = convert.elapsed().as_micros() as u64;
         } else {
+            let scale = Instant::now();
             scale_bgra_bilinear_into(
                 raw_bgra,
                 src_w as usize,
@@ -632,6 +890,8 @@ fn extract_wgc_frame_to_nv12(
                 target_h as usize,
                 scaled_bgra_buf,
             );
+            timing.scale_us = scale.elapsed().as_micros() as u64;
+            let convert = Instant::now();
             bgra_to_nv12_into(
                 scaled_bgra_buf,
                 target_w as usize,
@@ -639,35 +899,95 @@ fn extract_wgc_frame_to_nv12(
                 (target_w as usize) * 4,
                 nv12_buf,
             );
+            timing.convert_us = convert.elapsed().as_micros() as u64;
         }
 
         wgc.d3d_ctx.Unmap(staging, 0);
     }
 
-    Ok(())
+    Ok(true)
+}
+
+fn thread_cpu_us() -> Option<u64> {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Threading::{GetCurrentThread, GetThreadTimes};
+    let mut created = FILETIME::default();
+    let mut exited = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    unsafe { GetThreadTimes(GetCurrentThread(), &mut created, &mut exited, &mut kernel, &mut user).ok()?; }
+    let ticks = |v: FILETIME| ((v.dwHighDateTime as u64) << 32) | v.dwLowDateTime as u64;
+    Some((ticks(kernel) + ticks(user)) / 10)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn encode_and_emit_frame(
     encoder: &mut MfVideoEncoder,
     nv12_buf: &[u8],
-    clock: &SessionMediaClock,
+    pts_ms: u32,
     force_keyframe: &AtomicBool,
     on_frame: &VideoFrameCallback,
+    distance: &mut u32,
     emitted_video_frames: &mut u64,
     encode_error_count: &mut u32,
-    last_encode_time: &mut Instant,
+    mut timing: quickscreen_win_kit::FrameTiming,
+    pending: &mut std::collections::VecDeque<(u32, Instant, quickscreen_win_kit::FrameTiming)>,
     tag: &str,
-) {
-    if force_keyframe.swap(false, Ordering::SeqCst) || *emitted_video_frames == 0 {
+) -> u32 {
+    let mut key_bytes = 0;
+    let forced = force_keyframe.swap(false, Ordering::SeqCst);
+    timing.refresh_request = if *emitted_video_frames == 0 {
+        1
+    } else if forced {
+        2
+    } else if !encoder.is_hardware() && quickscreen_win_kit::qs_video_refresh_due(*distance, timing.gop_frames) {
+        3
+    } else { 0 };
+    if timing.refresh_request != 0 {
         encoder.request_key_frame();
     }
 
-    let pts_ms = clock.pts_ms();
+    let started = Instant::now();
+    if pending.len() >= 128 {
+        pending.pop_front();
+    }
+    pending.push_back((pts_ms, started, timing));
+    let cpu_start = thread_cpu_us();
     match encoder.encode_nv12(nv12_buf, pts_ms) {
         Ok(encoded_frames) => {
-            *last_encode_time = Instant::now();
-            for ef in encoded_frames {
+            let last_encode_time = Instant::now();
+            if let Some((_, _, input)) = pending.back_mut() {
+                input.encode_thread_cpu_us = cpu_start.zip(thread_cpu_us())
+                    .and_then(|(start,end)| end.checked_sub(start));
+            }
+            for mut ef in encoded_frames {
+                // MFTs reset their own counters on size changes and hardware fallback.
+                ef.frame_id = *emitted_video_frames as u32;
+                ef.encoded_at = Some(last_encode_time);
+                (ef.timing.width, ef.timing.height) = encoder.dimensions();
+                ef.timing.fps = encoder.fps();
+                ef.timing.codec = match ef.codec {
+                    quickscreen_win_kit::VideoCodec::H264 => 264,
+                    quickscreen_win_kit::VideoCodec::H265 => 265,
+                };
+                if let Some(idx) = pending.iter().position(|t| t.0 == ef.pts_ms) {
+                    let (_, start, mut profile) = pending[idx];
+                    profile.width = ef.timing.width;
+                    profile.height = ef.timing.height;
+                    profile.codec = ef.timing.codec;
+                    if profile.fps == 0 { profile.fps = ef.timing.fps; }
+                    profile.encode_us = last_encode_time.duration_since(start).as_micros() as u64;
+                    ef.timing = profile;
+                    if !ef.is_codec_config {
+                        pending.remove(idx);
+                    }
+                }
+                if !ef.is_codec_config {
+                    *distance = if ef.is_keyframe { 1 } else { distance.saturating_add(1) };
+                }
+                if ef.is_keyframe && !ef.is_codec_config {
+                    key_bytes = ef.annex_b_data.len() as u32;
+                }
                 if *emitted_video_frames == 0 {
                     append_capture_log(&format!(
                         "First encoded frame emitted ({tag}, {}): csd={} key={} bytes={}",
@@ -682,13 +1002,13 @@ fn encode_and_emit_frame(
             }
         }
         Err(err) => {
-            *last_encode_time = Instant::now();
             if *encode_error_count < 8 {
                 append_capture_log(&format!("encode_nv12({tag}) error: {err}"));
             }
             *encode_error_count = encode_error_count.saturating_add(1);
         }
     }
+    key_bytes
 }
 
 fn ensure_encoder_dimensions(
@@ -696,14 +1016,19 @@ fn ensure_encoder_dimensions(
     enc_w: u32,
     enc_h: u32,
     config: &VideoCaptureConfig,
-    target_bitrate_kbps: &AtomicU32,
-) {
+) -> Result<(), String> {
     if encoder.dimensions() != (enc_w, enc_h) {
-        let cur_bps = target_bitrate_kbps.load(Ordering::Relaxed);
-        if let Ok(new_enc) = MfVideoEncoder::new(enc_w, enc_h, config.fps, config.codec, cur_bps) {
-            *encoder = new_enc;
-        }
+        let create = if encoder.is_hardware() {
+            MfVideoEncoder::new
+        } else {
+            MfVideoEncoder::new_software_sync
+        };
+        let replacement = create(enc_w, enc_h, config.fps, config.codec, config.bitrate_kbps)
+            .map_err(|_| "unable to reconfigure video encoder".to_owned())?;
+        replacement.request_key_frame();
+        *encoder = replacement;
     }
+    Ok(())
 }
 
 fn is_bgra8_format(fmt: DXGI_FORMAT) -> bool {
@@ -773,18 +1098,12 @@ impl GdiSurface {
             };
 
             let mut bits_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
-            let bitmap = CreateDIBSection(
-                Some(mem_dc),
-                &bmi,
-                DIB_RGB_COLORS,
-                &mut bits_ptr,
-                None,
-                0,
-            )
-            .map_err(|e| {
-                let _ = DeleteDC(mem_dc);
-                format!("CreateDIBSection({width}x{height}) failed: {e}")
-            })?;
+            let bitmap =
+                CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0)
+                    .map_err(|e| {
+                        let _ = DeleteDC(mem_dc);
+                        format!("CreateDIBSection({width}x{height}) failed: {e}")
+                    })?;
 
             if bitmap.is_invalid() || bits_ptr.is_null() {
                 let _ = DeleteDC(mem_dc);
@@ -836,7 +1155,12 @@ impl GdiCapturer {
         Self { surface: None }
     }
 
-    fn ensure_surface(&mut self, ref_dc: HDC, width: u32, height: u32) -> Result<&GdiSurface, String> {
+    fn ensure_surface(
+        &mut self,
+        ref_dc: HDC,
+        width: u32,
+        height: u32,
+    ) -> Result<&GdiSurface, String> {
         let needs_recreate = match &self.surface {
             Some(s) => s.width != width || s.height != height,
             None => true,
@@ -856,8 +1180,7 @@ impl GdiCapturer {
         target: &ResolvedTarget,
         config: &VideoCaptureConfig,
         preserves_aspect: bool,
-        target_bitrate_kbps: &AtomicU32,
-        encoder: &mut MfVideoEncoder,
+        timing: &mut quickscreen_win_kit::FrameTiming,
         scaled_bgra_buf: &mut Vec<u8>,
         nv12_buf: &mut Vec<u8>,
     ) -> Result<(), String> {
@@ -884,8 +1207,8 @@ impl GdiCapturer {
                     config.height,
                     preserves_aspect,
                 );
-                ensure_encoder_dimensions(encoder, enc_w, enc_h, config, target_bitrate_kbps);
-                let (target_w, target_h) = encoder.dimensions();
+                (timing.width, timing.height) = (enc_w, enc_h);
+                let (target_w, target_h) = (enc_w, enc_h);
 
                 unsafe {
                     let screen_dc = GetDC(None);
@@ -896,7 +1219,9 @@ impl GdiCapturer {
                     let surf_res = self.ensure_surface(screen_dc, target_w, target_h);
                     let Ok(surface) = surf_res else {
                         let _ = ReleaseDC(None, screen_dc);
-                        return Err(surf_res.err().unwrap_or_else(|| "GDI surface error".to_string()));
+                        return Err(surf_res
+                            .err()
+                            .unwrap_or_else(|| "GDI surface error".to_string()));
                     };
 
                     let rop = windows::Win32::Graphics::Gdi::ROP_CODE(SRCCOPY.0 | CAPTUREBLT.0);
@@ -935,6 +1260,7 @@ impl GdiCapturer {
                         return Err("GDI BitBlt/StretchBlt returned false".to_string());
                     }
 
+                    let convert = Instant::now();
                     bgra_to_nv12_into(
                         surface.as_bgra_slice(),
                         target_w as usize,
@@ -942,6 +1268,7 @@ impl GdiCapturer {
                         (target_w as usize) * 4,
                         nv12_buf,
                     );
+                    timing.convert_us = convert.elapsed().as_micros() as u64;
                 }
                 Ok(())
             }
@@ -962,8 +1289,8 @@ impl GdiCapturer {
                     config.height,
                     preserves_aspect,
                 );
-                ensure_encoder_dimensions(encoder, enc_w, enc_h, config, target_bitrate_kbps);
-                let (target_w, target_h) = encoder.dimensions();
+                (timing.width, timing.height) = (enc_w, enc_h);
+                let (target_w, target_h) = (enc_w, enc_h);
 
                 unsafe {
                     let win_dc = GetWindowDC(Some(hwnd));
@@ -973,10 +1300,13 @@ impl GdiCapturer {
                     let surf_res = self.ensure_surface(win_dc, src_w, src_h);
                     let Ok(surface) = surf_res else {
                         let _ = ReleaseDC(Some(hwnd), win_dc);
-                        return Err(surf_res.err().unwrap_or_else(|| "GDI surface error".to_string()));
+                        return Err(surf_res
+                            .err()
+                            .unwrap_or_else(|| "GDI surface error".to_string()));
                     };
 
-                    let mut captured = PrintWindow(hwnd, surface.mem_dc, PW_RENDERFULLCONTENT).as_bool();
+                    let mut captured =
+                        PrintWindow(hwnd, surface.mem_dc, PW_RENDERFULLCONTENT).as_bool();
                     if !captured {
                         captured = BitBlt(
                             surface.mem_dc,
@@ -999,6 +1329,7 @@ impl GdiCapturer {
                     let src_bgra = surface.as_bgra_slice();
                     let src_stride = (src_w as usize) * 4;
                     if src_w == target_w && src_h == target_h {
+                        let convert = Instant::now();
                         bgra_to_nv12_into(
                             src_bgra,
                             target_w as usize,
@@ -1006,7 +1337,9 @@ impl GdiCapturer {
                             src_stride,
                             nv12_buf,
                         );
+                        timing.convert_us = convert.elapsed().as_micros() as u64;
                     } else {
+                        let scale = Instant::now();
                         scale_bgra_bilinear_into(
                             src_bgra,
                             src_w as usize,
@@ -1016,6 +1349,8 @@ impl GdiCapturer {
                             target_h as usize,
                             scaled_bgra_buf,
                         );
+                        timing.scale_us = scale.elapsed().as_micros() as u64;
+                        let convert = Instant::now();
                         bgra_to_nv12_into(
                             scaled_bgra_buf,
                             target_w as usize,
@@ -1023,6 +1358,7 @@ impl GdiCapturer {
                             (target_w as usize) * 4,
                             nv12_buf,
                         );
+                        timing.convert_us = convert.elapsed().as_micros() as u64;
                     }
                 }
                 Ok(())
@@ -1124,6 +1460,7 @@ fn setup_wgc_session(
         session,
         closed_flag,
         frame_arrived_flag,
+        replacement: None,
         staging_tex: None,
         last_pool_size: item_size,
         started_at: Instant::now(),
@@ -1228,5 +1565,95 @@ fn append_capture_log(msg: &str) {
         .open(path)
     {
         let _ = writeln!(file, "[QuickScreen Capture] {msg}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use quickscreen_win_kit::{FrameTiming, StreamQualityTier, VideoCodec};
+
+    // Windows runners exercise the real synchronous MFT without capturing a
+    // desktop, requiring a virtual monitor or contacting any receiver.
+    #[test]
+    fn software_worker_recycles_planes_and_restarts_with_idr() {
+        let send = Arc::new(LatestInput::<Prepared>::default());
+        let recv = send.clone();
+        let (reply, results) = std::sync::mpsc::channel();
+        let (out, frames) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let _ro = EncoderRuntime(unsafe { RoInitialize(RO_INIT_MULTITHREADED).is_ok() });
+            let encoder =
+                MfVideoEncoder::new_software_sync(640, 360, 30, VideoCodec::H264, 4000).unwrap();
+            encode_jobs(
+                encoder,
+                recv,
+                reply,
+                Arc::new(AtomicBool::new(true)),
+                Arc::new(AtomicBool::new(true)),
+                Arc::new(move |f| {
+                    out.send(f).unwrap();
+                }),
+            );
+        });
+        let mut buffer = Vec::new();
+        for i in 0..24 {
+            let (width, height, fps) = if i < 12 {
+                (640, 360, if i < 6 { 30 } else { 20 })
+            } else {
+                (1280, 720, 20)
+            };
+            let config = VideoCaptureConfig {
+                width,
+                height,
+                fps,
+                codec: VideoCodec::H264,
+                quality_tier: StreamQualityTier::High,
+                bitrate_kbps: 4000,
+            };
+            buffer.resize((width * height * 3 / 2) as usize, 128);
+            buffer[..(width * height) as usize].fill((80 + i) as u8);
+            let start = Instant::now();
+            assert!(send.replace(Prepared {
+                config,
+                pixels: buffer,
+                timing: FrameTiming {
+                    width,
+                    height,
+                    gop_frames: 2 * fps,
+                    ..Default::default()
+                },
+                pts_ms: i * 50,
+                start,
+                ready: start,
+                tag: "test",
+            }).is_none());
+            let r = results.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert!(r.software && !r.failed);
+            buffer = r.buffer.unwrap();
+            if i > 0 {
+                assert!(!buffer.is_empty());
+            }
+        }
+        send.close();
+        worker.join().unwrap();
+        let frames: Vec<_> = frames.into_iter().collect();
+        for (i, f) in frames.iter().enumerate() {
+            assert_eq!(f.frame_id, i as u32);
+        }
+        let changed = frames.iter().find(|f| !f.is_codec_config && f.pts_ms == 300).unwrap();
+        assert_eq!((changed.timing.fps,changed.timing.refresh_request),(20,0));
+        assert_eq!(frames.iter().filter(|f| f.is_codec_config && f.timing.width == 640).count(),1);
+        for (width, fps) in [(640, 30), (1280, 20)] {
+            let first = frames
+                .iter()
+                .find(|f| !f.is_codec_config && f.timing.width == width)
+                .unwrap();
+            assert!(first.is_keyframe);
+            assert_eq!(first.timing.fps, fps);
+            println!("{}p controls requested={} accepted={} verified={}", first.timing.height,
+                first.timing.controls_requested, first.timing.controls_accepted, first.timing.controls_verified);
+            assert_eq!(first.timing.controls_verified & !first.timing.controls_requested, 0);
+        }
     }
 }

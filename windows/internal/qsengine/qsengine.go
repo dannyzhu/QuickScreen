@@ -71,6 +71,8 @@ type Engine interface {
 	RefreshShareableWindows(ctx context.Context) (string, error)
 	SelectShareableWindow(ctx context.Context, windowID uint64) (string, error)
 	SetTrayOnlyMode(enabled bool) (string, error)
+	SetFixedFPS(fps uint32) (string, error)
+	SetAutoReduceResolution(enabled bool) (string, error)
 	InstallVddDriver(ctx context.Context) (string, error)
 	RefreshVddStatus() (string, error)
 }

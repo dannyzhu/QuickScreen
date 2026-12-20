@@ -64,6 +64,49 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
 class WebAdminServerTest {
+    @Test
+    fun `HEIC upload stores one item protects originals and cleans up companions`(@TempDir tempDir: Path) {
+        withRunningServer(tempDir) { url, _, _, _, client, _ ->
+            val jpg = byteArrayOf(-1, -40, -1, -32, 1, 2)
+            val heic = byteArrayOf(0, 0, 0, 20) + "ftypheic0000heic".toByteArray()
+            suspend fun upload(ratio: String, gain: Boolean, original: ByteArray = heic) =
+                client.post("$url/api/v1/media/wallpapers?heicHeadroom=$ratio") {
+                    setBody(MultiPartFormDataContent(formData {
+                        fun part(name: String, data: ByteArray) = append(name, data, Headers.build {
+                            append(HttpHeaders.ContentDisposition, "filename=\"$name\"")
+                            append(HttpHeaders.ContentType, "application/octet-stream")
+                        })
+                        part("original", original)
+                        part("base", jpg)
+                        if (gain) part("gain", jpg)
+                    }))
+                }
+            assertEquals(HttpStatusCode.BadRequest, upload("NaN", true).status)
+            assertEquals(HttpStatusCode.BadRequest, upload("4", false).status)
+            assertEquals(HttpStatusCode.BadRequest, upload("4", true, jpg).status)
+            assertEquals(HttpStatusCode.BadRequest, upload("1", true).status)
+            for (ratio in listOf("3.5", "1")) {
+                val hdr = ratio != "1"
+                val res = upload(ratio, hdr)
+                assertEquals(HttpStatusCode.OK, res.status)
+                val item = json.parseToJsonElement(res.bodyAsText()).jsonObject["config"]!!.jsonObject[
+                    "wallpapers"]!!.jsonObject["items"]!!.jsonArray.last().jsonObject
+                val id = item["id"]!!.jsonPrimitive.content
+                val file = item["file"]!!.jsonPrimitive.content
+                val media = tempDir.resolve("media")
+                assertTrue(Files.readAllBytes(media.resolve("$id.heic")).contentEquals(heic))
+                assertEquals(hdr, Files.exists(media.resolve("$id.gain")))
+                assertEquals(HttpStatusCode.NotFound, client.get("$url/media/$id.heic").status)
+                assertEquals(HttpStatusCode.NotFound, client.get("$url/media/$id.gain").status)
+                assertTrue(client.get("$url/$file").bodyAsBytes().contentEquals(jpg))
+                assertEquals(HttpStatusCode.OK, client.delete("$url/api/v1/media/wallpapers/$id").status)
+                assertFalse(Files.exists(media.resolve("$id.heic")))
+                assertFalse(Files.exists(media.resolve("$id.gain")))
+                assertFalse(Files.exists(tempDir.resolve(file)))
+            }
+        }
+    }
+
 
     private val json = Json { ignoreUnknownKeys = true }
 
@@ -713,25 +756,43 @@ class WebAdminServerTest {
     }
 
     @Test
-    fun `toggles wallpapers dynamic_motion via PATCH config and serves motion toggle in web-admin`(@TempDir tempDir: Path) {
+    fun `wallpaper motion and UHD toggles are independent and served in web-admin`(@TempDir tempDir: Path) {
         withRunningServer(tempDir) { baseUrl, _, _, _, client, _ ->
             val html = client.get("$baseUrl/").bodyAsText()
             assertTrue(html.contains("toggle-wallpaper-motion"))
+            assertTrue(html.contains("toggle-wallpaper-uhd"))
+            assertTrue(html.contains("toggle-wallpaper-hdr"))
 
             val initialCfg = json.parseToJsonElement(client.get("$baseUrl/api/v1/config").bodyAsText())
                 .jsonObject["config"]!!.jsonObject["wallpapers"]!!.jsonObject
             assertTrue(initialCfg["dynamic_motion"]!!.jsonPrimitive.boolean)
+            assertTrue(initialCfg["hdr_enabled"]!!.jsonPrimitive.boolean)
+            assertTrue(initialCfg["uhd_decode"]!!.jsonPrimitive.boolean)
 
             val offRes = client.patch("$baseUrl/api/v1/config") {
                 contentType(ContentType.Application.Json)
-                setBody("""{"wallpapers":{"dynamic_motion":false}}""")
+                setBody("""{"wallpapers":{"dynamic_motion":false,"uhd_decode":false,"hdr_enabled":false}}""")
             }
             assertEquals(HttpStatusCode.OK, offRes.status)
             val offWallpapers = json.parseToJsonElement(offRes.bodyAsText())
                 .jsonObject["config"]!!.jsonObject["wallpapers"]!!.jsonObject
             assertFalse(offWallpapers["dynamic_motion"]!!.jsonPrimitive.boolean)
+            assertFalse(offWallpapers["uhd_decode"]!!.jsonPrimitive.boolean)
 
-            // Partial patch on fit_mode preserves dynamic_motion = false
+            // Changing the decode setting must leave motion and slideshow settings alone.
+            val uhdOnly = client.patch("$baseUrl/api/v1/config") {
+                contentType(ContentType.Application.Json)
+                setBody("""{"wallpapers":{"uhd_decode":true}}""")
+            }
+            val changed = json.parseToJsonElement(uhdOnly.bodyAsText())
+                .jsonObject["config"]!!.jsonObject["wallpapers"]!!.jsonObject
+            assertTrue(changed["uhd_decode"]!!.jsonPrimitive.boolean)
+            assertFalse(changed["dynamic_motion"]!!.jsonPrimitive.boolean)
+            assertFalse(changed["hdr_enabled"]!!.jsonPrimitive.boolean)
+            assertEquals(initialCfg["items"], changed["items"])
+            assertEquals(initialCfg["interval_sec"], changed["interval_sec"])
+
+            // Partial patch on fit_mode preserves both switches.
             val partialRes = client.patch("$baseUrl/api/v1/config") {
                 contentType(ContentType.Application.Json)
                 setBody("""{"wallpapers":{"fit_mode":"contain"}}""")
@@ -741,15 +802,17 @@ class WebAdminServerTest {
                 .jsonObject["config"]!!.jsonObject["wallpapers"]!!.jsonObject
             assertEquals("contain", partialWallpapers["fit_mode"]!!.jsonPrimitive.content)
             assertFalse(partialWallpapers["dynamic_motion"]!!.jsonPrimitive.boolean)
+            assertTrue(partialWallpapers["uhd_decode"]!!.jsonPrimitive.boolean)
 
             val onRes = client.patch("$baseUrl/api/v1/config") {
                 contentType(ContentType.Application.Json)
-                setBody("""{"wallpapers":{"dynamic_motion":true}}""")
+                setBody("""{"wallpapers":{"dynamic_motion":true,"uhd_decode":true}}""")
             }
             assertEquals(HttpStatusCode.OK, onRes.status)
             val onWallpapers = json.parseToJsonElement(onRes.bodyAsText())
                 .jsonObject["config"]!!.jsonObject["wallpapers"]!!.jsonObject
             assertTrue(onWallpapers["dynamic_motion"]!!.jsonPrimitive.boolean)
+            assertTrue(onWallpapers["uhd_decode"]!!.jsonPrimitive.boolean)
         }
     }
 

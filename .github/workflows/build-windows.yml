@@ -6,12 +6,16 @@ on:
     paths:
       - "core/**"
       - "windows/**"
+      - ".gitattributes"
+      - "scripts/test-vdd-install.ps1"
       - "VERSION"
       - ".github/workflows/build-windows.yml"
   pull_request:
     paths:
       - "core/**"
       - "windows/**"
+      - ".gitattributes"
+      - "scripts/test-vdd-install.ps1"
       - "VERSION"
       - ".github/workflows/build-windows.yml"
   workflow_dispatch:
@@ -44,6 +48,10 @@ jobs:
             windows/internal/qsengine/rust -> target
             core -> target
 
+      - name: Test virtual display driver installation decisions
+        shell: powershell
+        run: ./scripts/test-vdd-install.ps1
+
       - name: Allocate the build version once
         shell: bash
         run: bash scripts/bump-version.sh
@@ -60,6 +68,9 @@ jobs:
           CGO_ENABLED: "0"
         run: |
           go tool mygo native check ./internal/qsengine
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git diff --exit-code -- internal/qsengine/qsengine_native.go internal/qsengine/rust/src/mygo.rs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           go tool mygo vet .
           go test ./...
 
@@ -75,4 +86,5 @@ jobs:
             windows/build/windows-amd64/QuickScreen.exe
             windows/build/windows-amd64/Qsengine.dll
             windows/build/windows-amd64/*.exe
-          if-no-files-found: warn
+            windows/build/windows-amd64/vdd/**
+          if-no-files-found: error

@@ -354,6 +354,19 @@ Java_com_quickscreen_tv_airplay_QuickScreenCoreBridge_nativeForceDisconnect(
 }
 
 JNIEXPORT jint JNICALL
+Java_com_quickscreen_tv_airplay_QuickScreenCoreBridge_nativeUpdateDecoderSample(
+    JNIEnv *env, jobject, jlong handlePtr, jstring session, jstring json
+) {
+#if defined(HAVE_QUICKSCREEN_CORE) && !defined(NDEBUG)
+    return qs_receiver_update_decoder_sample(
+        reinterpret_cast<QsReceiverHandle *>(handlePtr),
+        jstringToStd(env, session).c_str(), jstringToStd(env, json).c_str());
+#else
+    return QS_ERR_IO;
+#endif
+}
+
+JNIEXPORT jint JNICALL
 Java_com_quickscreen_tv_airplay_QuickScreenCoreBridge_nativeRequestKeyframe(
     JNIEnv * /*env*/,
     jobject /*thiz*/,

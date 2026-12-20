@@ -24,7 +24,7 @@ let package = Package(
         ),
         .target(
             name: "QuickScreenSystem",
-            dependencies: ["QuickScreenKit"],
+            dependencies: ["QuickScreenKit", "CoreBridge"],
             path: "Sources/QuickScreenSystem"
         ),
         .target(

@@ -104,6 +104,8 @@ public enum MediaPacketFlags {
     public static let isKeyFrame: UInt8 = 0x01
     public static let endOfFrame: UInt8 = 0x02
     public static let codecConfig: UInt8 = 0x04
+    public static let hardwareEncoder: UInt8 = 0x08
+    public static let softwareEncoder: UInt8 = 0x10
 }
 
 public struct MediaPacketHeader: Sendable, Equatable {
@@ -191,6 +193,11 @@ public enum MediaPacketCodec {
             var flags: UInt8 = 0
             if frame.isKeyFrame { flags |= MediaPacketFlags.isKeyFrame }
             if frame.isCodecConfig { flags |= MediaPacketFlags.codecConfig }
+            switch frame.encoder {
+            case .hardware: flags |= MediaPacketFlags.hardwareEncoder
+            case .software: flags |= MediaPacketFlags.softwareEncoder
+            case .unknown: break
+            }
             if idx == fragCount - 1 { flags |= MediaPacketFlags.endOfFrame }
 
             let header = MediaPacketHeader(

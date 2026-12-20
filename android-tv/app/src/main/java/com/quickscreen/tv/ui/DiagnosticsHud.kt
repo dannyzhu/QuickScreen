@@ -77,6 +77,7 @@ data class TvDiagnosticsSnapshot(
     val bitrateBandwidthLine: String? = null,
     val networkQualityTier: NetworkQualityTier = NetworkQualityTier.IDLE,
     val networkQualityLatencyLine: String? = null,
+    val videoTracksLine: String? = null,
     val extraDetailLine: String? = null,
 )
 
@@ -97,6 +98,7 @@ internal data class QsdReceiverStats(
     val clientPlatform: String = "",
     val transport: String = "",
     val selectedCodec: String = "",
+    val encoder: String? = null,
     val mode: String = "",
     val width: Int = 0,
     val height: Int = 0,
@@ -114,6 +116,13 @@ internal data class QsdReceiverStats(
 
 private val diagnosticsJson = Json { ignoreUnknownKeys = true }
 
+// Only show known labels. Never display free-form sender metadata on a public TV.
+internal fun videoEncoderLabel(encoder: String?): String = when (encoder) {
+    "hardware" -> "硬编"
+    "software" -> "软编"
+    else -> "编码未知"
+}
+
 internal fun parseQsdReceiverStatsJson(rawJson: String?): QsdReceiverStats? {
     if (rawJson.isNullOrBlank()) return null
     val obj = runCatching { diagnosticsJson.parseToJsonElement(rawJson).jsonObject }.getOrNull() ?: return null
@@ -123,6 +132,7 @@ internal fun parseQsdReceiverStatsJson(rawJson: String?): QsdReceiverStats? {
         clientIp = obj["client_ip"]?.jsonPrimitive?.contentOrNull.orEmpty(),
         clientPlatform = obj["client_platform"]?.jsonPrimitive?.contentOrNull.orEmpty(),
         transport = obj["transport"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+        encoder = (obj["encoder"] as? kotlinx.serialization.json.JsonPrimitive)?.contentOrNull,
         selectedCodec = obj["selected_codec"]?.jsonPrimitive?.contentOrNull.orEmpty(),
         mode = obj["mode"]?.jsonPrimitive?.contentOrNull.orEmpty(),
         width = obj["width"]?.jsonPrimitive?.intOrNull ?: 0,
@@ -273,8 +283,6 @@ class TvDiagnosticsCollector(
     private var prevDecoderRenderedFrames: Long = 0L
     private var prevDecoderDroppedFrames: Long = 0L
     private var prevDecoderInputBytes: Long = 0L
-    private var prevExoRenderedFrames: Int = 0
-    private var prevExoDroppedFrames: Int = 0
     private var lastTrackedSessionId: String? = null
 
     private var lastProbeIp: String? = null
@@ -307,8 +315,6 @@ class TvDiagnosticsCollector(
             prevDecoderRenderedFrames = 0L
             prevDecoderDroppedFrames = 0L
             prevDecoderInputBytes = 0L
-            prevExoRenderedFrames = 0
-            prevExoDroppedFrames = 0
             cachedProbeRttMs = null
             cachedProbeJitterMs = null
             lastProbeIp = null
@@ -317,14 +323,7 @@ class TvDiagnosticsCollector(
 
         // 1. TV Display resolution & UI metrics
         val dm = context.resources.displayMetrics
-        val tvResolutionLine = String.format(
-            Locale.US,
-            "%s (UI %dx%d · %.1fx)",
-            uiState.formattedDisplayResolution,
-            maxOf(dm.widthPixels, dm.heightPixels),
-            minOf(dm.widthPixels, dm.heightPixels),
-            dm.density,
-        )
+        val tvResolutionLine = formatDisplayDiagnostics(uiState, dm.widthPixels, dm.heightPixels, dm.density)
 
         // 2. Network & Wi-Fi details
         val wifiMetrics = readWifiMetrics()
@@ -412,7 +411,6 @@ class TvDiagnosticsCollector(
                 exoDiag = exoDiag,
                 wifiMetrics = wifiMetrics,
                 uidRxMbps = uidRxMbps,
-                deltaMs = deltaMs,
                 nowMs = nowMs,
             )
             CastState.CASTING_AP_AUDIO -> buildAirPlayAudioSection(
@@ -440,6 +438,9 @@ class TvDiagnosticsCollector(
             bitrateBandwidthLine = snapshot?.bitrateBandwidthLine,
             networkQualityTier = snapshot?.networkQualityTier ?: NetworkQualityTier.GOOD,
             networkQualityLatencyLine = snapshot?.networkQualityLatencyLine,
+            videoTracksLine = exoDiag?.availableVideo?.takeIf {
+                session.state == CastState.CASTING_AP_VIDEO && it.isNotBlank()
+            },
             extraDetailLine = snapshot?.extraDetailLine,
         )
     }
@@ -463,6 +464,7 @@ class TvDiagnosticsCollector(
         nowMs: Long,
     ): CastSectionResult {
         val qsd = parseQsdReceiverStatsJson(service.coreBridge.getSessionStatsJson())
+            ?.takeIf { it.sessionId.isNotBlank() && it.sessionId == session.sessionId }
         val clientIp = qsd?.clientIp?.takeIf { it.isNotBlank() } ?: "--"
         val transportLabel = when (qsd?.transport?.lowercase(Locale.US)) {
             "udp" -> "UDP 0xA1"
@@ -541,7 +543,7 @@ class TvDiagnosticsCollector(
             videoStreamLine = String.format(
                 Locale.US,
                 "%s %dx%d | 接收 %.1f / 渲染 %.1f fps | 丢帧 %d | 音频 %s",
-                codecStr,
+                "$codecStr · ${videoEncoderLabel(qsd?.encoder)}",
                 streamW,
                 streamH,
                 inFps,
@@ -621,7 +623,7 @@ class TvDiagnosticsCollector(
             videoStreamLine = String.format(
                 Locale.US,
                 "%s %dx%d | 接收 %.1f / 渲染 %.1f fps | 丢帧 %d | 音频 %.0f kbps",
-                codecStr,
+                "$codecStr · ${videoEncoderLabel(null)}",
                 streamW,
                 streamH,
                 inFps,
@@ -649,7 +651,6 @@ class TvDiagnosticsCollector(
         exoDiag: ExoVideoDiagnostics?,
         wifiMetrics: WifiLinkMetrics,
         uidRxMbps: Double,
-        deltaMs: Long,
         nowMs: Long,
     ): CastSectionResult {
         val isDlna = session.activeMode == "dlna_video"
@@ -661,21 +662,8 @@ class TvDiagnosticsCollector(
         }
         val (rttMs, jitterMs) = maybeProbeLanRtt(clientIp, nowMs)
 
-        val renderedDelta = if (exoDiag != null && exoDiag.renderedFrames >= prevExoRenderedFrames) {
-            exoDiag.renderedFrames - prevExoRenderedFrames
-        } else {
-            0
-        }
-        val droppedDelta = if (exoDiag != null && exoDiag.droppedFrames >= prevExoDroppedFrames) {
-            exoDiag.droppedFrames - prevExoDroppedFrames
-        } else {
-            0
-        }
-        if (exoDiag != null) {
-            prevExoRenderedFrames = exoDiag.renderedFrames
-            prevExoDroppedFrames = exoDiag.droppedFrames
-        }
-        val renderFps = (renderedDelta.toDouble() * 1_000.0) / deltaMs.toDouble()
+        val renderFps = exoDiag?.outputFps ?: 0.0
+        val droppedDelta = exoDiag?.recentDrops ?: 0
 
         val quality = evaluateNetworkQuality(
             isGracePeriod = false,
@@ -703,11 +691,13 @@ class TvDiagnosticsCollector(
             castHeaderLine = if (isDlna) "DLNA 视频投屏 · HTTP" else "AirPlay 视频直投 · HLS/HTTP",
             videoStreamLine = String.format(
                 Locale.US,
-                "%s %dx%d | 渲染 %.1f fps | 丢帧 %d | 缓冲 %.1fs",
+                "%s %dx%d %s | 输出 %.1f fps | 丢帧 +%d / 累计 %d | 缓冲 %.1fs",
                 codecStr,
                 streamW,
                 streamH,
+                com.quickscreen.tv.airplay.speedLabel(exoDiag?.speed ?: 1f),
                 renderFps,
+                droppedDelta,
                 exoDiag?.droppedFrames ?: 0,
                 bufSec,
             ),
@@ -1092,7 +1082,7 @@ fun DiagnosticsHudOverlay(
                 )
             }
 
-            HudRow(label = "TV分辨", value = data.tvResolutionLine)
+            HudRow(label = "TV分辨", value = data.tvResolutionLine, maxLines = 3)
             HudRow(label = "设备型号", value = data.tvModelLine)
             HudRow(label = "系统版本", value = data.androidVersionLine)
             HudRow(label = "网络与IP", value = data.networkLine)
@@ -1108,7 +1098,8 @@ fun DiagnosticsHudOverlay(
             )
 
             HudRow(label = "投屏状态", value = data.castHeaderLine, highlight = data.isCasting)
-            data.videoStreamLine?.let { HudRow(label = "传入流", value = it) }
+            data.videoStreamLine?.let { HudRow(label = "传入流", value = it, maxLines = 2) }
+            data.videoTracksLine?.let { HudRow(label = "源→可用", value = it, maxLines = 3) }
             data.bitrateBandwidthLine?.let { HudRow(label = "码率带宽", value = it) }
             data.networkQualityLatencyLine?.let { HudRow(label = "质量延迟", value = it) }
             data.extraDetailLine?.let { HudRow(label = "传输统计", value = it) }
@@ -1147,3 +1138,29 @@ private fun HudRow(
         )
     }
 }
+
+internal fun formatDisplayDiagnostics(
+    uiState: QuickScreenUiState,
+    width: Int,
+    height: Int,
+    density: Float,
+): String = (if (uiState.glWallpaper || uiState.wallpaperHdrOutput != null) {
+    "${uiState.formattedDisplayResolution}\n壁纸 GL ${if (uiState.glWallpaper) "3840×2160" else "1920×1080"} · 文字 ${width}×${height}"
+} else if (uiState.uhdStandby) {
+    // A frame commit verifies render size. Only the system compositor knows the final path.
+    "${uiState.formattedDisplayResolution}\n待机渲染 3840×2160 · 系统窗口 ${width}×${height}"
+} else {
+    String.format(
+        Locale.US,
+        "%s (UI %dx%d · %.1fx)",
+        uiState.formattedDisplayResolution,
+        maxOf(width, height),
+        minOf(width, height),
+        density,
+    )
+}) + (uiState.decodedWallpaper?.let { (w, h) ->
+    val source = uiState.wallpaperSource?.let { " · $it → JPEG sRGB" }.orEmpty()
+    val output = uiState.wallpaperHdrOutput ?: "SDR"
+    val details = if (source.isNotEmpty() || uiState.wallpaperHdrOutput != null) "$source · $output" else ""
+    "\n壁纸解码 ${w}×$h$details"
+} ?: "")

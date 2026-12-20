@@ -18,6 +18,7 @@ const files = [
   ['index.html', 'index.html'],
   ['styles.css', 'styles.css'],
   ['src/client-logic.mjs', 'client-logic.mjs'],
+  ['src/heic.mjs', 'heic.mjs'],
   ['src/app.mjs', 'app.mjs'],
 ];
 

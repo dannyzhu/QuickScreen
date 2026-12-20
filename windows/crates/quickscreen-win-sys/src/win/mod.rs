@@ -5,6 +5,7 @@ pub mod mf_encoder;
 pub mod mute_guardian;
 pub mod power_monitor;
 pub mod vdd_controller;
+mod vmware_tools;
 pub mod wasapi_audio;
 pub mod wgc_capture;
 pub mod window_enum;

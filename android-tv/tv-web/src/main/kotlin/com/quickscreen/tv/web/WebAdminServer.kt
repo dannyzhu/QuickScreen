@@ -191,10 +191,14 @@ class WebAdminServer(
                 get("/app.mjs") { call.respondStaticAsset("app.mjs", ContentType.Application.JavaScript) }
                 get("/client-logic.mjs") { call.respondStaticAsset("client-logic.mjs", ContentType.Application.JavaScript) }
 
+                get("/heic.mjs") { call.respondStaticAsset("heic.mjs", ContentType.Application.JavaScript) }
+                get("/libheif.mjs") { call.respondStaticAsset("libheif.mjs", ContentType.Application.JavaScript) }
+                get("/libheif-license.txt") { call.respondStaticAsset("libheif-license.txt", ContentType.Text.Plain) }
+
                 // Uploaded media files
                 get("/media/{fileName}") {
                     val fileName = call.parameters["fileName"].orEmpty()
-                    val file = mediaStorage.resolveSafeMediaFile(fileName)
+                    val file = mediaStorage.publicMediaFile(fileName)
                     if (file == null || !Files.isRegularFile(file)) {
                         call.respond(HttpStatusCode.NotFound, ErrorResponse("Media not found"))
                         return@get
@@ -439,22 +443,32 @@ class WebAdminServer(
                             formFieldLimit = mediaStorage.maxWallpaperBytes * mediaStorage.maxWallpaperCount,
                         )
                         val uploaded = mutableListOf<Triple<Path, String?, String?>>()
+                        val ratio = call.request.queryParameters["heicHeadroom"]?.let {
+                            it.toFloatOrNull()?.takeIf { value -> value in 1f..16f }
+                                ?: throw MediaStorageException("Invalid HEIC headroom")
+                        }
+                        val parts = mutableMapOf<String, Path>()
                         val currentCount = configRepository.current.wallpapers.items.size
                         val maxRemaining = (mediaStorage.maxWallpaperCount - currentCount).coerceAtLeast(0)
                         var overflowed = false
 
                         multipart.forEachPart { part ->
                             if (part is PartData.FileItem) {
-                                if (uploaded.size >= maxRemaining) {
+                                val key = part.name.orEmpty()
+                                val maxFiles = if (ratio == null || maxRemaining == 0) maxRemaining else 3
+                                if (uploaded.size >= maxFiles) {
                                     overflowed = true
                                 } else {
                                     val staged = streamPartToBoundedTempFile(
                                         part = part,
-                                        maxBytes = mediaStorage.maxWallpaperBytes,
+                                        maxBytes = if (ratio != null && key == "original") mediaStorage.maxHeicBytes
+                                            else mediaStorage.maxWallpaperBytes,
                                         tempDir = stagingDir,
                                         prefix = "wp-",
-                                        limitErrorMessage = "Wallpaper file size must not exceed ${mediaStorage.maxWallpaperBytes / (1024 * 1024)} MB",
+                                        limitErrorMessage = "Wallpaper exceeds upload limit (HEIC original 24 MiB, other images 8 MiB)",
                                     )
+                                    if (ratio != null && parts.put(key, staged) != null)
+                                        throw MediaStorageException("Duplicate HEIC component")
                                     uploaded += Triple(staged, part.originalFileName, part.contentType?.toString())
                                 }
                             }
@@ -471,7 +485,10 @@ class WebAdminServer(
                             call.respond(HttpStatusCode.BadRequest, ErrorResponse("No wallpaper files uploaded"))
                             return@post
                         }
-                        val newItems = uploaded.map { (stagedFile, name, ct) ->
+                        val newItems = if (ratio != null) {
+                            val name = uploaded.firstOrNull { it.first == parts["original"] }?.second
+                            listOf(mediaStorage.saveHeic(parts, name, ratio))
+                        } else uploaded.map { (stagedFile, name, ct) ->
                             mediaStorage.saveWallpaperFromFile(stagedFile, name, ct)
                         }
                         val updated = configRepository.update { cfg ->
@@ -1076,6 +1093,8 @@ class WebAdminServer(
                 fitMode = w.fitMode ?: cfg.wallpapers.fitMode,
                 intervalSec = w.intervalSec ?: cfg.wallpapers.intervalSec,
                 dynamicMotion = w.dynamicMotion ?: cfg.wallpapers.dynamicMotion,
+                hdrEnabled = w.hdrEnabled ?: cfg.wallpapers.hdrEnabled,
+                uhdDecode = w.uhdDecode ?: cfg.wallpapers.uhdDecode,
             )
         } ?: cfg.wallpapers
 
@@ -1216,7 +1235,7 @@ class WebAdminServer(
     }
 
     private suspend fun ApplicationCall.respondStaticAsset(name: String, contentType: ContentType) {
-        val bytes = staticAssetsProvider(name)
+        val bytes = staticAssetsProvider(name) ?: loadClasspathWebAsset(name)
         if (bytes == null) {
             respondText("Asset not found: $name", status = HttpStatusCode.NotFound)
         } else {

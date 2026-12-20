@@ -33,6 +33,40 @@ func TestEngineDemoLifecycle(t *testing.T) {
 		t.Fatalf("expected audioToTvEnabled default false, got %v", raw["audioToTvEnabled"])
 	}
 
+	if raw["autoReduceResolution"] != false {
+		t.Fatalf("expected automatic downscaling off by default, got %v", raw["autoReduceResolution"])
+	}
+	for _, fps := range []uint32{20, 24, 15, 30, 99, 0} {
+		data, err := eng.SetFixedFPS(fps)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var state map[string]any
+		if err := json.Unmarshal([]byte(data), &state); err != nil {
+			t.Fatal(err)
+		}
+		expected := fps
+		if expected == 99 {
+			expected = 0
+		}
+		if state["fixedFps"] != float64(expected) {
+			t.Fatalf("fixedFps got %v", state["fixedFps"])
+		}
+	}
+	for _, enabled := range []bool{true, false} {
+		data, err := eng.SetAutoReduceResolution(enabled)
+		if err != nil {
+			t.Fatalf("SetAutoReduceResolution(%v): %v", enabled, err)
+		}
+		var state map[string]any
+		if err := json.Unmarshal([]byte(data), &state); err != nil {
+			t.Fatal(err)
+		}
+		if state["autoReduceResolution"] != enabled {
+			t.Fatalf("expected autoReduceResolution=%v, got %v", enabled, state["autoReduceResolution"])
+		}
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 

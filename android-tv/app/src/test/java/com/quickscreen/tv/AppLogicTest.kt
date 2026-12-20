@@ -67,7 +67,7 @@ import com.quickscreen.tv.ui.decodeOrientedImageBounds
 import com.quickscreen.tv.ui.formatCertFingerprintBlocks
 import com.quickscreen.tv.ui.isJpegHeader
 import com.quickscreen.tv.ui.reduceWallpaperFadeFinished
-import com.quickscreen.tv.ui.reduceWallpaperPendingReady
+import com.quickscreen.tv.ui.reduceWallpaperDecodeFinished
 import com.quickscreen.tv.ui.reduceWallpaperTargetChanged
 import com.quickscreen.tv.ui.resolveStandbyShiftOffsets
 import com.quickscreen.tv.ui.resolveWallpaperSlideSpec
@@ -2107,6 +2107,19 @@ class AppLogicTest {
     private fun allocateStubSurface(): Surface = Surface(SurfaceTexture(0))
 
     @Test
+    fun diagnosticsDisplaysOnlyRecognizedSenderEncoderLabels() {
+        fun label(json: String): String {
+            val stats = com.quickscreen.tv.ui.parseQsdReceiverStatsJson(json)
+            return com.quickscreen.tv.ui.videoEncoderLabel(stats?.encoder)
+        }
+        assertEquals("硬编", label("""{"encoder":"hardware"}"""))
+        assertEquals("软编", label("""{"encoder":"software"}"""))
+        assertEquals("编码未知", label("""{"encoder":"arbitrary device info"}"""))
+        assertEquals("编码未知", label("""{"encoder":{}}"""))
+        assertEquals("编码未知", label("""{"selected_codec":"h265","client_platform":"macos"}"""))
+    }
+
+    @Test
     fun diagnosticsHudParsesQsdStatsCpuBitrateQualityAndApplePlatform() {
         val rawQsd = """
             {
@@ -2258,12 +2271,12 @@ class AppLogicTest {
             assertEquals(0, stagedB.fadeGen)
 
             // Unrelated ready key is ignored
-            val (ignoredReady, ignoredStart) = reduceWallpaperPendingReady(stagedB, "wrong-key")
+            val (ignoredReady, ignoredStart) = reduceWallpaperDecodeFinished(stagedB, "wrong-key")
             assertEquals(stagedB, ignoredReady)
             assertFalse(ignoredStart)
 
             // Once B decodes, B promotes to active, A moves to outgoing, fadeGen increments
-            val (fadingB, fadeBStarted) = reduceWallpaperPendingReady(stagedB, specB.slideKey)
+            val (fadingB, fadeBStarted) = reduceWallpaperDecodeFinished(stagedB, specB.slideKey)
             assertTrue(fadeBStarted)
             assertEquals(specB.slideKey, fadingB.active.slideKey)
             assertEquals(specA.slideKey, fadingB.outgoing?.slideKey)
@@ -2277,7 +2290,7 @@ class AppLogicTest {
             assertEquals(specC.slideKey, midSwitchC.pending?.slideKey)
 
             // C becomes ready before A->B finishes: outgoing becomes B, active becomes C, fadeGen=2
-            val (fadingC, fadeCStarted) = reduceWallpaperPendingReady(midSwitchC, specC.slideKey)
+            val (fadingC, fadeCStarted) = reduceWallpaperDecodeFinished(midSwitchC, specC.slideKey)
             assertTrue(fadeCStarted)
             assertEquals(specC.slideKey, fadingC.active.slideKey)
             assertEquals(specB.slideKey, fadingC.outgoing?.slideKey)

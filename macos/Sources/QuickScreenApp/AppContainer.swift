@@ -41,7 +41,8 @@ public final class AppContainer {
         let certs = TrustedDeviceCertStore()
         self.sessionClock = clock
         self.certStore = certs
-        let discoveryRegistry = DeviceDiscoveryRegistry()
+        let favorites = FavoritesStore()
+        let discoveryRegistry = DeviceDiscoveryRegistry(favorites: favorites)
         let controller = CastController(
             virtualDisplay: VirtualDisplayManager(),
             screenCapturer: ScreenCaptureEngine(sessionClock: clock),
@@ -52,6 +53,7 @@ public final class AppContainer {
             shareableWindowsProvider: { await ShareableWindowEnumerator.activeWindows() },
             sessionClock: clock
         )
+        controller.onConnected = { favorites.rememberConnection($0) }
         self.discovery = discoveryRegistry
         self.castController = controller
         self.intentCoordinator = ConnectIntentCoordinator(
@@ -200,43 +202,19 @@ public final class AppContainer {
             while !Task.isCancelled {
                 guard let self else { return }
                 await self.probeOfflineFavoritesOnce()
-                try? await Task.sleep(for: .seconds(10))
+                try? await Task.sleep(for: .seconds(5))
             }
         }
     }
 
     private func probeOfflineFavoritesOnce() async {
-        var freshlyProbedIDs: Set<String> = []
-
-        let offlineSnapshot = discovery.offlineFavorites
-        for fav in offlineSnapshot {
-            if Task.isCancelled { return }
-            if discovery.resolveLockedDevice(id: fav.id) != nil {
-                continue
-            }
-            let endpoint = ResolvedEndpoint(host: fav.host, port: fav.port, source: .directAddress)
-            guard let parsed = await Self.fetchBootstrapMetadata(for: endpoint, webPort: fav.webPort) else {
-                continue
-            }
-            if Task.isCancelled { return }
-            let trimmedParsedID = parsed.device_id?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let idMatches = (trimmedParsedID == nil || trimmedParsedID!.isEmpty || trimmedParsedID == fav.id)
-            guard idMatches else {
-                continue
-            }
-            if !discovery.hasActiveBonjourService(forDeviceID: fav.id) {
-                let probed = BootstrapProbeMetadata.resolveProbedFavoriteDevice(from: parsed, record: fav)
-                discovery.upsertUnicastProbedDevice(probed)
-                freshlyProbedIDs.insert(probed.id)
-            }
-        }
-
         let probedIDsSnapshot = Array(discovery.unicastProbedIDs)
+        await discovery.probeMissing(activeID: castController.activeTargetDevice?.id) { record in
+            let endpoint = ResolvedEndpoint(host: record.host, port: record.port, source: .directAddress)
+            return await Self.fetchBootstrapMetadata(for: endpoint, webPort: record.webPort)
+        }
         for id in probedIDsSnapshot {
             if Task.isCancelled { return }
-            if freshlyProbedIDs.contains(id) {
-                continue
-            }
             guard !discovery.hasActiveBonjourService(forDeviceID: id),
                   castController.activeTargetDevice?.id != id,
                   let dev = discovery.resolveLockedDevice(id: id) else {
@@ -251,7 +229,7 @@ public final class AppContainer {
             }
             if let parsed {
                 let trimmedParsedID = parsed.device_id?.trimmingCharacters(in: .whitespacesAndNewlines)
-                let idMatches = (trimmedParsedID == nil || trimmedParsedID!.isEmpty || trimmedParsedID == id)
+                let idMatches = (!id.isEmpty && trimmedParsedID == id)
                 if idMatches {
                     let record = FavoriteDeviceRecord(
                         id: dev.id,

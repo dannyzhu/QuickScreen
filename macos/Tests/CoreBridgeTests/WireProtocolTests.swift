@@ -39,6 +39,18 @@ final class WireProtocolTests: XCTestCase {
         }
     }
 
+    func testSenderEncoderFlagsOnEveryFragment() {
+        for (kind, flag) in [(VideoEncoderKind.hardware, UInt8(8)), (.software, 16), (.unknown, 0)] {
+            let frame = EncodedVideoFrame(
+                frameID: 1, ptsMs: 5, isKeyFrame: false, encoder: kind, codec: .h264,
+                annexBData: Data(repeating: 5, count: 1800)
+            )
+            var seq: UInt16 = 0
+            let packets = MediaPacketCodec.packetizeVideoFrame(frame, nextSeqNum: &seq, maxPayloadBytes: 1200)
+            XCTAssertEqual(packets.map { $0[2] }, [flag, flag | MediaPacketFlags.endOfFrame])
+        }
+    }
+
     func testMediaPacketHeader16BytesBigEndianLayoutAndFragmentation() throws {
         // 2600 bytes splits into 3 fragments with 1200B max payload: 1200, 1200, 200
         let framePayload = Data((0..<2600).map { UInt8($0 & 0xFF) })

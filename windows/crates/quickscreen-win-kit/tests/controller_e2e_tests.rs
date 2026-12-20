@@ -54,6 +54,11 @@ impl MockVdd {
 
 #[async_trait]
 impl VirtualDisplayBackend for MockVdd {
+    fn launch_driver_installer(&self) -> Result<(), VirtualDisplayError> {
+        // A successful process exit alone does not prove that the pipe is ready.
+        Ok(())
+    }
+
     fn driver_status(&self) -> VddDriverStatus {
         self.status.lock().unwrap().clone()
     }
@@ -173,6 +178,9 @@ impl ScreenCaptureBackend for MockCapture {
             pts_ms: 0,
             is_keyframe: false,
             is_codec_config: true,
+            encoder: quickscreen_win_kit::EncoderKind::Hardware,
+            timing: Default::default(),
+            encoded_at: None,
             codec: config.codec,
             annex_b_data: vec![0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1E],
         });
@@ -181,6 +189,9 @@ impl ScreenCaptureBackend for MockCapture {
             pts_ms: 16,
             is_keyframe: true,
             is_codec_config: false,
+            encoder: quickscreen_win_kit::EncoderKind::Hardware,
+            timing: Default::default(),
+            encoded_at: None,
             codec: config.codec,
             annex_b_data: vec![0, 0, 0, 1, 0x65, 0x88, 0x84],
         });
@@ -371,13 +382,20 @@ async fn test_e2e_connect_defaults_video_frames_and_mode_switch() {
         if let Ok(Ok(ev)) = tokio::time::timeout(Duration::from_millis(200), rx_events.recv()).await {
             match ev {
                 ReceiverEvent::SessionConnected { .. } => got_connected = true,
-                ReceiverEvent::VideoFrame(_) => got_video = true,
+                ReceiverEvent::VideoFrame(frame) if !frame.is_codec_config => {
+                    assert_eq!(frame.encoder, quickscreen_win_kit::EncoderKind::Hardware);
+                    got_video = true;
+                }
                 _ => {}
             }
         }
     }
     assert!(got_connected);
     assert!(got_video);
+    assert_eq!(
+        server.session_stats().await.unwrap().encoder,
+        quickscreen_win_kit::EncoderKind::Hardware
+    );
 
     // Atomic mode switch: Extend -> Mirror -> destroys VDD, stops old capture first, notifies server!
     let stops_before = cap.stop_count.load(Ordering::SeqCst);
@@ -759,6 +777,30 @@ async fn test_e2e_resolution_capping_and_app_window_audio_privacy() {
 }
 
 #[tokio::test]
+async fn vdd_install_checks_readiness_and_refresh_clears_error() {
+    let dir = TempDir::new().unwrap();
+    let store = Arc::new(TrustedDeviceCertStore::with_path(dir.path().join("certs.json")));
+    let vdd = MockVdd::not_installed();
+    let ctrl = CastController::new(
+        vdd.clone(),
+        MockCapture::new(),
+        MockAudio::new(false),
+        Arc::new(CoreSenderTransport::new(store)),
+        None,
+        make_displays(),
+        make_windows(),
+        SessionMediaClock::new(),
+        CastControllerConfig::default(),
+    );
+    assert!(ctrl.install_vdd_driver().is_err());
+    assert!(matches!(ctrl.vdd_status(), VddDriverStatus::Error { .. }));
+    *vdd.status.lock().unwrap() = VddDriverStatus::Installed { version: "test".into() };
+    assert!(matches!(ctrl.refresh_vdd_status(), VddDriverStatus::Installed { .. }));
+    assert!(ctrl.last_error().is_none());
+    ctrl.install_vdd_driver().unwrap();
+}
+
+#[tokio::test]
 async fn test_driverless_graceful_degradation_and_coordinator_snapshot() {
     let dir = TempDir::new().unwrap();
     let favorites = Arc::new(FavoritesStore::with_path(dir.path().join("favs.json")));
@@ -774,8 +816,9 @@ async fn test_driverless_graceful_degradation_and_coordinator_snapshot() {
     )
     .await;
 
+    let vdd = MockVdd::not_installed();
     let ctrl = CastController::new(
-        MockVdd::not_installed(),
+        vdd.clone(),
         MockCapture::new(),
         MockAudio::new(false),
         Arc::new(CoreSenderTransport::new(Arc::clone(&cert_store))),
@@ -804,11 +847,28 @@ async fn test_driverless_graceful_degradation_and_coordinator_snapshot() {
     assert!(matches!(ctrl.state(), CastSessionState::Streaming { .. }));
 
     let ui_snap = coord.build_ui_snapshot();
+    assert!(!ui_snap.auto_reduce_resolution);
+    coord.set_auto_reduce_resolution(true);
+    assert!(coord.build_ui_snapshot().auto_reduce_resolution);
+    coord.set_auto_reduce_resolution(false);
+    assert!(!coord.build_ui_snapshot().auto_reduce_resolution);
     assert_eq!(ui_snap.vdd_status, VddDriverStatus::NotInstalled);
     assert_eq!(ui_snap.selected_mode, CastMode::Mirror);
     assert_eq!(ui_snap.resolved_target_device_id.as_deref(), Some("tv-novdd"));
 
     coord.disconnect().await;
+
+    // A VMware guest can extend via Tools even when no IddCx pipe exists.
+    *vdd.status.lock().unwrap() = VddDriverStatus::VmwareTools;
+    ctrl.switch_mode(CastMode::Extend).await;
+    let guest = device_for_server("tv-novdd", &server, "3840x2160@60");
+    coord.connect_to_device(guest).await;
+    assert!(matches!(ctrl.state(), CastSessionState::Streaming { .. }));
+    let snap = coord.build_ui_snapshot();
+    assert_eq!(serde_json::to_value(snap.vdd_status).unwrap()["kind"], "vmware_tools");
+    assert!(!snap.supported_extend_presets.contains(&VirtualDisplayPreset::Uhd4kHidpi));
+    coord.disconnect().await;
+    assert!(vdd.active_display().is_none());
     server.shutdown().await;
 }
 
@@ -1046,6 +1106,9 @@ impl ScreenCaptureBackend for OsThreadCapture {
                     pts_ms: 0,
                     is_keyframe: false,
                     is_codec_config: true,
+                    encoder: quickscreen_win_kit::EncoderKind::Unknown,
+                    timing: Default::default(),
+                    encoded_at: None,
                     codec: config.codec,
                     annex_b_data: vec![0, 0, 0, 1, 0x67, 0x42, 0x00, 0x28, 0, 0, 0, 1, 0x68, 0xCE],
                 });
@@ -1054,6 +1117,9 @@ impl ScreenCaptureBackend for OsThreadCapture {
                     pts_ms: 16,
                     is_keyframe: true,
                     is_codec_config: false,
+                    encoder: quickscreen_win_kit::EncoderKind::Unknown,
+                    timing: Default::default(),
+                    encoded_at: None,
                     codec: config.codec,
                     annex_b_data: vec![0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21, 0xFF],
                 });

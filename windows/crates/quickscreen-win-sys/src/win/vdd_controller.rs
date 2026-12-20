@@ -40,6 +40,8 @@ use crate::vdd_protocol::{
     VddPipeResponse, MTT_VDD_PIPE, QUICKSCREEN_VDD_PIPE, VDD_CONTROL_PIPES,
     VDD_INSTALL_SCRIPT_REL_PATH,
 };
+use crate::vmware::Session as VmwareSession;
+use super::vmware_tools::VmwareTools;
 use crate::win::display_enum::{wide_nul_to_string, WinDisplayEnumerator};
 
 #[derive(Debug, Clone)]
@@ -54,6 +56,7 @@ struct VddInternalState {
     active_vdd_index: Option<u32>,
     active_vdd_pipe: Option<&'static str>,
     saved_physical_mode: Option<SavedPhysicalDisplayMode>,
+    vmware: Option<(VmwareTools, VmwareSession)>,
 }
 
 /// Native Windows IddCx Virtual Display Driver & 16:9 Mirror Mode controller.
@@ -93,10 +96,21 @@ impl WinVirtualDisplayBackend {
             };
         }
 
-        // 3. Fallback: inspect GDI display adapters & monitor names for known IddCx VDD drivers
-        if let Some(driver_name) = find_installed_vdd_adapter_name() {
-            return VddDriverStatus::Installed {
-                version: driver_name,
+        // A working IddCx pipe takes priority. In Fusion an SVGA guest can
+        // instead create a temporary second screen using the existing Tools.
+        if VmwareTools::guest() {
+            if VmwareTools::locate().is_some() {
+                return VddDriverStatus::VmwareTools;
+            }
+            return VddDriverStatus::Error {
+                message: "检测到 VMware 显卡。请在虚拟机安装或更新 VMware Tools 后刷新状态，以免安装额外的副屏驱动。".into(),
+            };
+        }
+
+        // Creating an IddCx monitor requires a working control pipe, even when GDI sees an adapter.
+        if find_installed_vdd_adapter_name().is_some() {
+            return VddDriverStatus::Error {
+                message: "检测到虚拟显示器，但控制通道未就绪。请先刷新状态，仍不可用时再修复。".into(),
             };
         }
 
@@ -116,16 +130,9 @@ impl WinVirtualDisplayBackend {
             if let Some(dir) = exe.parent() {
                 candidates.push(dir.join(VDD_INSTALL_SCRIPT_REL_PATH));
                 candidates.push(dir.join("resources").join(VDD_INSTALL_SCRIPT_REL_PATH));
-                if let Some(parent) = dir.parent() {
-                    candidates.push(parent.join(VDD_INSTALL_SCRIPT_REL_PATH));
-                }
             }
         }
-        if let Ok(cwd) = std::env::current_dir() {
-            candidates.push(cwd.join(VDD_INSTALL_SCRIPT_REL_PATH));
-            candidates.push(cwd.join("windows").join(VDD_INSTALL_SCRIPT_REL_PATH));
-        }
-
+        // Never elevate a script found in the working directory or a parent folder.
         candidates.into_iter().find(|p| p.is_file())
     }
 }
@@ -149,7 +156,11 @@ impl VirtualDisplayBackend for WinVirtualDisplayBackend {
     }
 
     fn active_display(&self) -> Option<VirtualDisplayHandle> {
-        self.state.lock().unwrap().active_handle.clone()
+        let st = self.state.lock().unwrap();
+        if let Some((tools, session)) = &st.vmware {
+            if !session.is_current(tools) { return None; }
+        }
+        st.active_handle.clone()
     }
 
     fn is_hardware_mirror_active(&self) -> bool {
@@ -177,6 +188,20 @@ impl VirtualDisplayBackend for WinVirtualDisplayBackend {
             VddDriverStatus::NotInstalled => return Err(VirtualDisplayError::DriverNotInstalled),
             VddDriverStatus::Error { message } => {
                 return Err(VirtualDisplayError::DriverError(message))
+            }
+            VddDriverStatus::VmwareTools => {
+                let tools = VmwareTools::locate().ok_or(VirtualDisplayError::DriverNotInstalled)?;
+                let mut st = self.state.lock().unwrap();
+                let session = VmwareSession::start(&tools, (preset.pixel_width(), preset.pixel_height()))?;
+                let handle = VirtualDisplayHandle {
+                    display_id: session.display_id(),
+                    serial_number: session.display_id(),
+                    device_id: device_id.to_owned(),
+                    preset,
+                };
+                st.vmware = Some((tools, session));
+                st.active_handle = Some(handle.clone());
+                return Ok(handle);
             }
             VddDriverStatus::Installed { .. } => {}
         }
@@ -327,6 +352,15 @@ impl VirtualDisplayBackend for WinVirtualDisplayBackend {
     fn update_preset(&self, preset: VirtualDisplayPreset) -> Result<(), VirtualDisplayError> {
         let (monitor_index, display_id, used_pipe) = {
             let st = self.state.lock().unwrap();
+            if let Some((tools, session)) = &st.vmware {
+                if !session.is_current(tools) {
+                    return Err(VirtualDisplayError::DisplayNotFound(session.display_id()));
+                }
+                if st.active_handle.as_ref().map(|h| h.preset) == Some(preset) {
+                    return Ok(());
+                }
+                return Err(VirtualDisplayError::DriverError("请停止投屏后再调整 VMware 副屏清晰度。".into()));
+            }
             (
                 st.active_vdd_index,
                 st.active_handle.as_ref().map(|h| h.display_id),
@@ -376,6 +410,9 @@ impl VirtualDisplayBackend for WinVirtualDisplayBackend {
         let (saved_mode, vdd_index, used_pipe) = {
             let mut st = self.state.lock().unwrap();
             st.active_handle = None;
+            if let Some((tools, session)) = st.vmware.take() {
+                session.restore(&tools);
+            }
             (
                 st.saved_physical_mode.take(),
                 st.active_vdd_index.take(),
@@ -404,7 +441,7 @@ impl VirtualDisplayBackend for WinVirtualDisplayBackend {
         let verb: Vec<u16> = "runas\0".encode_utf16().collect();
         let file: Vec<u16> = "powershell.exe\0".encode_utf16().collect();
         let params_str = format!(
-            "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{}\" -Silent\0",
+            "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{}\" -Silent -Repair\0",
             script.display()
         );
         let params: Vec<u16> = params_str.encode_utf16().collect();
@@ -446,14 +483,19 @@ impl VirtualDisplayBackend for WinVirtualDisplayBackend {
                     "虚拟副屏驱动安装超时，请稍后点击「刷新状态」检查结果".to_string(),
                 ));
             }
-            if got_code && exit_code != 0 && exit_code != 3010 {
-                let detail = read_vdd_install_log_tail()
-                    .map(|line| format!("：{line}"))
-                    .unwrap_or_default();
-                return Err(VirtualDisplayError::InstallLaunchFailed(format!(
-                    "虚拟副屏驱动安装失败（代码 {exit_code}）{detail}"
-                )));
+            if !got_code {
+                return Err(VirtualDisplayError::DriverError("无法读取驱动安装结果，请刷新状态。".into()));
             }
+            if exit_code == 3010 {
+                return Err(VirtualDisplayError::DriverError("请重启 Windows 后再使用扩展副屏。".into()));
+            }
+            if exit_code != 0 {
+                let detail = read_vdd_install_log_tail()
+                    .unwrap_or_else(|| format!("安装或修复未完成（返回码 {exit_code}）。"));
+                return Err(VirtualDisplayError::DriverError(detail));
+            }
+        } else {
+            return Err(VirtualDisplayError::InstallLaunchFailed("未获得安装进程句柄。".into()));
         }
 
         // Wait briefly for Windows UMDF / IddCx to activate the control pipe after installer exits
@@ -465,7 +507,9 @@ impl VirtualDisplayBackend for WinVirtualDisplayBackend {
             std::thread::sleep(Duration::from_millis(250));
         }
 
-        Ok(())
+        Err(VirtualDisplayError::DriverError(
+            "驱动控制通道尚未就绪，请稍后刷新状态。".into(),
+        ))
     }
 }
 
@@ -492,11 +536,10 @@ fn read_vdd_install_log_tail() -> Option<String> {
     raw.lines()
         .rev()
         .map(str::trim)
-        .find(|line| !line.is_empty())
-        .map(|s| s.to_string())
+        .find_map(|line| line.split_once("ERROR: ").map(|(_, message)| message.to_owned()))
 }
 
-fn matches_adapter(gdi_name: &str, pipe: &str) -> bool {
+pub(super) fn adapter_identity(gdi_name: &str) -> Option<(String, String)> {
     for index in 0..128 {
         let mut adapter = DISPLAY_DEVICEW {
             cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
@@ -506,13 +549,18 @@ fn matches_adapter(gdi_name: &str, pipe: &str) -> bool {
         if wide_nul_to_string(&adapter.DeviceName) != gdi_name { continue; }
         let id = wide_nul_to_string(&adapter.DeviceID).to_ascii_lowercase();
         let name = wide_nul_to_string(&adapter.DeviceString).to_ascii_lowercase();
-        return if pipe == MTT_VDD_PIPE {
-            id.starts_with(r"root\mttvdd") || (id.starts_with(r"root\") && name == "virtual display driver")
-        } else {
-            id.contains("quickscreenvdd") || name.starts_with("quickscreen virtual")
-        };
+        return Some((id, name));
     }
-    false
+    None
+}
+
+fn matches_adapter(gdi_name: &str, pipe: &str) -> bool {
+    let Some((id, name)) = adapter_identity(gdi_name) else { return false; };
+    if pipe == MTT_VDD_PIPE {
+        id.starts_with(r"root\mttvdd") || (id.starts_with(r"root\") && name == "virtual display driver")
+    } else {
+        id.contains("quickscreenvdd") || name.starts_with("quickscreen virtual")
+    }
 }
 
 fn remove_monitor(pipe: &str, index: u32) {

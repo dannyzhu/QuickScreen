@@ -57,13 +57,14 @@ struct QueueInner {
     dropped_video_frames: u64,
     dropped_audio_packets: u64,
     is_closed: bool,
+    awaiting_idr: Option<std::time::Instant>,
 }
 
 /// Bounded, strictly-ordered media send queue preventing unbounded task spawning
 /// under network backpressure.
 ///
 /// Default capacities:
-/// - Video: max 8 frames (drops oldest non-CSD frame when full and triggers `request_key_frame()`)
+/// - Video: up to 8 frames. Overflow invalidates the dependent frames until a new IDR.
 /// - Audio: max 32 packets (drops oldest packet when full)
 pub struct MediaSendQueue {
     pub max_video_frames: usize,
@@ -99,6 +100,7 @@ impl MediaSendQueue {
                 dropped_video_frames: 0,
                 dropped_audio_packets: 0,
                 is_closed: false,
+                awaiting_idr: None,
             }),
         })
     }
@@ -123,9 +125,19 @@ impl MediaSendQueue {
         }
     }
 
+    /// Backpressure before GPU readback, conversion and encoding. A skipped
+    /// source frame never becomes a reference and cannot corrupt the GOP.
+    pub fn video_backlogged(&self) -> bool {
+        let g = self.inner.lock().unwrap();
+        g.video_queue.iter().filter(|(f, _)| !f.is_codec_config).count() >= 2
+            || g.video_queue.iter().any(|(f, _)| {
+                !f.is_codec_config && f.encoded_at.is_some_and(|at| at.elapsed().as_millis() >= 80)
+            })
+    }
+
     pub fn enqueue_video(
         self: &Arc<Self>,
-        frame: EncodedVideoFrame,
+        mut frame: EncodedVideoFrame,
         token: Option<ActiveCaptureToken>,
     ) {
         if let (Some(tok), Some(box_ref)) = (token, &self.active_token_box) {
@@ -143,18 +155,36 @@ impl MediaSendQueue {
                 return;
             }
             if guard.video_queue.len() >= self.max_video_frames {
-                if let Some(drop_idx) = guard
-                    .video_queue
-                    .iter()
-                    .position(|(f, _)| !f.is_codec_config)
-                {
-                    guard.video_queue.remove(drop_idx);
-                } else {
-                    guard.video_queue.pop_front();
+                // Never follow a discarded reference with dependent P/B frames.
+                // Retain only the latest parameter sets for this generation.
+                let before = guard.video_queue.len();
+                let csd = guard.video_queue.drain(..).rev().find(|(f,t)| {
+                    !frame.is_codec_config && f.is_codec_config && *t == token && f.codec == frame.codec
+                });
+                if let Some(csd) = csd {
+                    guard.video_queue.push_back(csd);
                 }
-                guard.dropped_video_frames += 1;
-                did_drop = true;
+                guard.dropped_video_frames += (before - guard.video_queue.len()) as u64;
+                if !frame.is_keyframe && guard.awaiting_idr.is_none() {
+                    guard.awaiting_idr = Some(std::time::Instant::now());
+                    did_drop = true;
+                }
             }
+            if frame.is_keyframe && !frame.is_codec_config {
+                guard.awaiting_idr = None;
+            } else if !frame.is_codec_config {
+                if let Some(last) = guard.awaiting_idr {
+                    guard.dropped_video_frames += 1;
+                    // Retry a missed request, but never force an IDR on every dropped frame.
+                    if did_drop || last.elapsed() >= std::time::Duration::from_millis(500) {
+                        guard.awaiting_idr = Some(std::time::Instant::now());
+                        drop(guard);
+                        (self.on_video_frame_dropped)();
+                    }
+                    return;
+                }
+            }
+            frame.timing.queue_drops = guard.dropped_video_frames;
             guard.video_queue.push_back((frame, token));
             if !guard.is_draining {
                 guard.is_draining = true;
@@ -213,6 +243,7 @@ impl MediaSendQueue {
             let mut guard = self.inner.lock().unwrap();
             guard.generation = guard.generation.wrapping_add(1);
             guard.video_queue.clear();
+            guard.awaiting_idr = None;
             guard.audio_queue.clear();
             guard.is_draining = false;
             guard.is_closed = false;
@@ -233,6 +264,7 @@ impl MediaSendQueue {
             guard.generation = guard.generation.wrapping_add(1);
             guard.is_closed = true;
             guard.video_queue.clear();
+            guard.awaiting_idr = None;
             guard.audio_queue.clear();
             guard.is_draining = false;
             guard.drain_task.take()

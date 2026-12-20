@@ -3,7 +3,20 @@ package com.quickscreen.tv.ui
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.BringIntoViewSpec
+import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.semantics.Role
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -21,7 +34,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -31,6 +43,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
@@ -48,6 +61,7 @@ import kotlinx.coroutines.delay
  * Hidden TV remote operations drawer summoned via OK (standby/audio) or Menu key (anytime, including video casting).
  * Requests D-pad focus on the first safe action upon opening.
  */
+@OptIn(ExperimentalFoundationApi::class, ExperimentalComposeUiApi::class)
 @Composable
 fun RemoteAdminDrawer(
     uiState: QuickScreenUiState,
@@ -60,6 +74,8 @@ fun RemoteAdminDrawer(
     onToggleKeepScreenOn: (Boolean) -> Unit,
     onToggleOledShift: (Boolean) -> Unit,
     onToggleDiagnosticsHud: (Boolean) -> Unit = {},
+    onToggleWallpaperHdr: (Boolean) -> Unit = {},
+    onToggleWallpaperUhd: (Boolean) -> Unit = {},
     onToggleWallpaperMotion: (Boolean) -> Unit = {},
     onCheckUpdate: () -> Unit,
     overlayPermissionMissing: Boolean = false,
@@ -67,194 +83,128 @@ fun RemoteAdminDrawer(
     modifier: Modifier = Modifier,
 ) {
     var confirmPasswordReset by remember { mutableStateOf(false) }
-    val firstSafeFocusRequester = remember { FocusRequester() }
-
-    LaunchedEffect(uiState.remoteDrawerOpen) {
-        if (uiState.remoteDrawerOpen) {
-            runCatching { firstSafeFocusRequester.requestFocus() }
-        }
-    }
-
     AnimatedVisibility(
         visible = uiState.remoteDrawerOpen,
         enter = slideInHorizontally(initialOffsetX = { it }),
         exit = slideOutHorizontally(targetOffsetX = { it }),
         modifier = modifier,
     ) {
+        val first = remember { FocusRequester() }
+        val scroll = rememberScrollState()
+        var atFirst by remember { mutableStateOf(false) }
+        LaunchedEffect(uiState.remoteDrawerOpen) {
+            if (uiState.remoteDrawerOpen) {
+                first.requestFocus()
+                scroll.scrollTo(0)
+            }
+        }
+        LaunchedEffect(atFirst) {
+            if (atFirst) scroll.scrollTo(0)
+        }
+
         Column(
             modifier = Modifier
-                .width(410.dp)
+                .width(344.dp)
                 .fillMaxHeight()
-                .background(Color(0xF20B1220))
-                .padding(24.dp)
-                .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+                .background(Color(0xFA0D1626))
+                .padding(start = 18.dp, end = 24.dp, top = 18.dp, bottom = 16.dp),
         ) {
             Text(
                 text = "QuickScreen 运维面板",
                 color = Color.White,
-                fontSize = 22.sp,
+                fontSize = 18.sp,
+                lineHeight = 23.sp,
                 fontWeight = FontWeight.Bold,
             )
-
-            val airplayStatus = when {
-                uiState.airplayAvailability.listening && uiState.airplayAvailability.mdnsPublished ->
-                    "已就绪 (:${uiState.airplayAvailability.listeningPort})"
-                uiState.airplayAvailability.listening ->
-                    "监听中 (:${uiState.airplayAvailability.listeningPort})"
-                else -> "未启动"
-            }
-            val directStatus = if (uiState.directListening) "已就绪 (:${uiState.directPort})" else "未启动"
-            val codeOrAddr = uiState.quickCode ?: if (uiState.lanIp.isNotBlank()) "${uiState.lanIp}:${uiState.directPort}" else "---"
-
-            Text(
-                text = "局域网 IP：${uiState.lanIp.ifBlank { "未连接" }}\n" +
-                    "快连码 / 地址：$codeOrAddr\n" +
-                    "Web 管理：:${uiState.webPort}  ·  Direct：$directStatus\n" +
-                    "AirPlay 引擎：$airplayStatus",
-                color = Color(0xFF94A3B8),
-                fontSize = 13.sp,
-            )
-
-            // R5: Display TV's Direct TLS certificate SHA-256 fingerprint in 4-char blocks for Mac comparison
-            uiState.formattedDirectCertFingerprint?.let { fp ->
+            Spacer(Modifier.height(8.dp))
+            // TV's default pivot moves even fully visible controls, hiding the non-focusable
+            // network information above the first row. Only scroll at the viewport edges.
+            CompositionLocalProvider(LocalBringIntoViewSpec provides DrawerScrollSpec) {
                 Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(Color(0x1EFFFFFF))
-                        .padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier.weight(1f).verticalScroll(scroll),
+                    verticalArrangement = Arrangement.spacedBy(5.dp),
                 ) {
-                    Text(
-                        text = "Direct TLS 证书指纹 (SHA-256)",
-                        color = Color(0xFF93C5FD),
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
+                    DrawerConnectionInfo(uiState)
+                    DrawerRow(
+                        label = if (uiState.temporaryShowQr) "隐藏临时二维码" else "显示配置二维码（60 秒）",
+                        onClick = onToggleTempQr,
+                        modifier = Modifier.focusRequester(first)
+                            .focusProperties { up = FocusRequester.Cancel }
+                            .onFocusChanged { atFirst = it.isFocused },
                     )
-                    Text(
-                        text = fp,
-                        color = Color(0xFFE2E8F0),
-                        fontSize = 11.sp,
-                        fontFamily = FontFamily.Monospace,
-                        lineHeight = 16.sp,
-                    )
-                }
-            }
+                    if (uiState.isBusy) {
+                        DrawerRow("强制断开当前投屏", onForceDisconnect)
+                    }
 
-            // First safe action — always receives initial D-pad focus on open
-            Button(
-                onClick = onToggleTempQr,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .focusRequester(firstSafeFocusRequester),
-            ) {
-                Text(if (uiState.temporaryShowQr) "隐藏临时二维码" else "临时显示左下角配置二维码 (60s)")
-            }
-
-            if (uiState.isBusy) {
-                Button(onClick = onForceDisconnect, modifier = Modifier.fillMaxWidth()) {
-                    Text("强制断开当前投屏")
-                }
-            }
-
-            // E4: Managed Pairing authorized sessions list + instant revoke-all button
-            if (uiState.config.security.managedPairingRequired || uiState.pairingExpirationsMs.isNotEmpty()) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(Color(0x1E3B82F6))
-                        .padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Text(
-                        text = "受管模式已授权浏览器 (${uiState.pairingExpirationsMs.size})",
-                        color = Color(0xFF93C5FD),
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
-                    if (uiState.pairingExpirationsMs.isEmpty()) {
-                        Text(
-                            text = "当前无已授权的网页管理会话（手机发起请求后将在此屏幕确认）",
-                            color = Color(0xFFCBD5E1),
-                            fontSize = 12.sp,
-                        )
-                    } else {
-                        val now = System.currentTimeMillis()
-                        uiState.pairingExpirationsMs.forEach { expiresAtMs ->
-                            val remainMin = ((expiresAtMs - now).coerceAtLeast(0L) / 60_000L) + 1L
-                            Text(
-                                text = "• 授权剩余约 ${remainMin} 分钟",
-                                color = Color.White,
-                                fontSize = 12.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                        OutlinedButton(
-                            onClick = onRevokeAllPairingSessions,
-                            modifier = Modifier.fillMaxWidth(),
+                    // E4: Managed Pairing authorized sessions list + instant revoke-all button
+                    if (uiState.config.security.managedPairingRequired || uiState.pairingExpirationsMs.isNotEmpty()) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(Color(0x1E3B82F6))
+                                .padding(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
-                            Text("立即撤销全部授权", color = Color(0xFFFCA5A5))
+                            Text(
+                                text = "受管模式已授权浏览器 (${uiState.pairingExpirationsMs.size})",
+                                color = Color(0xFF93C5FD),
+                                fontSize = 13.sp,
+                                fontWeight = FontWeight.Bold,
+                            )
+                            if (uiState.pairingExpirationsMs.isEmpty()) {
+                                Text(
+                                    text = "当前无已授权的网页管理会话（手机发起请求后将在此屏幕确认）",
+                                    color = Color(0xFFCBD5E1),
+                                    fontSize = 12.sp,
+                                )
+                            } else {
+                                val now = System.currentTimeMillis()
+                                uiState.pairingExpirationsMs.forEach { expiresAtMs ->
+                                    val remainMin = ((expiresAtMs - now).coerceAtLeast(0L) / 60_000L) + 1L
+                                    Text(
+                                        text = "• 授权剩余约 ${remainMin} 分钟",
+                                        color = Color.White,
+                                        fontSize = 12.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                DrawerRow("立即撤销全部授权", onRevokeAllPairingSessions, tint = Color(0xFFFFB4AF))
+                            }
                         }
                     }
+                    DrawerRow("重置网页管理员密码", { confirmPasswordReset = true }, tint = Color(0xFFFFB4AF))
+                    DrawerToggle("开机自动启动", uiState.config.system.autoStartOnBoot, onToggleAutoStart)
+                    if (overlayPermissionMissing) {
+                        DrawerRow(
+                            "开启悬浮窗权限",
+                            onOpenOverlayPermissionGuide,
+                            tint = Color(0xFFFCD34D),
+                            note = "未授权时，开机后可能无法自动显示",
+                        )
+                    }
+                    DrawerToggle("保持常亮防休眠", uiState.config.system.keepScreenOn, onToggleKeepScreenOn)
+                    DrawerToggle("OLED 像素微移防烧屏", uiState.config.system.oledPixelShift, onToggleOledShift)
+                    DrawerToggle("性能与参数调试浮层", uiState.config.system.showDiagnosticsHud, onToggleDiagnosticsHud)
+                    DrawerToggle("背景图片灵动动效", uiState.config.wallpapers.dynamicMotion, onToggleWallpaperMotion)
+                    DrawerToggle("HDR 壁纸（自动适配）", uiState.config.wallpapers.hdrEnabled, onToggleWallpaperHdr)
+                    DrawerToggle("待机 4K 解码与渲染", uiState.config.wallpapers.uhdDecode, onToggleWallpaperUhd)
+                    DrawerRow("检查 GitHub 版本更新", onCheckUpdate)
+                    DrawerRow(
+                        "关闭面板", onDismiss, tint = Color(0xFFA6CEFF),
+                        modifier = Modifier.focusProperties { down = FocusRequester.Cancel },
+                    )
                 }
             }
-
-            OutlinedButton(
-                onClick = { confirmPasswordReset = true },
-                modifier = Modifier.fillMaxWidth(),
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                Text("一键重置网页管理员密码", color = Color(0xFFFCA5A5))
-            }
-
-            DrawerSwitchRow(
-                label = "开机自动启动",
-                subtitle = if (overlayPermissionMissing) {
-                    "未授予悬浮窗权限，Android 10+ 开机可能无法自动拉起前台画面"
-                } else {
-                    null
-                },
-                checked = uiState.config.system.autoStartOnBoot,
-                onCheckedChange = onToggleAutoStart,
-            )
-            if (overlayPermissionMissing) {
-                OutlinedButton(
-                    onClick = onOpenOverlayPermissionGuide,
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text("前往开启悬浮窗权限", color = Color(0xFFFCD34D))
+                Text("↑↓ 选择    OK 确认    返回 关闭", color = Color(0xFFB8C8DD), fontSize = 12.sp)
+                if (scroll.canScrollForward) {
+                    Text("更多 ↓", color = Color(0xFF94C6FF), fontSize = 12.sp)
                 }
-            }
-            DrawerSwitchRow(
-                label = "保持常亮防休眠",
-                checked = uiState.config.system.keepScreenOn,
-                onCheckedChange = onToggleKeepScreenOn,
-            )
-            DrawerSwitchRow(
-                label = "OLED 像素微移防烧屏",
-                checked = uiState.config.system.oledPixelShift,
-                onCheckedChange = onToggleOledShift,
-            )
-            DrawerSwitchRow(
-                label = "左上角性能与参数调试浮层",
-                checked = uiState.config.system.showDiagnosticsHud,
-                onCheckedChange = onToggleDiagnosticsHud,
-            )
-            DrawerSwitchRow(
-                label = "背景图片灵动动效",
-                checked = uiState.config.wallpapers.dynamicMotion,
-                onCheckedChange = onToggleWallpaperMotion,
-            )
-
-            OutlinedButton(onClick = onCheckUpdate, modifier = Modifier.fillMaxWidth()) {
-                Text("手动检查 GitHub 版本更新", color = Color.White)
-            }
-
-            Spacer(modifier = Modifier.height(8.dp))
-            TextButton(onClick = onDismiss, modifier = Modifier.fillMaxWidth()) {
-                Text("关闭面板 (返回键)", color = Color(0xFF93C5FD))
             }
         }
     }
@@ -455,34 +405,91 @@ fun AutoStartOverlayPermissionOverlay(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
+private object DrawerScrollSpec : BringIntoViewSpec
+
 @Composable
-private fun DrawerSwitchRow(
-    label: String,
-    checked: Boolean,
-    onCheckedChange: (Boolean) -> Unit,
-    subtitle: String? = null,
-) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween,
-    ) {
+private fun DrawerConnectionInfo(uiState: QuickScreenUiState) {
+    val airplay = uiState.airplayAvailability
+    val airplayStatus = when {
+        airplay.listening && airplay.mdnsPublished -> "已就绪 (${airplay.listeningPort})"
+        airplay.listening -> "监听中 (${airplay.listeningPort})"
+        else -> "未启动"
+    }
+    val direct = if (uiState.directListening) "已就绪 (${uiState.directPort})" else "未启动"
+    val code = uiState.quickCode ?: uiState.lanIp.takeIf { it.isNotBlank() }?.let { "$it:${uiState.directPort}" } ?: "---"
+    Text(
+        text = "局域网 IP  ${uiState.lanIp.ifBlank { "未连接" }}     Web  ${uiState.webPort}\n" +
+            "快连码 / 地址  $code\nDirect  $direct     AirPlay  $airplayStatus",
+        color = Color(0xFFBCCBE0),
+        fontSize = 12.sp,
+        lineHeight = 17.sp,
+    )
+    uiState.formattedDirectCertFingerprint?.let { fingerprint ->
         Column(
-            modifier = Modifier
-                .weight(1f)
-                .padding(end = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(2.dp),
+            modifier = Modifier.fillMaxWidth().background(Color(0xFF16253A), RoundedCornerShape(8.dp))
+                .padding(horizontal = 10.dp, vertical = 6.dp),
         ) {
-            Text(text = label, color = Color.White, fontSize = 15.sp)
-            if (!subtitle.isNullOrBlank()) {
-                Text(
-                    text = subtitle,
-                    color = Color(0xFFFCD34D),
-                    fontSize = 12.sp,
-                    lineHeight = 16.sp,
-                )
+            Text(
+                "Direct TLS 证书指纹 (SHA-256)", color = Color(0xFF96C9FF),
+                fontSize = 11.sp, fontWeight = FontWeight.SemiBold,
+            )
+            Text(
+                fingerprint, color = Color(0xFFDDE8F8), fontFamily = FontFamily.Monospace,
+                fontSize = 11.sp, lineHeight = 14.sp,
+            )
+        }
+    }
+}
+
+@Composable
+private fun DrawerToggle(label: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+    DrawerRow(label = label, checked = checked, onClick = { onChange(!checked) })
+}
+
+@Composable
+private fun DrawerRow(
+    label: String,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    tint: Color = Color(0xFFEEF4FF),
+    note: String? = null,
+    checked: Boolean? = null,
+) {
+    var focused by remember { mutableStateOf(false) }
+    val shape = RoundedCornerShape(8.dp)
+    // One focus target per row. A switch's value stays visible independently of D-pad focus.
+    val action = if (checked == null) Modifier.clickable(role = Role.Button, onClick = onClick)
+        else Modifier.toggleable(checked, role = Role.Switch) { onClick() }
+    Row(
+        modifier = modifier.fillMaxWidth()
+            .onFocusChanged { focused = it.isFocused }
+            .clip(shape)
+            .background(if (focused) Color(0xFF155CCB) else Color(0xFF1D2B40))
+            .then(if (focused) Modifier.border(2.dp, Color.White, shape) else Modifier)
+            .then(action)
+            .heightIn(min = 36.dp)
+            .padding(horizontal = 11.dp, vertical = 5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(
+                label, color = if (focused) Color.White else tint, fontSize = 14.sp,
+                lineHeight = 19.sp, fontWeight = if (focused) FontWeight.Bold else FontWeight.Medium,
+            )
+            if (note != null) {
+                Text(note, color = if (focused) Color.White else Color(0xFFD3DDEB), fontSize = 11.sp, lineHeight = 15.sp)
             }
         }
-        Switch(checked = checked, onCheckedChange = onCheckedChange)
+        if (checked != null) {
+            Box(
+                modifier = Modifier.size(34.dp, 19.dp)
+                    .background(if (checked) Color(0xFF5CE2BD) else Color(0xFF67768B), CircleShape)
+                    .padding(3.dp),
+                contentAlignment = if (checked) Alignment.CenterEnd else Alignment.CenterStart,
+            ) {
+                Box(Modifier.size(13.dp).background(if (checked) Color(0xFF103B38) else Color.White, CircleShape))
+            }
+        }
     }
 }

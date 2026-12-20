@@ -28,6 +28,7 @@ use crate::vdd_protocol::DisplayModeCandidate;
 pub struct WindowsMonitorRecord {
     pub id: u32,
     pub hmonitor_raw: isize,
+    pub pixel_origin: Option<(i32, i32)>,
     pub gdi_device_name: String,
     pub friendly_name: String,
     pub source: Option<windows::Win32::Devices::Display::DISPLAYCONFIG_DEVICE_INFO_HEADER>,
@@ -167,6 +168,7 @@ fn inspect_monitor(
         dmSize: std::mem::size_of::<DEVMODEW>() as u16,
         ..Default::default()
     };
+    let mut pixel_origin = None;
     let (pixel_w, pixel_h) = if unsafe {
         EnumDisplaySettingsExW(
             PCWSTR(wide_dev.as_ptr()),
@@ -178,6 +180,8 @@ fn inspect_monitor(
     } && dm.dmPelsWidth > 0
         && dm.dmPelsHeight > 0
     {
+        let position = unsafe { dm.Anonymous1.Anonymous2.dmPosition };
+        pixel_origin = Some((position.x, position.y));
         (dm.dmPelsWidth, dm.dmPelsHeight)
     } else {
         (logical_w, logical_h)
@@ -201,6 +205,7 @@ fn inspect_monitor(
     Some(WindowsMonitorRecord {
         id,
         hmonitor_raw: hmon.0 as isize,
+        pixel_origin,
         source: friendly_map.get(&gdi_name).map(|entry| entry.1),
         gdi_device_name: gdi_name,
         friendly_name: friendly.clone(),

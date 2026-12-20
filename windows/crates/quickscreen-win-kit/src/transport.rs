@@ -495,12 +495,18 @@ impl CastTransport for CoreSenderTransport {
             guard.active.as_ref().map(|c| Arc::clone(&c.client))
         };
         if let Some(client) = client {
+            let mut timing = frame.timing;
+            if let Some(encoded) = frame.encoded_at {
+                timing.queue_us = encoded.elapsed().as_micros() as u64;
+            }
             let _ = client
-                .send_video_frame(
+                .send_timed_video(
                     frame.frame_id,
                     frame.pts_ms,
                     frame.is_keyframe,
                     frame.is_codec_config,
+                    frame.encoder,
+                    timing,
                     &frame.annex_b_data,
                 )
                 .await;

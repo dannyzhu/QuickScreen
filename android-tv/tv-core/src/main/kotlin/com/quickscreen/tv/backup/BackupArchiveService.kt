@@ -1,6 +1,7 @@
 package com.quickscreen.tv.backup
 
 import com.quickscreen.tv.config.QuickScreenConfig
+import com.quickscreen.tv.config.wallpaperCompanions
 import com.quickscreen.tv.config.QuickScreenConfigRepository
 import kotlinx.serialization.encodeToString
 import java.io.ByteArrayInputStream
@@ -307,7 +308,12 @@ class BackupArchiveService(
         val names = linkedSetOf<String>()
         config.brand.logoFile?.let { extractReferencedFileName(it)?.let(names::add) }
         for (item in config.wallpapers.items) {
-            extractReferencedFileName(item.file)?.let(names::add)
+            extractReferencedFileName(item.file)?.let {
+                names.add(it)
+                // A backup may be exported without a password. Transfer just the
+                // display layers. HEIC originals may carry GPS and stay on this TV.
+                names.addAll(wallpaperCompanions(it).filter { path -> path.endsWith(".gain") })
+            }
         }
         return names
     }
@@ -316,7 +322,7 @@ class BackupArchiveService(
         val trimmed = rawPath.trim()
         if (trimmed.isEmpty() || trimmed.startsWith("builtin://")) return null
         val fileName = trimmed.removePrefix("media/")
-        if (!isSafeMediaFileName(fileName)) {
+        if (!isSafeMediaFileName(fileName) || fileName.endsWith(".heic", ignoreCase = true)) {
             throw BackupArchiveException("Unsafe media file reference in config: $rawPath")
         }
         return fileName

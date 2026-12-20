@@ -4,6 +4,9 @@
 
 Unicode true
 
+!ifndef APP_ARCH
+  !define APP_ARCH "x64"
+!endif
 !ifndef APP_VERSION
   !define APP_VERSION "1.0.23"
 !endif
@@ -45,7 +48,7 @@ ShowUninstDetails show
 VIProductVersion "${APP_VERSION}.0"
 VIAddVersionKey "ProductName" "${APP_NAME}"
 VIAddVersionKey "CompanyName" "${APP_PUBLISHER}"
-VIAddVersionKey "FileDescription" "${APP_NAME} Windows x64 Installer"
+VIAddVersionKey "FileDescription" "${APP_NAME} Windows ${APP_ARCH} Installer"
 VIAddVersionKey "FileVersion" "${APP_VERSION}.0"
 VIAddVersionKey "ProductVersion" "${APP_VERSION}"
 VIAddVersionKey "LegalCopyright" "MIT OR Apache-2.0"
@@ -78,6 +81,12 @@ Function .onInit
     MessageBox MB_OK|MB_ICONSTOP "QuickScreen 仅支持 64 位 Windows 10 (2004+) / Windows 11 系统。"
     Abort
   ${EndIf}
+  !if "${APP_ARCH}" == "arm64"
+    ${IfNot} ${IsNativeARM64}
+      MessageBox MB_OK|MB_ICONSTOP "此安装包适用于 ARM64 版 Windows。请在 Intel 或 AMD 电脑上使用 x64 版本。"
+      Abort
+    ${EndIf}
+  !endif
   SetRegView 64
   SetShellVarContext all
 FunctionEnd
@@ -150,10 +159,13 @@ Section /o "安装虚拟副屏驱动 (IddCx · 用于无线扩展副屏)" SecVdd
   Pop $0
   ${If} $0 == 0
     DetailPrint "IddCx 虚拟副屏驱动已就绪。"
+  ${ElseIf} $0 == 3010
+    SetRebootFlag true
+    DetailPrint "请重启 Windows 后使用虚拟副屏。"
   ${ElseIf} $0 == 2
     DetailPrint "未检测到随包内置的 .inf 驱动包；安装完成后可在 QuickScreen 内按引导一键安装（镜像与应用窗口模式免驱可用）。"
   ${Else}
-    DetailPrint "虚拟副屏驱动安装返回代码 $0，您可稍后通过「开始菜单 -> 安装虚拟副屏驱动」重试。"
+    DetailPrint "虚拟副屏驱动安装返回代码 $0，请在 QuickScreen 的扩展副屏中点击「安装或修复」。"
   ${EndIf}
 SectionEnd
 

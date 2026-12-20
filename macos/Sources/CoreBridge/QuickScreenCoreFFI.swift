@@ -467,12 +467,37 @@ public final class RustCoreCastTransport: CastTransporting, @unchecked Sendable 
                 guard let ptr = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
                     return Int32(QS_OK)
                 }
-                return qs_sender_send_video(
+                let t = frame.timing
+                var timing = QsFrameProfile()
+                timing.width = t.width
+                timing.height = t.height
+                timing.fps = t.fps
+                timing.codec = frame.codec == .h264 ? 264 : 265
+                timing.prepare_us = t.prepareUs
+                timing.encode_us = t.encodeUs
+                timing.capture_us = t.captureUs
+                timing.scale_us = t.scaleUs
+                timing.pipeline_wait_us = t.pipelineWaitUs
+                timing.pipeline_skips = t.pipelineSkips
+                timing.target_kbps = t.targetKbps
+                timing.burst_bytes = t.burstBytes
+                timing.queue_drops = t.queueDrops
+                if t.encodedNs != 0 {
+                    let now = DispatchTime.now().uptimeNanoseconds
+                    timing.queue_us = (now - min(now, t.encodedNs)) / 1000
+                }
+                let profile = QsFrameProfileV2(base: timing, gop_frames: t.gopFrames, min_qp: t.minQP,
+                                              controls_requested: t.controlsRequested,
+                                              controls_accepted: t.controlsAccepted,
+                                              controls_verified: t.controlsVerified)
+                return qs_sender_send_video_profiled_v4(
                     h,
                     frame.frameID,
                     frame.ptsMs,
                     frame.isKeyFrame ? 1 : 0,
                     frame.isCodecConfig ? 1 : 0,
+                    frame.encoder.rawValue,
+                    profile, t.refreshRequest, t.fixedFPS, t.schedulerLateUs, t.replacedInputs,
                     ptr,
                     raw.count
                 )

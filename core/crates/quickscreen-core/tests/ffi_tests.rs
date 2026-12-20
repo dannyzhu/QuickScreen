@@ -8,17 +8,18 @@ use quickscreen_core::ffi::{
     qs_compute_pin_hmac, qs_packet_batch_free, qs_packetizer_free, qs_packetizer_get_retransmit,
     qs_packetizer_new, qs_packetizer_packetize_video, qs_parse_connect_target,
     qs_quick_code_decode, qs_quick_code_encode, qs_receiver_force_disconnect,
-    qs_receiver_get_cert_sha256, qs_receiver_poll_audio_frame, qs_receiver_poll_event,
-    qs_receiver_poll_video_frame, qs_receiver_preempt_active, qs_receiver_request_keyframe,
-    qs_receiver_set_external_busy, qs_receiver_set_supported_codecs, qs_receiver_start,
-    qs_receiver_stop, qs_receiver_update_policy, qs_sender_connect, qs_sender_connect_ex,
-    qs_sender_disconnect, qs_sender_drop_abruptly, qs_sender_get_session_credentials,
-    qs_sender_ping, qs_sender_poll_event, qs_sender_resume, qs_sender_send_audio,
-    qs_sender_send_video, qs_sender_set_audio, qs_sender_switch_mode, qs_verify_pin_hmac,
-    QsAssembleResult, QsByteBuffer, QsConnectResult, QsMediaFrame, QsPacketBatch,
-    QsSenderConnectParams, QS_ERR_BUSY_LOCKED, QS_ERR_CHECKSUM_MISMATCH, QS_ERR_CLOSED,
-    QS_ERR_INVALID_INPUT, QS_ERR_INVALID_PIN, QS_ERR_NULL_ARG, QS_ERR_PIN_REQUIRED,
-    QS_ERR_TLS_UNTRUSTED, QS_OK, QS_PREEMPT_FIRST_LOCKED, QS_PREEMPT_LAST_WINS, QS_TRANSPORT_UDP,
+    qs_receiver_get_cert_sha256, qs_receiver_get_stats_json, qs_receiver_poll_audio_frame,
+    qs_receiver_poll_event, qs_receiver_poll_video_frame, qs_receiver_preempt_active,
+    qs_receiver_request_keyframe, qs_receiver_set_external_busy, qs_receiver_set_supported_codecs,
+    qs_receiver_start, qs_receiver_stop, qs_receiver_update_policy, qs_sender_connect,
+    qs_sender_connect_ex, qs_sender_disconnect, qs_sender_drop_abruptly,
+    qs_sender_get_session_credentials, qs_sender_ping, qs_sender_poll_event, qs_sender_resume,
+    qs_sender_send_audio, qs_sender_send_video, qs_sender_send_video_with_encoder,
+    qs_sender_set_audio, qs_sender_switch_mode, qs_verify_pin_hmac, QsAssembleResult, QsByteBuffer,
+    QsConnectResult, QsMediaFrame, QsPacketBatch, QsSenderConnectParams, QS_ERR_BUSY_LOCKED,
+    QS_ERR_CHECKSUM_MISMATCH, QS_ERR_CLOSED, QS_ERR_INVALID_INPUT, QS_ERR_INVALID_PIN,
+    QS_ERR_NULL_ARG, QS_ERR_PIN_REQUIRED, QS_ERR_TLS_UNTRUSTED, QS_OK, QS_PREEMPT_FIRST_LOCKED,
+    QS_PREEMPT_LAST_WINS, QS_TRANSPORT_UDP,
 };
 
 #[test]
@@ -314,7 +315,18 @@ fn ffi_loopback_receiver_and_sender_stream_ping_and_resume() {
 
     let video2 = vec![0x77u8; 1500];
     assert_eq!(
-        unsafe { qs_sender_send_video(resumed, 2, 26, 1, 0, video2.as_ptr(), video2.len()) },
+        unsafe {
+            qs_sender_send_video_with_encoder(
+                resumed,
+                2,
+                26,
+                1,
+                0,
+                2,
+                video2.as_ptr(),
+                video2.len(),
+            )
+        },
         QS_OK
     );
     let mut vframe2 = QsMediaFrame::default();
@@ -323,6 +335,16 @@ fn ffi_loopback_receiver_and_sender_stream_ping_and_resume() {
         1
     );
     assert_eq!(vframe2.frame_id, 2);
+    let mut stats = [0 as c_char; 4096];
+    assert_eq!(
+        unsafe { qs_receiver_get_stats_json(receiver, stats.as_mut_ptr(), stats.len()) },
+        1
+    );
+    let json = unsafe { CStr::from_ptr(stats.as_ptr()) }.to_bytes();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(json).unwrap()["encoder"],
+        "software"
+    );
     assert_eq!(
         unsafe { std::slice::from_raw_parts(vframe2.data, vframe2.data_len) },
         video2.as_slice()

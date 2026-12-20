@@ -8,17 +8,19 @@ DIST_DIR="$ROOT_DIR/dist"
 BUMP_SCRIPT="$ROOT_DIR/scripts/bump-version.sh"
 
 SKIP_TESTS=0
+ARCH=x64
 
 usage() {
   cat <<EOF
 Usage: $0 [options]
 
-Builds and packages QuickScreen for Windows x64 (Portable ZIP + NSIS Setup.exe)
+Builds and packages QuickScreen for Windows x64 or ARM64 (Portable ZIP + NSIS Setup.exe)
 using 100% native MyGo UI + Rust native module (Qsengine.dll) with zero WebView2 dependency.
 
 Each build increments VERSION once (PATCH+1, rollover after 99).
 
 Options:
+  --arch x64|arm64    Target architecture (ARM64 cross-build needs LLVM-MinGW on PATH)
   --skip-tests        Skip cargo test, mygo native check, mygo vet, and go test
   -h, --help          Show this help
 EOF
@@ -26,6 +28,11 @@ EOF
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --arch)
+      ARCH="${2:-}"
+      case "$ARCH" in x64|arm64) ;; *) echo "Expected --arch x64 or arm64" >&2; exit 2;; esac
+      shift 2
+      ;;
     --skip-tests)
       SKIP_TESTS=1
       shift
@@ -71,8 +78,19 @@ require_cmd() {
 require_cmd go
 require_cmd cargo
 require_cmd rustc
-require_cmd x86_64-w64-mingw32-gcc
-require_cmd x86_64-w64-mingw32-objdump
+if [[ "$ARCH" == arm64 ]]; then
+  GO_ARCH=arm64
+  require_cmd aarch64-w64-mingw32-clang
+  require_cmd aarch64-w64-mingw32-ar
+  require_cmd llvm-readobj
+  export CC_aarch64_pc_windows_gnullvm=aarch64-w64-mingw32-clang
+  export AR_aarch64_pc_windows_gnullvm=aarch64-w64-mingw32-ar
+  export CARGO_TARGET_AARCH64_PC_WINDOWS_GNULLVM_LINKER=aarch64-w64-mingw32-clang
+else
+  GO_ARCH=amd64
+  require_cmd x86_64-w64-mingw32-gcc
+  require_cmd x86_64-w64-mingw32-objdump
+fi
 require_cmd makensis
 require_cmd zip
 require_cmd sips
@@ -109,13 +127,13 @@ fi
 # 3. Cross-Compile Native Windows x64 App (QuickScreen.exe + Qsengine.dll)
 # ---------------------------------------------------------------------------
 MYGO_OUT="$WORK_DIR/mygo-out"
-log "Building native MyGo Windows x64 application via go tool mygo build"
+log "Building native MyGo Windows $ARCH application via go tool mygo build"
 (
   cd "$WIN_DIR"
-  go tool mygo build -platform windows/amd64 -skip-installer -o "$MYGO_OUT"
+  go tool mygo build -platform "windows/$GO_ARCH" -skip-installer -o "$MYGO_OUT"
 )
 
-WIN_OUT="$MYGO_OUT/windows-amd64"
+WIN_OUT="$MYGO_OUT/windows-$GO_ARCH"
 EXE_PATH="$WIN_OUT/QuickScreen.exe"
 DLL_PATH="$WIN_OUT/Qsengine.dll"
 
@@ -130,7 +148,7 @@ fi
 # ---------------------------------------------------------------------------
 # 4. Inspect PE DLL Imports & Stage Portable / Installer Payload
 # ---------------------------------------------------------------------------
-STAGE_DIR="$WORK_DIR/QuickScreen-Windows-${BUILD_VERSION}-x64"
+STAGE_DIR="$WORK_DIR/QuickScreen-Windows-${BUILD_VERSION}-$ARCH"
 mkdir -p "$STAGE_DIR/vdd"
 
 cp "$EXE_PATH" "$STAGE_DIR/QuickScreen.exe"
@@ -191,12 +209,29 @@ find_mingw_dll() {
   return 1
 }
 
-IMPORTED_DLLS="$(
-  {
-    x86_64-w64-mingw32-objdump -p "$STAGE_DIR/QuickScreen.exe"
-    x86_64-w64-mingw32-objdump -p "$STAGE_DIR/Qsengine.dll"
-  } | awk '/DLL Name:/ { print $3 }' | sort -u
-)"
+python3 - "$ARCH" "$STAGE_DIR/QuickScreen.exe" "$STAGE_DIR/Qsengine.dll" <<'PYARCH'
+import struct, sys
+for path in sys.argv[2:]:
+    with open(path, 'rb') as f:
+        f.seek(60)
+        f.seek(struct.unpack('<I', f.read(4))[0])
+        sig, machine = struct.unpack('<4sH', f.read(6))
+        if sig != b'PE\0\0' or machine != {'x64': 0x8664, 'arm64': 0xaa64}[sys.argv[1]]:
+            sys.exit('Wrong PE architecture: ' + path)
+PYARCH
+
+if [[ "$ARCH" == arm64 ]]; then
+  IMPORTED_DLLS="$(llvm-readobj --coff-imports "$STAGE_DIR/QuickScreen.exe" "$STAGE_DIR/Qsengine.dll" |
+    awk '/^  Name:/ { print $2 }' | sort -u)"
+else
+  IMPORTED_DLLS="$(
+    {
+      x86_64-w64-mingw32-objdump -p "$STAGE_DIR/QuickScreen.exe"
+      x86_64-w64-mingw32-objdump -p "$STAGE_DIR/Qsengine.dll"
+    } | awk '/DLL Name:/ { print $3 }' | sort -u
+  )"
+fi
+[[ -n "$IMPORTED_DLLS" ]] || fail "No PE import table found"
 
 while IFS= read -r dll; do
   [[ -z "$dll" ]] && continue
@@ -211,6 +246,7 @@ while IFS= read -r dll; do
     echo "  [OK] Native Rust engine DLL bundled: $dll"
     continue
   fi
+  [[ "$ARCH" == x64 ]] || fail "Unbundled ARM64 dependency: $dll"
   mingw_dll_path="$(find_mingw_dll "$dll")" || fail "Unbundled non-system DLL dependency required: $dll"
   cp "$mingw_dll_path" "$STAGE_DIR/$dll"
   echo "  [BUNDLED] MinGW runtime DLL: $dll <- $mingw_dll_path"
@@ -236,9 +272,9 @@ PY
 
 mkdir -p "$DIST_DIR"
 
-ZIP_NAME="QuickScreen-Windows-${BUILD_VERSION}-x64-Portable.zip"
+ZIP_NAME="QuickScreen-Windows-${BUILD_VERSION}-$ARCH-Portable.zip"
 ZIP_PATH="$DIST_DIR/$ZIP_NAME"
-SETUP_NAME="QuickScreen-Windows-${BUILD_VERSION}-x64-Setup.exe"
+SETUP_NAME="QuickScreen-Windows-${BUILD_VERSION}-$ARCH-Setup.exe"
 SETUP_PATH="$DIST_DIR/$SETUP_NAME"
 
 rm -f "$ZIP_PATH" "${ZIP_PATH}.sha256" "$SETUP_PATH" "${SETUP_PATH}.sha256"
@@ -246,13 +282,14 @@ rm -f "$ZIP_PATH" "${ZIP_PATH}.sha256" "$SETUP_PATH" "${SETUP_PATH}.sha256"
 log "Creating Portable ZIP: $ZIP_NAME"
 (
   cd "$WORK_DIR"
-  zip -r -9 "$ZIP_PATH" "QuickScreen-Windows-${BUILD_VERSION}-x64" >/dev/null
+  zip -r -9 "$ZIP_PATH" "QuickScreen-Windows-${BUILD_VERSION}-$ARCH" >/dev/null
 )
 
 log "Creating NSIS Setup installer: $SETUP_NAME"
 python3 "$ROOT_DIR/scripts/nsis-cleanup.py" "$STAGE_DIR" "$WORK_DIR/cleanup.nsh"
 makensis \
   -DPAYLOAD_CLEANUP="$WORK_DIR/cleanup.nsh" \
+  -DAPP_ARCH="$ARCH" \
   -DAPP_VERSION="$BUILD_VERSION" \
   -DSTAGE_DIR="$STAGE_DIR" \
   -DOUT_FILE="$SETUP_PATH" \

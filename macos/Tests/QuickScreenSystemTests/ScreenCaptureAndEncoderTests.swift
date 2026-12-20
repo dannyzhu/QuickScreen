@@ -53,6 +53,54 @@ final class ScreenCaptureAndEncoderTests: XCTestCase {
         return buffer
     }
 
+    func testNV12ScalerPreservesLumaAt1080p() throws {
+        let src = try makeTestNV12PixelBuffer(width: 3840, height: 2160, lumaFill: 100)
+        let scaler = try NV12Scaler(width: 1920, height: 1080)
+        let dst = try XCTUnwrap(scaler.scale(src))
+        XCTAssertEqual(CVPixelBufferGetWidth(dst), 1920)
+        XCTAssertEqual(CVPixelBufferGetHeight(dst), 1080)
+        CVPixelBufferLockBaseAddress(dst, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(dst, .readOnly) }
+        let plane = try XCTUnwrap(CVPixelBufferGetBaseAddressOfPlane(dst, 0))
+        XCTAssertEqual(plane.load(as: UInt8.self), 100, accuracy: 1)
+    }
+
+    func testDeadlineKeepsPhaseButNeverBurstsAfterStall() {
+        let start: UInt64 = 1_000_000_000
+        XCTAssertEqual(CaptureEncoder.nextDeadline(now: start + 2_000_000, previous: start, fps: 20),
+                       start + 50_000_000)
+        XCTAssertEqual(CaptureEncoder.nextDeadline(now: start + 80_000_000, previous: start, fps: 20),
+                       start + 130_000_000)
+    }
+
+    func testCapturePipelineKeepsFinalPictureAndTimesSoftware() throws {
+        let collected = FrameCollector()
+        let encoder = try CaptureEncoder(width: 640, height: 360, fps: 60, codec: .h264,
+                                         bitrateKbps: 4000, quality: 0.7, onFrame: collected.append,
+                                         automatic: { false }, allowHardware: false)
+        let src = try makeTestNV12PixelBuffer(width: 640, height: 360, lumaFill: 100)
+        for i: UInt32 in 0..<50 {
+            encoder.submit(pixelBuffer: src, ptsMs: i * 16, captureStartNs: DispatchTime.now().uptimeNanoseconds)
+        }
+        for _ in 0..<100 {
+            if collected.allFrames.last?.ptsMs == 784 { break }
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        XCTAssertEqual(collected.allFrames.last?.ptsMs, 784, "a static final picture must arrive before teardown")
+        encoder.invalidate()
+        let frame = try XCTUnwrap(collected.allFrames.last)
+        XCTAssertEqual(frame.ptsMs, 784)
+        XCTAssertEqual(frame.encoder, .software)
+        XCTAssertEqual(frame.timing.fps, 30)
+        XCTAssertEqual(frame.timing.targetKbps, 4000)
+        XCTAssertEqual(frame.timing.gopFrames, 60)
+        XCTAssertEqual(frame.timing.controlsRequested & 47, 47)
+        XCTAssertEqual(frame.timing.controlsVerified & ~frame.timing.controlsRequested, 0)
+        XCTAssertGreaterThan(frame.timing.encodeUs, 0)
+        XCTAssertGreaterThan(frame.timing.pipelineSkips, 0)
+        XCTAssertLessThan(collected.allFrames.count, 50)
+    }
+
     func testVideoToolboxEncoderH264ProducesAnnexBAndHonorsForceKeyFrame() throws {
         let collector = FrameCollector()
 
@@ -78,6 +126,7 @@ final class ScreenCaptureAndEncoderTests: XCTestCase {
         encoder.invalidate()
 
         let frames = collector.allFrames
+        XCTAssertTrue(frames.allSatisfy { $0.encoder != .unknown && $0.encoder == frames.first?.encoder })
         // Expect: [CSD0, IDR0, P1, CSD2, IDR2]
         XCTAssertEqual(frames.count, 5)
         XCTAssertTrue(frames[0].isCodecConfig, "CSD must precede first IDR")
@@ -120,6 +169,7 @@ final class ScreenCaptureAndEncoderTests: XCTestCase {
         encoder.invalidate()
 
         let frames = collector.allFrames
+        XCTAssertTrue(frames.allSatisfy { $0.encoder != .unknown && $0.encoder == frames.first?.encoder })
         XCTAssertEqual(frames.count, 2, "HEVC keyframe must emit separate CSD (VPS/SPS/PPS) followed by IDR")
         XCTAssertEqual(frames[0].codec, .h265)
         XCTAssertTrue(frames[0].isCodecConfig)

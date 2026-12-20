@@ -121,6 +121,7 @@ public final class CastController {
     public static let windowClosedErrorMessage = "所共享的应用窗口已关闭，投屏已自动结束"
     public static let hostTerminatedErrorMessage = "电视端已结束本次投屏"
 
+    @ObservationIgnored public var onConnected: ((DiscoveredDevice) -> Void)?
     public private(set) var state: CastSessionState = .idle
     public private(set) var lastError: String?
     public private(set) var telemetry: TelemetrySnapshot = TelemetrySnapshot()
@@ -219,6 +220,7 @@ public final class CastController {
                 screenCapturer.requestKeyFrame()
             }
         )
+        screenCapturer.bindSendQueue(sendQueue)
         refreshPhysicalDisplays()
     }
 
@@ -399,10 +401,19 @@ public final class CastController {
         state = .connecting(device: device)
 
         let dims = desiredResolution(for: plan, targetDevice: device)
+        var codecs = device.preferredCodecs(forWidth: dims.width, height: dims.height)
+        let fallback = device.preferredCodecs(forWidth: dims.width, height: dims.height, hardwareHEVC: false)
+        if codecs != fallback {
+            let hardware = await Task.detached(priority: .userInitiated) { [screenCapturer] in
+                screenCapturer.supportsHardwareHEVC(width: dims.width, height: dims.height, fps: dims.fps)
+            }.value
+            guard connectOperationID == opID else { return }
+            if !hardware { codecs = fallback }
+        }
         let request = CastHandshakeRequest(
             clientID: clientID,
             clientName: clientName,
-            supportedCodecs: device.preferredCodecs(forWidth: dims.width, height: dims.height),
+            supportedCodecs: codecs,
             desiredMode: plan.mode,
             width: dims.width,
             height: dims.height,
@@ -1360,6 +1371,7 @@ public final class CastController {
         }
 
         state = .streaming(session: session)
+        onConnected?(session.device)
     }
 
     private func configureAudioForActiveSession(

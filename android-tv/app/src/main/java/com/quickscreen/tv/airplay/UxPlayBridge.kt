@@ -4,6 +4,8 @@ import android.media.MediaFormat
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.util.Log
+import com.quickscreen.tv.service.TvServicePublisher
+import com.quickscreen.tv.service.DiscoveryEndpoint
 import com.quickscreen.tv.coordinator.CastSessionCoordinator
 import com.quickscreen.tv.coordinator.CastState
 import com.quickscreen.tv.coordinator.SessionAdmission
@@ -109,7 +111,7 @@ class UxPlayBridge(
     private val coordinator: CastSessionCoordinator,
     private val videoDecoder: LowLatencySurfaceDecoder,
     private val audioSink: LowLatencyAudioSink,
-    private val nsdManager: NsdManager?,
+    private val nsdManager: TvServicePublisher?,
     private val onHlsUrlRequested: (url: String, startPositionSec: Double) -> Unit,
     private val onAvailabilityChanged: (AirPlayAvailability) -> Unit = {},
 ) {
@@ -123,6 +125,9 @@ class UxPlayBridge(
     private val raopAudioDecoder = RaopAudioDecoder(audioSink)
     private val mdnsRetries = mutableMapOf<String, Runnable>()
     private val mdnsHandler by lazy { android.os.Handler(android.os.Looper.getMainLooper()) }
+    private data class Advertisement(val name: String, val port: Int, val txt: ByteArray?)
+    private val advertisements = mutableMapOf<String, Advertisement>()
+    private val publishedNames = mutableMapOf<String, String>()
     private val registeredListeners = mutableMapOf<String, NsdManager.RegistrationListener>()
 
     @Volatile
@@ -277,6 +282,7 @@ class UxPlayBridge(
         isPlaying: Boolean,
         isReady: Boolean,
         isBuffering: Boolean,
+        speed: Float,
         positionMs: Long,
         durationMs: Long,
     ) {
@@ -286,6 +292,7 @@ class UxPlayBridge(
             isPlaying = isPlaying,
             isReady = isReady,
             isBuffering = isBuffering,
+            speed = speed,
             positionSec = (positionMs.coerceAtLeast(0L)) / 1_000.0,
             durationSec = (durationMs.coerceAtLeast(0L)) / 1_000.0,
         )
@@ -341,7 +348,24 @@ class UxPlayBridge(
         port: Int,
         txtWire: ByteArray?,
     ): Boolean {
-        return publishMdns(serviceType, instanceName, port, txtWire, 0)
+        return synchronized(mdnsLock) {
+            val ad = Advertisement(instanceName, port, txtWire?.copyOf())
+            advertisements[serviceType] = ad
+            publishMdns(serviceType, ad.name, ad.port, ad.txt, 0)
+        }
+    }
+
+    internal fun publishedEndpoint(type: String): DiscoveryEndpoint? = synchronized(mdnsLock) {
+        val name = publishedNames[type] ?: return@synchronized null
+        advertisements[type]?.let { DiscoveryEndpoint(name, it.port) }
+    }
+
+    // Replay the exact native TXT, including the receiver identity, without touching RTSP.
+    internal fun refreshAdvertisement(type: String) {
+        synchronized(mdnsLock) {
+            val ad = advertisements[type] ?: return
+            publishMdns(type, ad.name, ad.port, ad.txt, 0)
+        }
     }
 
     private fun publishMdns(
@@ -383,41 +407,32 @@ class UxPlayBridge(
                 }
             }
 
-            override fun onServiceRegistered(serviceInfo: NsdServiceInfo) {
-                if (!current()) return
-                Log.i(TAG, "AirPlay mDNS published: ${serviceInfo.serviceType} -> '${serviceInfo.serviceName}':$port")
-                updateAvailability { cur ->
-                    when {
-                        serviceType.contains("_airplay") -> cur.copy(airplayMdnsPublished = true)
-                        serviceType.contains("_raop") -> cur.copy(raopMdnsPublished = true)
-                        else -> cur
+            private fun published(name: String?) {
+                synchronized(mdnsLock) {
+                    if (!current()) return
+                    if (name == null) publishedNames.remove(serviceType) else publishedNames[serviceType] = name
+                    updateAvailability { cur ->
+                        when {
+                            serviceType.contains("_airplay") -> cur.copy(airplayMdnsPublished = name != null)
+                            serviceType.contains("_raop") -> cur.copy(raopMdnsPublished = name != null)
+                            else -> cur
+                        }
                     }
                 }
+            }
+
+            override fun onServiceRegistered(serviceInfo: NsdServiceInfo) {
+                published(serviceInfo.serviceName)
+                Log.i(TAG, "AirPlay mDNS published: $serviceType")
             }
 
             override fun onRegistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
-                if (!current()) return
+                published(null)
                 retry()
                 Log.w(TAG, "AirPlay mDNS registration failed for $serviceType: err=$errorCode")
-                updateAvailability { cur ->
-                    when {
-                        serviceType.contains("_airplay") -> cur.copy(airplayMdnsPublished = false)
-                        serviceType.contains("_raop") -> cur.copy(raopMdnsPublished = false)
-                        else -> cur
-                    }
-                }
             }
 
-            override fun onServiceUnregistered(serviceInfo: NsdServiceInfo) {
-                if (!current()) return
-                updateAvailability { cur ->
-                    when {
-                        serviceType.contains("_airplay") -> cur.copy(airplayMdnsPublished = false)
-                        serviceType.contains("_raop") -> cur.copy(raopMdnsPublished = false)
-                        else -> cur
-                    }
-                }
-            }
+            override fun onServiceUnregistered(serviceInfo: NsdServiceInfo) = published(null)
 
             override fun onUnregistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) = Unit
         }
@@ -426,7 +441,7 @@ class UxPlayBridge(
             registeredListeners[serviceType] = listener
         }
         return runCatching {
-            mgr.registerService(info, NsdManager.PROTOCOL_DNS_SD, listener)
+            mgr.registerService(info, listener)
             true
         }.getOrElse { e ->
             Log.w(TAG, "NsdManager.registerService($serviceType) threw: ${e.message}")
@@ -437,11 +452,15 @@ class UxPlayBridge(
 
     @Suppress("unused")
     fun onNativeUnregisterMdns(serviceType: String) {
-        unregisterMdnsType(serviceType)
+        synchronized(mdnsLock) {
+            advertisements.remove(serviceType)
+            unregisterMdnsType(serviceType)
+        }
     }
 
     private fun unregisterMdnsType(serviceType: String) {
         val listener = synchronized(mdnsLock) {
+            publishedNames.remove(serviceType)
             mdnsRetries.remove(serviceType)?.let { mdnsHandler.removeCallbacks(it) }
             registeredListeners.remove(serviceType)
         } ?: return
@@ -458,6 +477,8 @@ class UxPlayBridge(
     private fun unregisterAllMdns() {
         val listeners = synchronized(mdnsLock) {
             val copy = registeredListeners.values.toList()
+            advertisements.clear()
+            publishedNames.clear()
             registeredListeners.clear()
             mdnsRetries.values.forEach { mdnsHandler.removeCallbacks(it) }
             mdnsRetries.clear()
@@ -760,6 +781,7 @@ class UxPlayBridge(
         isPlaying: Boolean,
         isReady: Boolean,
         isBuffering: Boolean,
+        speed: Float,
         positionSec: Double,
         durationSec: Double,
     )

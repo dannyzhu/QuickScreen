@@ -2,6 +2,8 @@ use std::fmt;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+pub use quickscreen_core::media::EncoderKind;
+pub use quickscreen_core::performance::FrameTiming;
 use thiserror::Error;
 
 use crate::models::{
@@ -23,6 +25,9 @@ pub struct EncodedVideoFrame {
     pub pts_ms: u32,
     pub is_keyframe: bool,
     pub is_codec_config: bool,
+    pub encoder: EncoderKind,
+    pub timing: FrameTiming,
+    pub encoded_at: Option<std::time::Instant>,
     pub codec: VideoCodec,
     pub annex_b_data: Vec<u8>,
 }
@@ -49,6 +54,7 @@ pub enum CaptureTarget {
     Display {
         id: u32,
         preserves_aspect_ratio: bool,
+        require_secondary: bool,
     },
     Window {
         id: u64,
@@ -62,9 +68,11 @@ impl fmt::Debug for CaptureTarget {
             Self::Display {
                 id,
                 preserves_aspect_ratio,
+                require_secondary,
             } => f
                 .debug_struct("Display")
                 .field("id", id)
+                .field("require_secondary", require_secondary)
                 .field("preserves_aspect_ratio", preserves_aspect_ratio)
                 .finish(),
             Self::Window { id, .. } => f.debug_struct("Window").field("id", id).finish(),
@@ -74,7 +82,7 @@ impl fmt::Debug for CaptureTarget {
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum VirtualDisplayError {
-    #[error("未安装虚拟副屏驱动（IddCx），请点击一键安装虚拟副屏驱动，或切换至「镜像屏幕」/「共享应用窗口」模式。")]
+    #[error("虚拟副屏驱动尚未就绪，请点击「安装或修复虚拟副屏驱动」，或切换至镜像或窗口共享。")]
     DriverNotInstalled,
     #[error("虚拟副屏驱动错误：{0}")]
     DriverError(String),
@@ -154,6 +162,16 @@ pub trait VirtualDisplayBackend: Send + Sync {
 
 #[async_trait]
 pub trait ScreenCaptureBackend: Send + Sync {
+    /// Permit the software encoder to lower the stream size under sustained load.
+    fn set_fixed_fps(&self, _fps: u32) {}
+    fn set_auto_reduce_resolution(&self, _enabled: bool) {}
+
+    fn bind_send_queue(&self, _queue: std::sync::Weak<crate::send_queue::MediaSendQueue>) {}
+
+    fn supports_hardware_hevc(&self, _width: u32, _height: u32, _fps: u32) -> bool {
+        true
+    }
+
     async fn start_capture(
         &self,
         target: CaptureTarget,

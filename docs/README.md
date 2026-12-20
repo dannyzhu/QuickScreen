@@ -8,6 +8,7 @@ QuickScreen 是一款面向 **Android 电视 / 电视盒子、macOS、Windows �
 
 | 文档 | 内容说明 |
 | :--- | :--- |
+| [电视发现恢复与视频直投](./tv-discovery-and-video.md) | 组播健康检查、外部验收、4K 选轨和调试栏说明 |
 | **[PRD.md](./PRD.md)** | **正式中文产品需求文档（PRD v1.2）**：整合全部产品背景、北极星 SLA、用户旅程、四端架构、全量编号功能需求（`FR-TV/WEB/MAC/WIN/IOS`）与验收标准、12 类异常边界矩阵、非功能性需求与 Phase 1/2 交付状态 |
 | [01-product-and-ux-spec.md](./01-product-and-ux-spec.md) | 全端产品功能规范、Android TV 三套待机布局与品牌定制（含 Logo 与公司名尺寸实时缩放）、手机扫码 Web 配置页、macOS/Windows 主窗口与菜单栏交互、iOS AirPlay 使用流程 |
 | [02-system-architecture.md](./02-system-architecture.md) | 三端分层系统架构、Rust `quickscreen-core` 跨平台核心与 UniFFI 边界、Android TV 双引擎共享硬解渲染管线、macOS 零驱动虚拟副屏与音频截获、Windows `WGC + IddCx + WASAPI` 架构 |

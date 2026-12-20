@@ -133,13 +133,23 @@ data class WallpaperItem(
     @SerialName("id") val id: String,
     @SerialName("file") val file: String,
     @SerialName("label") val label: String = "",
+    @SerialName("hdr_headroom") val hdrHeadroom: Float = 1f,
 )
+
+// Only generated HEIC renditions have companions. Never derive paths from uploaded names.
+fun wallpaperCompanions(name: String): List<String> {
+    if (!Regex("""wp-[0-9a-f]{10}\.(hdr|heic)\.jpg""").matches(name)) return emptyList()
+    val id = name.substringBefore('.')
+    return if (name.endsWith(".hdr.jpg")) listOf("$id.heic", "$id.gain") else listOf("$id.heic")
+}
 
 @Serializable
 data class WallpapersConfig(
     @SerialName("fit_mode") val fitMode: String = "cover",
     @SerialName("interval_sec") val intervalSec: Int = ConfigBounds.INTERVAL_DEFAULT,
     @SerialName("dynamic_motion") val dynamicMotion: Boolean = true,
+    @SerialName("hdr_enabled") val hdrEnabled: Boolean = true,
+    @SerialName("uhd_decode") val uhdDecode: Boolean = true,
     @SerialName("items") val items: List<WallpaperItem> = listOf(
         WallpaperItem(
             id = "wp-default-1",

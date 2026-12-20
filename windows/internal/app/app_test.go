@@ -84,6 +84,32 @@ func (b *fakeBackend) SelectShareableWindow(windowID uint64, done func(Snapshot)
 		done(b.snap)
 	}
 }
+func (b *fakeBackend) SetFixedFPS(fps uint32) { b.snap.FixedFPS = fps }
+
+func TestSoftwareRateSelection(t *testing.T) {
+	snap := sampleSnapshot()
+	be := &fakeBackend{snap: snap}
+	a := New(snap, be, &fakeHost{})
+	tt := ui.NewTesterWith(a.View, 912, 900, ui.TesterOptions{})
+	tt.Frame()
+	for _, opt := range []struct {
+		label string
+		fps   uint32
+	}{{"20 fps", 20}, {"24 fps", 24}, {"15 fps", 15}, {"30 fps", 30}, {"自动", 0}} {
+		if err := tt.Click(opt.label); err != nil {
+			t.Fatal(err)
+		}
+		tt.Frame()
+		if be.snap.FixedFPS != opt.fps || a.Snap.FixedFPS != opt.fps {
+			t.Fatalf("%s not applied", opt.label)
+		}
+	}
+}
+
+func (b *fakeBackend) SetAutoReduceResolution(on bool) {
+	b.snap.AutoReduceResolution = on
+	b.calls = append(b.calls, "auto_reduce")
+}
 func (b *fakeBackend) SetTrayOnlyMode(on bool) { b.calls = append(b.calls, "tray_only") }
 func (b *fakeBackend) InstallVddDriver(done func(Snapshot)) {
 	b.calls = append(b.calls, "install_vdd")
@@ -269,7 +295,11 @@ func TestAppInteractionsAndCancelSafety(t *testing.T) {
 	// 4. Applying snapshot with TrayOnlyMode=true notifies host SetSkipTaskbar
 	next := snap
 	next.TrayOnlyMode = true
+	next.AutoReduceResolution = true
 	a.ApplySnapshot(next)
+	if !a.autoReduceCheckbox {
+		t.Fatal("expected saved resolution preference to be applied")
+	}
 	if !host.skipTaskbar {
 		t.Fatal("expected Host.SetSkipTaskbar(true) when TrayOnlyMode turns on")
 	}
@@ -292,6 +322,44 @@ func saveSnap(t *testing.T, tt *ui.Tester, name string) {
 	defer f.Close()
 	if err := png.Encode(f, tt.Image()); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestSoftwareResolutionControlWhileStreaming(t *testing.T) {
+	const label = "4K 软编时自动调整分辨率"
+	for _, mode := range []string{"extend", "mirror", "app_window"} {
+		t.Run(mode, func(t *testing.T) {
+			snap := sampleSnapshot()
+			snap.SelectedMode = mode
+			snap.SelectedPreset = "4k60"
+			snap.MirrorResolutionPreset = "4k"
+			snap.WindowResolutionPreset = "4k"
+			snap.VddStatus = VddStatus{Kind: "vmware_tools"}
+			snap.SessionState = SessionState{Kind: "streaming", Session: &ActiveCastSession{
+				Device: snap.Devices[0], Codec: "h264", Mode: mode, Width: 3840, Height: 2160, FPS: 30,
+			}}
+			be := &fakeBackend{snap: snap}
+			a := New(snap, be, &fakeHost{})
+			tt := ui.NewTesterWith(a.View, 912, 900, ui.TesterOptions{})
+			tt.Frame()
+			for _, want := range []bool{true, false} {
+				if err := tt.Click(label); err != nil {
+					t.Fatal(err)
+				}
+				tt.Frame()
+				if be.snap.AutoReduceResolution != want || a.Snap.AutoReduceResolution != want {
+					t.Fatalf("toggle did not apply, want %v, calls %v", want, be.calls)
+				}
+			}
+			snap.SelectedPreset = "1080p60"
+			snap.MirrorResolutionPreset = "1080p"
+			snap.WindowResolutionPreset = "1080p"
+			a.ApplySnapshot(snap)
+			tt.Frame()
+			if tt.HasText(label) {
+				t.Fatal("4K setting visible for 1080p")
+			}
+		})
 	}
 }
 
@@ -366,4 +434,38 @@ func TestSnapshots(t *testing.T) {
 	}, 336, 460, ui.TesterOptions{Dark: false})
 	ttTray.SetScale(1)
 	saveSnap(t, ttTray, "tray-flyout")
+}
+
+func TestVMwareExtendDoesNotLaunchInstaller(t *testing.T) {
+	snap := sampleSnapshot()
+	snap.VddStatus = VddStatus{Kind: "vmware_tools"}
+	be := &fakeBackend{snap: snap}
+	a := New(snap, be, &fakeHost{})
+	a.TriggerPrimaryAction()
+	if len(be.calls) != 1 || be.calls[0] != "connect:tv-4k" {
+		t.Fatalf("expected VMware extension without driver install, got %v", be.calls)
+	}
+}
+
+func TestPerformanceOptIn(t *testing.T) {
+	t.Setenv("LOCALAPPDATA", t.TempDir())
+	if performanceEnabled() {
+		t.Fatal("expected opt-in")
+	}
+	if err := setPerformanceEnabled(true); err != nil {
+		t.Fatal(err)
+	}
+	if !New(Snapshot{}, nil, nil).performanceCheckbox {
+		t.Fatal("setting lost on restart")
+	}
+	if err := setPerformanceEnabled(false); err != nil {
+		t.Fatal(err)
+	}
+	if performanceEnabled() {
+		t.Fatal("logging still enabled")
+	}
+	t.Setenv("LOCALAPPDATA", "")
+	if setPerformanceEnabled(true) == nil {
+		t.Fatal("missing base directory")
+	}
 }

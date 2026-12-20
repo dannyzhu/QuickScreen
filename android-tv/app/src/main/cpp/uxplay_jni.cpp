@@ -64,6 +64,7 @@ private:
 };
 
 struct HlsPlaybackSnapshot {
+    float speed = 1.0f;
     bool playWhenReady = true;
     bool isPlaying = false;
     bool isReady = false;
@@ -650,6 +651,7 @@ void cbOnVideoPlay(void * /*cls*/, const char *location, const float startPositi
     }
     {
         std::lock_guard<std::mutex> lock(g_ctx.hlsMutex);
+        g_ctx.hlsPlayback.speed = 1.0f;
         g_ctx.hlsPlayback.playWhenReady = true;
         g_ctx.hlsPlayback.isPlaying = false;
         g_ctx.hlsPlayback.isReady = false;
@@ -730,7 +732,7 @@ void cbOnVideoAcquirePlaybackInfo(void * /*cls*/, playback_info_t *info) {
     info->position = snap.positionSec;
     info->seek_start = 0.0;
     info->seek_duration = snap.durationSec;
-    info->rate = effectiveActiveRate ? 1.0f : 0.0f;
+    info->rate = effectiveActiveRate ? snap.speed : 0.0f;
     info->ready_to_play = true;
     info->playback_buffer_empty = (snap.isBuffering && !snap.isReady);
     info->playback_buffer_full = (snap.isReady && !snap.isBuffering);
@@ -836,9 +838,10 @@ void cbExportDacp(void * /*cls*/, const char * /*activeRemote*/, const char * /*
 }
 
 void cbGetCustomProfile(void * /*cls*/, const char **customProfile) {
-    static const char *kAndroidTvHlsProfile = "AVC:2160,1080;HEVC:2160,2160;VP9:0,0;AV1:0,0";
+    // Pass all HLS variants to Media3. Only the player knows the physical
+    // display mode and decoder support for each profile and frame rate.
     if (customProfile) {
-        *customProfile = kAndroidTvHlsProfile;
+        *customProfile = nullptr;
     }
 }
 
@@ -1233,11 +1236,10 @@ Java_com_quickscreen_tv_airplay_UxPlayBridge_nativeSelfTestCallbacks(
 
     // Exercise auxiliary optional callbacks safely
     cbs.video_flush(cbs.cls);
-    const char *customProfile = nullptr;
+    const char *customProfile = "unset";
     cbs.get_custom_profile(cbs.cls, &customProfile);
-    if (!customProfile || std::strstr(customProfile, "VP9:0,0") == nullptr) {
-        LOGE("UxPlay nativeSelfTestCallbacks FAILED: get_custom_profile invalid (%s)",
-             customProfile ? customProfile : "null");
+    if (customProfile) {
+        LOGE("UxPlay nativeSelfTestCallbacks FAILED: unexpected HLS prefilter");
         return JNI_FALSE;
     }
 
@@ -1296,6 +1298,7 @@ Java_com_quickscreen_tv_airplay_UxPlayBridge_nativeReportHlsPlayback(
     jboolean isPlaying,
     jboolean isReady,
     jboolean isBuffering,
+    jfloat speed,
     jdouble positionSec,
     jdouble durationSec
 ) {
@@ -1304,6 +1307,7 @@ Java_com_quickscreen_tv_airplay_UxPlayBridge_nativeReportHlsPlayback(
     g_ctx.hlsPlayback.isPlaying = (isPlaying == JNI_TRUE);
     g_ctx.hlsPlayback.isReady = (isReady == JNI_TRUE);
     g_ctx.hlsPlayback.isBuffering = (isBuffering == JNI_TRUE);
+    g_ctx.hlsPlayback.speed = std::isfinite(speed) && speed > 0 ? speed : 1.0f;
     g_ctx.hlsPlayback.positionSec = std::max(0.0, static_cast<double>(positionSec));
     if (durationSec > 0.0) {
         g_ctx.hlsPlayback.durationSec = static_cast<double>(durationSec);

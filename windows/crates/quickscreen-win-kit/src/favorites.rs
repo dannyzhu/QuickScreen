@@ -56,17 +56,26 @@ struct PersistedFavoritesPayload {
     #[serde(default)]
     records: HashMap<String, FavoriteDeviceRecord>,
     #[serde(default)]
+    recent: Vec<FavoriteDeviceRecord>,
+    #[serde(default)]
     manual_ids: Vec<String>,
     #[serde(default)]
     tray_only_mode: bool,
+    #[serde(default)]
+    fixed_fps: u32,
+    #[serde(default)]
+    auto_reduce_resolution: bool,
 }
 
 #[derive(Debug, Default)]
 struct InnerState {
     favorites: HashSet<String>,
+    recent: Vec<FavoriteDeviceRecord>,
     manual_devices: HashSet<String>,
     records: HashMap<String, FavoriteDeviceRecord>,
     tray_only_mode: bool,
+    fixed_fps: u32,
+    auto_reduce_resolution: bool,
 }
 
 pub struct FavoritesStore {
@@ -143,6 +152,26 @@ impl FavoritesStore {
         self.state.lock().unwrap().manual_devices.contains(device_id)
     }
 
+    // Only successful connections, never advertisements. No automatic stars.
+    pub fn remember_connection(&self, device: &DiscoveredDevice) {
+        if device.id.trim().is_empty() || device.host.trim().is_empty() { return; }
+        let mut record = FavoriteDeviceRecord::from_device(device, now_epoch_ms());
+        record.organization_name.clear();
+        record.room_name.clear();
+        let mut state = self.state.lock().unwrap();
+        state.recent.retain(|r| r.id != device.id);
+        state.recent.insert(0, record);
+        state.recent.truncate(5);
+        Self::save(&Self::make_payload(&state), &self.storage_path);
+    }
+
+    pub fn recent_connections(&self) -> Vec<FavoriteDeviceRecord> {
+        let now = now_epoch_ms();
+        self.state.lock().unwrap().recent.iter()
+            .filter(|r| now.saturating_sub(r.last_seen_at_ms) < 7 * 86_400_000)
+            .cloned().collect()
+    }
+
     pub fn tray_only_mode(&self) -> bool {
         self.state.lock().unwrap().tray_only_mode
     }
@@ -154,6 +183,36 @@ impl FavoritesStore {
                 return;
             }
             guard.tray_only_mode = enabled;
+            Self::make_payload(&guard)
+        };
+        Self::save(&payload, &self.storage_path);
+    }
+
+    fn valid_fps(value:u32) -> u32 {
+        match value { 15 | 20 | 24 | 30 => value, _ => 0 }
+    }
+
+    pub fn fixed_fps(&self) -> u32 {
+        self.state.lock().unwrap().fixed_fps
+    }
+
+    pub fn set_fixed_fps(&self, value:u32) {
+        let mut guard = self.state.lock().unwrap();
+        guard.fixed_fps = Self::valid_fps(value);
+        Self::save(&Self::make_payload(&guard), &self.storage_path);
+    }
+
+    pub fn auto_reduce_resolution(&self) -> bool {
+        self.state.lock().unwrap().auto_reduce_resolution
+    }
+
+    pub fn set_auto_reduce_resolution(&self, enabled: bool) {
+        let payload = {
+            let mut guard = self.state.lock().unwrap();
+            if guard.auto_reduce_resolution == enabled {
+                return;
+            }
+            guard.auto_reduce_resolution = enabled;
             Self::make_payload(&guard)
         };
         Self::save(&payload, &self.storage_path);
@@ -175,7 +234,9 @@ impl FavoritesStore {
     pub fn remove_manual_device(&self, device_id: &str) {
         let payload = {
             let mut guard = self.state.lock().unwrap();
-            if !guard.manual_devices.remove(device_id) {
+            let count = guard.recent.len();
+            guard.recent.retain(|r| r.id != device_id);
+            if !guard.manual_devices.remove(device_id) && count == guard.recent.len() {
                 return;
             }
             if !guard.favorites.contains(device_id) {
@@ -232,9 +293,12 @@ impl FavoritesStore {
         manual_ids.sort();
         PersistedFavoritesPayload {
             ids,
+            recent: guard.recent.clone(),
             records: guard.records.clone(),
             manual_ids,
             tray_only_mode: guard.tray_only_mode,
+            fixed_fps: guard.fixed_fps,
+            auto_reduce_resolution: guard.auto_reduce_resolution,
         }
     }
 
@@ -246,16 +310,22 @@ impl FavoritesStore {
             return InnerState {
                 favorites: payload.ids.into_iter().collect(),
                 manual_devices: payload.manual_ids.into_iter().collect(),
+                recent: payload.recent.into_iter().take(5).collect(),
                 records: payload.records,
                 tray_only_mode: payload.tray_only_mode,
+                fixed_fps: Self::valid_fps(payload.fixed_fps),
+                auto_reduce_resolution: payload.auto_reduce_resolution,
             };
         }
         if let Ok(legacy_ids) = serde_json::from_slice::<Vec<String>>(&data) {
             return InnerState {
                 favorites: legacy_ids.into_iter().collect(),
                 manual_devices: HashSet::new(),
+                recent: Vec::new(),
                 records: HashMap::new(),
                 tray_only_mode: false,
+                fixed_fps: 0,
+                auto_reduce_resolution: false,
             };
         }
         InnerState::default()

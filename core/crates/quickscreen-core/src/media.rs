@@ -20,6 +20,36 @@ impl MediaFlags {
     pub const IS_KEYFRAME: u8 = 0x01;
     pub const END_OF_FRAME: u8 = 0x02;
     pub const CODEC_CONFIG: u8 = 0x04;
+    pub const HARDWARE_ENCODER: u8 = 0x08;
+    pub const SOFTWARE_ENCODER: u8 = 0x10;
+}
+
+/// Reported by the sender, independent of codec and receiver decoder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EncoderKind {
+    #[default]
+    Unknown,
+    Hardware,
+    Software,
+}
+
+impl EncoderKind {
+    fn flag(self) -> u8 {
+        match self {
+            Self::Hardware => MediaFlags::HARDWARE_ENCODER,
+            Self::Software => MediaFlags::SOFTWARE_ENCODER,
+            Self::Unknown => 0,
+        }
+    }
+
+    fn from_flags(flags: u8) -> Self {
+        match flags & (MediaFlags::HARDWARE_ENCODER | MediaFlags::SOFTWARE_ENCODER) {
+            MediaFlags::HARDWARE_ENCODER => Self::Hardware,
+            MediaFlags::SOFTWARE_ENCODER => Self::Software,
+            _ => Self::Unknown,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -170,7 +200,26 @@ impl MediaPacketizer {
         is_codec_config: bool,
         payload: &[u8],
     ) -> Result<Vec<Vec<u8>>, MediaError> {
-        let mut base_flags = MediaFlags::NONE;
+        self.packetize_video_with_encoder(
+            frame_id,
+            pts_ms,
+            is_keyframe,
+            is_codec_config,
+            EncoderKind::Unknown,
+            payload,
+        )
+    }
+
+    pub fn packetize_video_with_encoder(
+        &mut self,
+        frame_id: u32,
+        pts_ms: u32,
+        is_keyframe: bool,
+        is_codec_config: bool,
+        encoder: EncoderKind,
+        payload: &[u8],
+    ) -> Result<Vec<Vec<u8>>, MediaError> {
+        let mut base_flags = encoder.flag();
         if is_keyframe {
             base_flags |= MediaFlags::IS_KEYFRAME;
         }
@@ -361,6 +410,7 @@ pub struct AssembledFrame {
     pub pts_ms: u32,
     pub is_keyframe: bool,
     pub is_codec_config: bool,
+    pub encoder: EncoderKind,
     pub data: Vec<u8>,
 }
 
@@ -376,12 +426,14 @@ struct InFlightFrame {
     pts_ms: u32,
     is_keyframe: bool,
     is_codec_config: bool,
+    encoder: EncoderKind,
     frag_total: u16,
     fragments: Vec<Option<Vec<u8>>>,
     received_count: u16,
 }
 
 pub struct FrameAssembler {
+    pub(crate) reception: crate::diagnostics::Reception,
     highest_seq: Option<u16>,
     missing_seqs: HashSet<u16>,
     in_flight: BTreeMap<(u8, u32), InFlightFrame>,
@@ -396,6 +448,7 @@ impl Default for FrameAssembler {
 impl FrameAssembler {
     pub fn new() -> Self {
         Self {
+            reception: Default::default(),
             highest_seq: None,
             missing_seqs: HashSet::new(),
             in_flight: BTreeMap::new(),
@@ -421,6 +474,9 @@ impl FrameAssembler {
 
         let mut out = AssembleOutput::default();
 
+        let stats = &mut self.reception;
+        stats.packets += 1;
+        stats.bytes += raw.len() as u64;
         match self.highest_seq {
             None => {
                 self.highest_seq = Some(hdr.seq_num);
@@ -428,15 +484,34 @@ impl FrameAssembler {
             Some(prev_high) => {
                 let diff = hdr.seq_num.wrapping_sub(prev_high);
                 if diff == 0 {
-                    // Duplicate of highest packet
+                    stats.late_or_duplicate += 1;
                 } else if diff < 0x8000 {
                     // Forward advance
                     let gap = (diff - 1) as usize;
                     if gap >= RETRANSMIT_BUFFER_CAPACITY {
                         out.request_force_idr = true;
+                        stats.discontinuities += 1;
+                        stats.expired += self.missing_seqs.len() as u64;
+                        stats.incomplete_video += self
+                            .in_flight
+                            .keys()
+                            .filter(|(kind, _)| *kind == PacketType::Video as u8)
+                            .count() as u64;
                         self.missing_seqs.clear();
                         self.in_flight.clear();
-                    } else if gap > 0 {
+                    } else {
+                        // Expire gaps once they are outside the sender retransmit
+                        // ring. A jump >= the ring is a discontinuity, not an
+                        // estimate of thousands of lost packets.
+                        for n in 1..=diff {
+                            let old = prev_high
+                                .wrapping_add(n)
+                                .wrapping_sub(RETRANSMIT_BUFFER_CAPACITY as u16);
+                            if self.missing_seqs.remove(&old) {
+                                stats.expired += 1;
+                            }
+                        }
+                        stats.gaps += gap as u64;
                         for offset in 1..diff {
                             let missing = prev_high.wrapping_add(offset);
                             self.missing_seqs.insert(missing);
@@ -448,24 +523,38 @@ impl FrameAssembler {
                     self.highest_seq = Some(hdr.seq_num);
                 } else {
                     // Out-of-order or retransmitted earlier packet
-                    self.missing_seqs.remove(&hdr.seq_num);
+                    if self.missing_seqs.remove(&hdr.seq_num) {
+                        stats.recovered += 1;
+                    } else {
+                        stats.late_or_duplicate += 1;
+                    }
                 }
             }
         }
 
+        stats.pending = self.missing_seqs.len() as u64;
         let key = (hdr.pkt_type as u8, hdr.frame_id);
+        let encoder = if hdr.pkt_type == PacketType::Video {
+            EncoderKind::from_flags(hdr.flags)
+        } else {
+            EncoderKind::Unknown
+        };
         let entry = self.in_flight.entry(key).or_insert_with(|| InFlightFrame {
             pkt_type: hdr.pkt_type,
             pts_ms: hdr.pts_ms,
             is_keyframe: (hdr.flags & MediaFlags::IS_KEYFRAME) != 0,
             is_codec_config: (hdr.flags & MediaFlags::CODEC_CONFIG) != 0,
             frag_total: hdr.frag_total,
+            encoder,
             fragments: vec![None; hdr.frag_total as usize],
             received_count: 0,
         });
 
         let idx = hdr.frag_idx as usize;
         if idx < entry.fragments.len() && entry.fragments[idx].is_none() {
+            if entry.encoder != encoder {
+                entry.encoder = EncoderKind::Unknown;
+            }
             entry.fragments[idx] = Some(body.to_vec());
             entry.received_count += 1;
             if (hdr.flags & MediaFlags::IS_KEYFRAME) != 0 {
@@ -493,6 +582,7 @@ impl FrameAssembler {
                 pts_ms: completed.pts_ms,
                 is_keyframe: completed.is_keyframe,
                 is_codec_config: completed.is_codec_config,
+                encoder: completed.encoder,
                 data,
             });
         }
@@ -507,6 +597,7 @@ impl FrameAssembler {
                 .filter(|&(pt, fid)| pt == PacketType::Video as u8 && fid < cutoff)
                 .collect();
             if !stale_keys.is_empty() {
+                stats.incomplete_video += stale_keys.len() as u64;
                 for stale in stale_keys {
                     self.in_flight.remove(&stale);
                 }
@@ -515,5 +606,33 @@ impl FrameAssembler {
         }
 
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod reception_tests {
+    use super::*;
+
+    #[test]
+    fn gaps_recovery_wraparound_and_expiry_are_distinct() {
+        let mut rx = FrameAssembler::new();
+        let mut packet = MediaPacketizer::new()
+            .packetize_audio(0, 0, &[1])
+            .unwrap()
+            .remove(0);
+        for n in [65534u16, 1, 0, 0] {
+            packet[4..6].copy_from_slice(&n.to_be_bytes());
+            rx.push_packet(&packet).unwrap();
+        }
+        assert_eq!(rx.reception.gaps, 2);
+        assert_eq!(rx.reception.recovered, 1);
+        assert_eq!(rx.reception.pending, 1);
+        assert_eq!(rx.reception.late_or_duplicate, 1);
+        for n in 2u16..=2047 {
+            packet[4..6].copy_from_slice(&n.to_be_bytes());
+            rx.push_packet(&packet).unwrap();
+        }
+        assert_eq!(rx.reception.expired, 1);
+        assert_eq!(rx.reception.pending, 0);
     }
 }

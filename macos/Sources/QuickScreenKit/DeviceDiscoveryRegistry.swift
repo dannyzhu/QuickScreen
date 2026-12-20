@@ -123,6 +123,30 @@ public final class DeviceDiscoveryRegistry {
         rebuildSortedList()
     }
 
+    /// Only a matching live bootstrap response can promote history to online.
+    public func probeMissing(activeID: String?,
+        fetch: @escaping @Sendable (FavoriteDeviceRecord) async -> BootstrapProbeMetadata?) async {
+        var candidates = offlineFavorites
+        for record in favorites.recentConnections where !candidates.contains(where: { $0.id == record.id }) {
+            candidates.append(record)
+        }
+        candidates.removeAll { $0.id == activeID || deviceMap[$0.id] != nil }
+        for start in stride(from: 0, to: candidates.count, by: 5) {
+            if Task.isCancelled { return }
+            await withTaskGroup(of: (FavoriteDeviceRecord, BootstrapProbeMetadata?).self) { group in
+                for record in candidates.dropFirst(start).prefix(5) {
+                    group.addTask { (record, await fetch(record)) }
+                }
+                for await (record, result) in group {
+                    guard !Task.isCancelled, deviceMap[record.id] == nil, let result,
+                          !record.id.isEmpty,
+                          result.device_id?.trimmingCharacters(in: .whitespacesAndNewlines) == record.id else { continue }
+                    upsertUnicastProbedDevice(BootstrapProbeMetadata.resolveProbedFavoriteDevice(from: result, record: record))
+                }
+            }
+        }
+    }
+
     public func startBonjourScan() {
         guard browser == nil else { return }
         let descriptor = NWBrowser.Descriptor.bonjourWithTXTRecord(

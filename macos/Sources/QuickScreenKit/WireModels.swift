@@ -595,11 +595,12 @@ public struct DiscoveredDevice: Sendable, Equatable, Identifiable, Hashable, Cod
         return DeviceResolutionSpec.parse(maxResolution)
     }
 
-    public func preferredCodecs(forWidth width: Int, height: Int) -> [VideoCodec] {
+    public func preferredCodecs(forWidth width: Int, height: Int, hardwareHEVC: Bool = true) -> [VideoCodec] {
         let reqW = max(width, height)
         let reqH = min(width, height)
         let supported = effectiveSupportedCodecs
-        let canonicalOrder = [VideoCodec.h265, .h264].filter { supported.contains($0) }
+        let order: [VideoCodec] = hardwareHEVC ? [.h265, .h264] : [.h264, .h265]
+        let canonicalOrder = order.filter { supported.contains($0) }
         let candidates = canonicalOrder.isEmpty ? supported : canonicalOrder
         let supporting = candidates.filter { codec in
             guard let spec = resolutionSpecIfSupported(for: codec) else { return false }

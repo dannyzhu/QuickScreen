@@ -49,6 +49,8 @@ type Backend interface {
 	RefreshShareableWindows(done func(Snapshot))
 	SelectShareableWindow(windowID uint64, done func(Snapshot))
 	SetTrayOnlyMode(enabled bool)
+	SetFixedFPS(fps uint32)
+	SetAutoReduceResolution(enabled bool)
 	InstallVddDriver(done func(Snapshot))
 	RefreshVddStatus()
 }
@@ -338,6 +340,20 @@ func (b *EngineBackend) SelectShareableWindow(windowID uint64, done func(Snapsho
 func (b *EngineBackend) SetTrayOnlyMode(enabled bool) {
 	go func() {
 		raw, err := b.eng.SetTrayOnlyMode(enabled)
+		b.publishJSON(raw, err)
+	}()
+}
+
+func (b *EngineBackend) SetFixedFPS(fps uint32) {
+	go func() {
+		raw, err := b.eng.SetFixedFPS(fps)
+		b.publishJSON(raw, err)
+	}()
+}
+
+func (b *EngineBackend) SetAutoReduceResolution(enabled bool) {
+	go func() {
+		raw, err := b.eng.SetAutoReduceResolution(enabled)
 		b.publishJSON(raw, err)
 	}()
 }

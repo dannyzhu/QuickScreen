@@ -14,10 +14,11 @@ use tokio_rustls::server::TlsStream as ServerTlsStream;
 use tokio_rustls::TlsAcceptor;
 
 use crate::auth::{compute_pin_hmac, generate_nonce, verify_pin_hmac};
+use crate::diagnostics::{DecoderSample, ReceiverReport, Transmission, TxCounters};
 use crate::discovery::PreemptionPolicy;
 use crate::media::{
     make_authenticated_probe_packet, make_nack_packet, parse_nack_packet,
-    verify_authenticated_probe_packet, AssembledFrame, FrameAssembler, MediaHeader,
+    verify_authenticated_probe_packet, AssembledFrame, EncoderKind, FrameAssembler, MediaHeader,
     MediaPacketizer, PacketType, MEDIA_HEADER_LEN,
 };
 use crate::tls::{
@@ -92,6 +93,13 @@ pub enum ControlMessage {
     },
     SetAudio {
         enabled: bool,
+    },
+    DiagnosticsProbe {
+        id: u64,
+    },
+    DiagnosticsReport {
+        id: u64,
+        report: Box<ReceiverReport>,
     },
     Ping {
         ts_us: u64,
@@ -341,6 +349,8 @@ pub struct ReceiverSessionStats {
     pub audio_enabled: bool,
     pub rtt_ms: Option<f64>,
     pub rtt_jitter_ms: Option<f64>,
+    #[serde(default)]
+    pub encoder: EncoderKind,
     pub rx_video_bytes: u64,
     pub rx_audio_bytes: u64,
     pub rx_video_frames: u64,
@@ -393,6 +403,7 @@ struct ActiveSession {
     audio_enabled: bool,
     rtt_ms: Option<f64>,
     rtt_jitter_ms: Option<f64>,
+    encoder: EncoderKind,
     rx_video_bytes: u64,
     rx_audio_bytes: u64,
     rx_video_frames: u64,
@@ -403,10 +414,20 @@ struct ActiveSession {
     phase: SessionPhase,
     ctrl_tx: Option<mpsc::Sender<ControlMessage>>,
     assembler: FrameAssembler,
+    diagnostic_start: std::time::Instant,
+    decoder_sample: Option<(std::time::Instant, DecoderSample)>,
     udp_peer: Option<SocketAddr>,
 }
 
 impl ActiveSession {
+    fn record_video_frame(&mut self, frame: &AssembledFrame) {
+        self.rx_video_bytes = self.rx_video_bytes.saturating_add(frame.data.len() as u64);
+        self.rx_video_frames = self.rx_video_frames.saturating_add(1);
+        if !frame.is_codec_config {
+            self.encoder = frame.encoder;
+        }
+    }
+
     fn to_stats(&self) -> ReceiverSessionStats {
         ReceiverSessionStats {
             session_id: self.session_id.clone(),
@@ -430,6 +451,7 @@ impl ActiveSession {
             audio_enabled: self.audio_enabled,
             rtt_ms: self.rtt_ms,
             rtt_jitter_ms: self.rtt_jitter_ms,
+            encoder: self.encoder,
             rx_video_bytes: self.rx_video_bytes,
             rx_audio_bytes: self.rx_audio_bytes,
             rx_video_frames: self.rx_video_frames,
@@ -638,11 +660,7 @@ impl ReceiverServer {
                                             if let Some(ref frame) = assembled.frame {
                                                 match frame.pkt_type {
                                                     PacketType::Video => {
-                                                        active.rx_video_bytes = active
-                                                            .rx_video_bytes
-                                                            .saturating_add(frame.data.len() as u64);
-                                                        active.rx_video_frames =
-                                                            active.rx_video_frames.saturating_add(1);
+                                                        active.record_video_frame(frame);
                                                     }
                                                     PacketType::Audio => {
                                                         active.rx_audio_bytes = active
@@ -856,6 +874,18 @@ impl ReceiverServer {
         }
     }
 
+    pub async fn update_decoder_sample(&self, session_id: &str, sample: DecoderSample) -> bool {
+        let mut guard = self.state.lock().await;
+        let Some(active) = guard.active.as_mut() else {
+            return false;
+        };
+        if active.session_id != session_id || !matches!(active.phase, SessionPhase::Active { .. }) {
+            return false;
+        }
+        active.decoder_sample = Some((std::time::Instant::now(), sample));
+        true
+    }
+
     pub async fn request_keyframe(&self) -> bool {
         let tx = {
             let guard = self.state.lock().await;
@@ -1056,6 +1086,7 @@ async fn handle_tcp_connection(
                     audio_enabled,
                     rtt_ms: initial_rtt.map(|(r, _)| r),
                     rtt_jitter_ms: initial_rtt.map(|(_, j)| j),
+                    encoder: EncoderKind::Unknown,
                     rx_video_bytes: 0,
                     rx_audio_bytes: 0,
                     rx_video_frames: 0,
@@ -1066,6 +1097,8 @@ async fn handle_tcp_connection(
                     phase: SessionPhase::Active { conn_id },
                     ctrl_tx: Some(ctrl_tx),
                     assembler: FrameAssembler::new(),
+                    diagnostic_start: std::time::Instant::now(),
+                    decoder_sample: None,
                     udp_peer: None,
                 });
                 (conn_id, displaced)
@@ -1169,6 +1202,9 @@ async fn handle_tcp_connection(
                     active.phase = SessionPhase::Active { conn_id };
                     active.ctrl_tx = Some(ctrl_tx);
                     active.assembler = FrameAssembler::new();
+                    active.diagnostic_start = std::time::Instant::now();
+                    active.decoder_sample = None;
+                    active.encoder = EncoderKind::Unknown;
                     active.udp_peer = None;
                 }
                 conn_id
@@ -1282,6 +1318,8 @@ async fn handle_tcp_connection(
                                     if let Some(active) = guard.active.as_mut() {
                                         if matches!(active.phase, SessionPhase::Active { conn_id: cid } if cid == conn_id) {
                                             active.mode = mode;
+                                            active.decoder_sample = None;
+                                            active.encoder = EncoderKind::Unknown;
                                             active.width = width;
                                             active.height = height;
                                             active.target_fps = fps;
@@ -1317,6 +1355,28 @@ async fn handle_tcp_connection(
                                         enabled,
                                     },
                                 );
+                            }
+                            ControlMessage::DiagnosticsProbe { id } => {
+                                // Only a debug TV publishes a decoder sample. Never send
+                                // the general session stats (they include client identity).
+                                let guard = state.lock().await;
+                                if let Some(a) = guard.active.as_ref().filter(|a|
+                                    matches!(a.phase, SessionPhase::Active { conn_id: cid } if cid == conn_id)
+                                ) {
+                                    if let (Some(tx), Some((at, decoder))) = (&a.ctrl_tx, &a.decoder_sample) {
+                                        let report = ReceiverReport {
+                                            elapsed_us: a.diagnostic_start.elapsed().as_micros() as u64,
+                                            media: a.assembler.reception.clone(),
+                                            nack_requested: a.nack_sent_packets,
+                                            force_idr: a.force_idr_count,
+                                            video_bytes: a.rx_video_bytes,
+                                            video_frames: a.rx_video_frames,
+                                            decoder_age_us: at.elapsed().as_micros() as u64,
+                                            decoder: decoder.clone(),
+                                        };
+                                        let _ = tx.try_send(ControlMessage::DiagnosticsReport { id, report: Box::new(report) });
+                                    }
+                                }
                             }
                             ControlMessage::Ping { ts_us } => {
                                 let sampled_rtt = query_tcp_rtt_ms(tcp_raw_fd);
@@ -1369,11 +1429,7 @@ async fn handle_tcp_connection(
                                 if let Some(ref frame) = assembled.frame {
                                     match frame.pkt_type {
                                         PacketType::Video => {
-                                            active.rx_video_bytes = active
-                                                .rx_video_bytes
-                                                .saturating_add(frame.data.len() as u64);
-                                            active.rx_video_frames =
-                                                active.rx_video_frames.saturating_add(1);
+                                            active.record_video_frame(frame);
                                         }
                                         PacketType::Audio => {
                                             active.rx_audio_bytes = active
@@ -1546,10 +1602,17 @@ pub enum SenderEvent {
 
 enum OutboundTcpFrame {
     Bye(String, oneshot::Sender<Result<(), SessionError>>),
-    Control(ControlMessage),
-    Media(Vec<u8>),
+    Control(Box<ControlMessage>),
+    Media(Vec<u8>, bool),
 }
 
+impl OutboundTcpFrame {
+    fn control(message: ControlMessage) -> Self {
+        Self::Control(Box::new(message))
+    }
+}
+
+type PendingReport = Arc<Mutex<Option<(u64, oneshot::Sender<ReceiverReport>)>>>;
 type PendingPongSlot = Arc<Mutex<Option<(u64, oneshot::Sender<u64>)>>>;
 
 pub struct SenderClient {
@@ -1561,6 +1624,10 @@ pub struct SenderClient {
     udp_socket: Option<Arc<UdpSocket>>,
     udp_target: SocketAddr,
     pending_pong: PendingPongSlot,
+    pending_report: PendingReport,
+    counts: Arc<TxCounters>,
+    pacer: std::sync::Mutex<BurstPacer>,
+    recorder: Arc<crate::performance::Recorder>,
     event_tx: broadcast::Sender<SenderEvent>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
@@ -1608,6 +1675,53 @@ async fn connect_tls_client(
             Err(SessionError::Io(io_err))
         }
     }
+}
+
+// Count only large bursts spaced far enough apart to receive feedback.
+// NACKs, forced recovery and socket errors work with diagnostics disabled.
+#[derive(Default)]
+struct BurstPacer {
+    pressure: u64,
+    last: Option<std::time::Instant>,
+    level: i8,
+}
+
+impl BurstPacer {
+    fn spacing(&mut self, packets: usize, pressure: u64, now: std::time::Instant) -> u64 {
+        if pressure != self.pressure {
+            self.pressure = pressure;
+            self.level = -2;
+            self.last = Some(now);
+        }
+        if packets < 512 {
+            return 60;
+        }
+        if let Some(last) = self.last {
+            let age = now.saturating_duration_since(last);
+            if age > Duration::from_secs(15) {
+                self.level = 0;
+            } else if age >= Duration::from_millis(500) {
+                self.level = (self.level + 1).min(4);
+            }
+        }
+        self.last = Some(now);
+        match self.level {
+            -2 | -1 => 80,
+            2 | 3 => 48,
+            4 => 38,
+            _ => 60,
+        }
+    }
+}
+
+// Pace against one clock per frame.
+// A late wakeup consumes the next deadlines instead of adding a timer tick
+// for every burst. Yield to other streams even when we're behind schedule.
+fn udp_wait(idx: usize, elapsed: Duration, spacing: u64) -> Duration {
+    if idx == 0 || !idx.is_multiple_of(24) {
+        return Duration::ZERO;
+    }
+    Duration::from_micros(idx as u64 * spacing).saturating_sub(elapsed)
 }
 
 impl SenderClient {
@@ -1860,6 +1974,9 @@ impl SenderClient {
 
         let mut tasks = Vec::new();
 
+        let pending_report: PendingReport = Arc::new(Mutex::new(None));
+        let counts = Arc::new(TxCounters::default());
+        let writer_counts = counts.clone();
         // TCP writer task
         tasks.push(tokio::spawn(async move {
             while let Some(frame) = tcp_rx.recv().await {
@@ -1875,8 +1992,10 @@ impl SenderClient {
                         break;
                     }
                     OutboundTcpFrame::Control(msg) => write_control_msg(&mut writer, &msg).await,
-                    OutboundTcpFrame::Media(bytes) => {
-                        write_tcp_frame(&mut writer, TCP_CHANNEL_MEDIA, &bytes).await
+                    OutboundTcpFrame::Media(bytes, retry) => {
+                        let result = write_tcp_frame(&mut writer, TCP_CHANNEL_MEDIA, &bytes).await;
+                        writer_counts.sent(bytes.len(), retry, result.is_ok());
+                        result
                     }
                 };
                 if res.is_err() {
@@ -1889,6 +2008,8 @@ impl SenderClient {
         {
             let event_tx = event_tx.clone();
             let pending_pong = Arc::clone(&pending_pong);
+            let pending_report = pending_report.clone();
+            let counts = counts.clone();
             let packetizer = Arc::clone(&packetizer);
             let tcp_tx_retransmit = tcp_tx.clone();
             tasks.push(tokio::spawn(async move {
@@ -1905,6 +2026,17 @@ impl SenderClient {
                         continue;
                     };
                     match msg {
+                        ControlMessage::DiagnosticsReport { id, report } => {
+                            let mut pending = pending_report.lock().await;
+                            if pending
+                                .as_ref()
+                                .is_some_and(|(expected, _)| *expected == id)
+                            {
+                                if let Some((_, tx)) = pending.take() {
+                                    let _ = tx.send(*report);
+                                }
+                            }
+                        }
                         ControlMessage::Pong { ts_us } => {
                             let mut guard = pending_pong.lock().await;
                             if let Some((expected, tx)) = guard.take() {
@@ -1925,6 +2057,7 @@ impl SenderClient {
                             break;
                         }
                         ControlMessage::ForceIdr {} => {
+                            counts.signal_pressure();
                             let _ = event_tx.send(SenderEvent::ForceIdrRequested);
                         }
                         ControlMessage::BitrateHint { target_kbps } => {
@@ -1935,8 +2068,14 @@ impl SenderClient {
                                 let guard = packetizer.lock().await;
                                 guard.handle_nack(&seq_nums)
                             };
+                            counts.nack(seq_nums.len(), resp.packets.len());
                             for pkt in resp.packets {
-                                let _ = tcp_tx_retransmit.try_send(OutboundTcpFrame::Media(pkt));
+                                if tcp_tx_retransmit
+                                    .try_send(OutboundTcpFrame::Media(pkt, true))
+                                    .is_err()
+                                {
+                                    counts.sent(0, true, false);
+                                }
                             }
                             if resp.force_idr {
                                 let _ = event_tx.send(SenderEvent::ForceIdrRequested);
@@ -1953,6 +2092,7 @@ impl SenderClient {
 
         // UDP NACK reader task when using UDP
         if let Some(sock) = &udp_socket {
+            let counts = counts.clone();
             let sock = Arc::clone(sock);
             let packetizer = Arc::clone(&packetizer);
             let event_tx = event_tx.clone();
@@ -1964,8 +2104,13 @@ impl SenderClient {
                             let guard = packetizer.lock().await;
                             guard.handle_nack(&seqs)
                         };
+                        counts.nack(seqs.len(), resp.packets.len());
                         for pkt in resp.packets {
-                            let _ = sock.send_to(&pkt, udp_target).await;
+                            counts.sent(
+                                pkt.len(),
+                                true,
+                                sock.send_to(&pkt, udp_target).await.is_ok(),
+                            );
                         }
                         if resp.force_idr {
                             let _ = event_tx.send(SenderEvent::ForceIdrRequested);
@@ -1975,7 +2120,50 @@ impl SenderClient {
             }));
         }
 
+        let recorder = Arc::new(crate::performance::Recorder::default());
+        if let Some(dir) = crate::performance::log_dir() {
+            let recorder = recorder.clone();
+            let counts = counts.clone();
+            let channel = tcp_tx.clone();
+            let pending = pending_report.clone();
+            tasks.push(tokio::spawn(async move {
+                use crate::performance::{append, opted_in, Window};
+                let mut tick = tokio::time::interval(Duration::from_secs(1));
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                let mut window: Option<Window> = None;
+                loop {
+                    tick.tick().await;
+                    let path = dir.clone();
+                    let enabled = tokio::task::spawn_blocking(move || opted_in(&path))
+                        .await
+                        .unwrap_or(false);
+                    recorder.set_enabled(enabled);
+                    if !enabled {
+                        window = None;
+                        continue;
+                    }
+                    let Some(w) = window.as_mut() else {
+                        window = Some(Window::new(counts.snapshot()));
+                        continue;
+                    };
+                    let start = std::time::Instant::now();
+                    let report = Self::probe(&channel, &pending, rand::random()).await;
+                    let row = w.row(
+                        &recorder,
+                        transport_mode,
+                        counts.snapshot(),
+                        report,
+                        start,
+                        start.elapsed(),
+                    );
+                    let path = dir.clone();
+                    let _ = tokio::task::spawn_blocking(move || append(&path, row)).await;
+                }
+            }));
+        }
         Ok(Self {
+            recorder,
+            pacer: Default::default(),
             welcome,
             transport_mode,
             server_cert_sha256,
@@ -1984,6 +2172,8 @@ impl SenderClient {
             udp_socket,
             udp_target,
             pending_pong,
+            pending_report,
+            counts,
             event_tx,
             tasks,
         })
@@ -2013,11 +2203,77 @@ impl SenderClient {
         is_codec_config: bool,
         payload: &[u8],
     ) -> Result<(), SessionError> {
+        self.send_video_frame_with_encoder(
+            frame_id,
+            pts_ms,
+            is_keyframe,
+            is_codec_config,
+            EncoderKind::Unknown,
+            payload,
+        )
+        .await
+    }
+
+    pub async fn send_video_frame_with_encoder(
+        &self,
+        frame_id: u32,
+        pts_ms: u32,
+        is_keyframe: bool,
+        is_codec_config: bool,
+        encoder: EncoderKind,
+        payload: &[u8],
+    ) -> Result<(), SessionError> {
+        self.send_timed_video(
+            frame_id,
+            pts_ms,
+            is_keyframe,
+            is_codec_config,
+            encoder,
+            Default::default(),
+            payload,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_timed_video(
+        &self,
+        frame_id: u32,
+        pts_ms: u32,
+        is_keyframe: bool,
+        is_codec_config: bool,
+        encoder: EncoderKind,
+        timing: crate::performance::FrameTiming,
+        payload: &[u8],
+    ) -> Result<(), SessionError> {
+        let start = std::time::Instant::now();
         let packets = {
             let mut guard = self.packetizer.lock().await;
-            guard.packetize_video(frame_id, pts_ms, is_keyframe, is_codec_config, payload)?
+            guard.packetize_video_with_encoder(
+                frame_id,
+                pts_ms,
+                is_keyframe,
+                is_codec_config,
+                encoder,
+                payload,
+            )?
         };
-        self.send_media_packets(packets).await
+        let (pace_us, spacing_us) = self.send_media_packets(packets).await?;
+        if !is_codec_config {
+            self.recorder.record(crate::performance::Frame {
+                frame_id,
+                pts_ms,
+                encoder,
+                timing,
+                bytes: payload.len(),
+                keyframe: is_keyframe,
+                pace_us,
+                start,
+                spacing_us,
+                send_us: start.elapsed().as_micros() as u64,
+            });
+        }
+        Ok(())
     }
 
     pub async fn send_audio_frame(
@@ -2030,30 +2286,55 @@ impl SenderClient {
             let mut guard = self.packetizer.lock().await;
             guard.packetize_audio(frame_id, pts_ms, payload)?
         };
-        self.send_media_packets(packets).await
+        self.send_media_packets(packets).await.map(|_| ())
     }
 
-    async fn send_media_packets(&self, packets: Vec<Vec<u8>>) -> Result<(), SessionError> {
+    async fn send_media_packets(&self, packets: Vec<Vec<u8>>) -> Result<(u64, u64), SessionError> {
+        let mut pace_us = 0;
+        let mut spacing = 0;
         match (&self.udp_socket, self.transport_mode) {
             (Some(sock), TransportMode::Udp) => {
                 let pace_burst = !self.udp_target.ip().is_loopback() && packets.len() > 24;
+                let pressure = self.counts.pressure();
+                if pace_burst {
+                    spacing = self.pacer.lock().unwrap().spacing(
+                        packets.len(),
+                        pressure,
+                        std::time::Instant::now(),
+                    );
+                }
+                let mut epoch = (0, std::time::Instant::now());
                 for (idx, pkt) in packets.into_iter().enumerate() {
                     if pace_burst && idx > 0 && idx % 24 == 0 {
-                        tokio::time::sleep(Duration::from_micros(200)).await;
+                        let before = std::time::Instant::now();
+                        if spacing < 80 && pressure != self.counts.pressure() {
+                            // Avoid a deadline jump halfway through a frame. Slow the remaining packets only.
+                            spacing = 80;
+                            epoch = (idx, before);
+                        }
+                        let wait = udp_wait(idx - epoch.0, before.duration_since(epoch.1), spacing);
+                        if wait.is_zero() {
+                            tokio::task::yield_now().await;
+                        } else {
+                            tokio::time::sleep(wait).await;
+                        }
+                        pace_us += before.elapsed().as_micros() as u64;
                     }
-                    sock.send_to(&pkt, self.udp_target).await?;
+                    let result = sock.send_to(&pkt, self.udp_target).await;
+                    self.counts.sent(pkt.len(), false, result.is_ok());
+                    result?;
                 }
             }
             _ => {
                 for pkt in packets {
                     self.tcp_tx
-                        .send(OutboundTcpFrame::Media(pkt))
+                        .send(OutboundTcpFrame::Media(pkt, false))
                         .await
                         .map_err(|_| SessionError::Closed)?;
                 }
             }
         }
-        Ok(())
+        Ok((pace_us, spacing))
     }
 
     pub async fn switch_mode(
@@ -2064,7 +2345,7 @@ impl SenderClient {
         fps: u32,
     ) -> Result<(), SessionError> {
         self.tcp_tx
-            .send(OutboundTcpFrame::Control(ControlMessage::SwitchMode {
+            .send(OutboundTcpFrame::control(ControlMessage::SwitchMode {
                 mode,
                 width,
                 height,
@@ -2076,11 +2357,35 @@ impl SenderClient {
 
     pub async fn set_audio(&self, enabled: bool) -> Result<(), SessionError> {
         self.tcp_tx
-            .send(OutboundTcpFrame::Control(ControlMessage::SetAudio {
+            .send(OutboundTcpFrame::control(ControlMessage::SetAudio {
                 enabled,
             }))
             .await
             .map_err(|_| SessionError::Closed)
+    }
+
+    pub fn transmission(&self) -> Transmission {
+        self.counts.snapshot()
+    }
+
+    /// Nonblocking enqueue, separate from PING. Older receivers ignore the request.
+    pub async fn diagnostics_probe(&self, id: u64) -> Option<ReceiverReport> {
+        Self::probe(&self.tcp_tx, &self.pending_report, id).await
+    }
+
+    async fn probe(
+        channel: &mpsc::Sender<OutboundTcpFrame>,
+        pending: &PendingReport,
+        id: u64,
+    ) -> Option<ReceiverReport> {
+        let (tx, rx) = oneshot::channel();
+        *pending.lock().await = Some((id, tx));
+        channel
+            .try_send(OutboundTcpFrame::control(
+                ControlMessage::DiagnosticsProbe { id },
+            ))
+            .ok()?;
+        timeout(Duration::from_millis(600), rx).await.ok()?.ok()
     }
 
     pub async fn ping(&self) -> Result<u64, SessionError> {
@@ -2091,7 +2396,7 @@ impl SenderClient {
             *guard = Some((ts_us, tx));
         }
         self.tcp_tx
-            .send(OutboundTcpFrame::Control(ControlMessage::Ping { ts_us }))
+            .send(OutboundTcpFrame::control(ControlMessage::Ping { ts_us }))
             .await
             .map_err(|_| SessionError::Closed)?;
         timeout(Duration::from_secs(2), rx)
@@ -2220,6 +2525,124 @@ mod stats_tests {
         let occupied = receiver.session_stats().await.is_some();
         receiver.shutdown().await;
         assert!(!occupied, "failed WELCOME left the receiver occupied");
+    }
+
+    #[test]
+    fn vmware_clean_bursts_leave_room_for_the_next_frame() {
+        let mut elapsed = Duration::ZERO;
+        // Replay a 2.06 MB IDR with timer coalescing on the sender.
+        let mut pacer = BurstPacer::default();
+        let start = std::time::Instant::now();
+        let samples: Vec<_> = (0..5)
+            .map(|n| pacer.spacing(1720, 0, start + Duration::from_secs(n)))
+            .collect();
+        assert_eq!(samples, [60, 60, 48, 48, 38]);
+        assert_eq!(pacer.spacing(1720, 1, start + Duration::from_secs(5)), 80);
+        assert_eq!(pacer.spacing(32, 1, start + Duration::from_secs(6)), 60);
+        assert_eq!(pacer.spacing(1720, 1, start + Duration::from_secs(22)), 60);
+        for i in 0..1720 {
+            let wait = udp_wait(i, elapsed, samples[4]);
+            if !wait.is_zero() {
+                elapsed += wait.max(Duration::from_millis(2));
+            }
+        }
+        assert!(
+            elapsed < Duration::from_millis(80),
+            "IDR pacing took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn large_frame_waits_do_not_accumulate_timer_overshoot() {
+        // 2.4 MB, 2,000 datagrams. Model the same late timer wakeups on every run.
+        let mut elapsed = Duration::ZERO;
+        for index in 0..2000 {
+            let wait = udp_wait(index, elapsed, 60);
+            if !wait.is_zero() {
+                elapsed += wait.max(Duration::from_millis(16));
+            }
+        }
+        assert!(elapsed >= Duration::from_millis(80), "unpaced burst");
+        assert!(elapsed < Duration::from_millis(200), "{elapsed:?}");
+    }
+
+    #[tokio::test]
+    async fn encoder_tracks_fallback_and_legacy_senders_over_udp_and_tcp() {
+        for tcp in [false, true] {
+            let receiver = ReceiverServer::start(ReceiverConfig {
+                tcp_bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+                udp_bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+            let sender = SenderClient::connect(
+                receiver.tcp_addr(),
+                SenderConfig {
+                    force_tcp_fallback: tcp,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            let mut events = receiver.subscribe_events();
+            let sid = sender.welcome().session_id.clone();
+            assert!(
+                !receiver
+                    .update_decoder_sample("wrong", DecoderSample::default())
+                    .await
+            );
+            assert!(
+                receiver
+                    .update_decoder_sample(
+                        &sid,
+                        DecoderSample {
+                            released: 12,
+                            dropped: 2,
+                            ..Default::default()
+                        }
+                    )
+                    .await
+            );
+            assert_eq!(
+                receiver.session_stats().await.unwrap().encoder,
+                EncoderKind::Unknown
+            );
+            for (id, kind, label) in [
+                (1, EncoderKind::Hardware, "hardware"),
+                (2, EncoderKind::Software, "software"),
+                (3, EncoderKind::Unknown, "unknown"),
+            ] {
+                if kind == EncoderKind::Unknown {
+                    sender
+                        .send_video_frame(id, id * 16, true, false, &[1])
+                        .await
+                        .unwrap();
+                } else {
+                    sender
+                        .send_video_frame_with_encoder(id, id * 16, true, false, kind, &[1])
+                        .await
+                        .unwrap();
+                }
+                timeout(Duration::from_secs(2), async {
+                    while !matches!(events.recv().await.unwrap(), ReceiverEvent::VideoFrame(_)) {}
+                })
+                .await
+                .unwrap();
+                let stats = receiver.session_stats().await.unwrap();
+                assert_eq!(stats.transport, if tcp { "tcp_fallback" } else { "udp" });
+                assert_eq!(serde_json::to_value(&stats).unwrap()["encoder"], label);
+            }
+            let report = sender.diagnostics_probe(10).await.unwrap();
+            assert_eq!(report.decoder.released, 12);
+            assert_eq!(report.decoder.dropped, 2);
+            assert_eq!(report.media.packets, 3);
+            assert_eq!(report.media.bytes, sender.transmission().bytes);
+            assert_eq!(report.media.packets, sender.transmission().packets);
+            assert!(!serde_json::to_string(&report).unwrap().contains(&sid));
+            let _ = sender.bye("done").await;
+            receiver.shutdown().await;
+        }
     }
 
     #[tokio::test]

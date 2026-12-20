@@ -888,6 +888,29 @@ final class CastControllerTests: XCTestCase {
         XCTAssertEqual(deliveredIDs, deliveredIDs.sorted())
     }
 
+    func testOverflowSuppressesDependentFramesUntilFreshKeyFrame() async throws {
+        let transport = FakeCastTransport()
+        transport.videoSendDelay = .milliseconds(25)
+        let queue = MediaSendQueue(transport: transport, maxVideoFrames: 3)
+        func send(_ id: UInt32, config: Bool = false, key: Bool = false) {
+            queue.enqueueVideo(EncodedVideoFrame(frameID: id, ptsMs: id * 16, isKeyFrame: key,
+                isCodecConfig: config, codec: .h264, annexBData: Data([1])))
+        }
+        send(0, key: true)
+        try await Task.sleep(for: .milliseconds(4))
+        send(1, config: true)
+        send(2, key: true)
+        for id: UInt32 in 3...8 { send(id) }
+        try await Task.sleep(for: .milliseconds(140))
+        XCTAssertFalse(transport.sentVideoFrames.contains { $0.frameID >= 3 })
+        send(9, config: true)
+        send(10, key: true)
+        send(11)
+        try await Task.sleep(for: .milliseconds(140))
+        XCTAssertEqual(transport.sentVideoFrames.suffix(3).map(\.frameID), [9,10,11])
+        queue.close()
+    }
+
     func testPreemptedTearsDownImmediatelyAndNeverAutoReconnects() async throws {
         let transport = FakeCastTransport()
         transport.succeedResumeOnAttempt = 1

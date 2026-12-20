@@ -376,24 +376,33 @@ impl DeviceDiscoveryRegistry {
     ) {
         let mut freshly_probed_ids = HashSet::new();
 
-        let offline_snapshot = self.offline_favorites();
-        for fav in offline_snapshot {
-            if self.resolve_locked_device(Some(&fav.id)).is_some() {
-                continue;
+        let mut candidates = self.offline_favorites();
+        for recent in self.favorites.recent_connections() {
+            if !candidates.iter().any(|r| r.id == recent.id) {
+                candidates.push(recent);
             }
-            let Some(parsed) =
-                fetch_bootstrap_metadata_with_port(&fav.host, fav.web_port.unwrap_or(bootstrap_port), probe_timeout).await
-            else {
-                continue;
-            };
-            if !Self::probed_id_matches(&parsed, &fav.id) {
-                continue;
+        }
+        // Bound concurrency, so an unreachable TV cannot serialize the entire list.
+        for group in candidates.chunks(5) {
+            let mut probes = tokio::task::JoinSet::new();
+            for fav in group {
+                if self.resolve_locked_device(Some(&fav.id)).is_some()
+                    || active_target_device_id == Some(&fav.id) { continue; }
+                let fav = fav.clone();
+                probes.spawn(async move {
+                    let meta = fetch_bootstrap_metadata_with_port(
+                        &fav.host, fav.web_port.unwrap_or(bootstrap_port), probe_timeout
+                    ).await;
+                    (fav, meta)
+                });
             }
-            if !self.has_active_mdns_service(&fav.id) {
+            while let Some(result) = probes.join_next().await {
+                let Ok((fav, Some(parsed))) = result else { continue };
+                if !Self::probed_id_matches(&parsed, &fav.id)
+                    || self.resolve_locked_device(Some(&fav.id)).is_some() { continue; }
                 let probed = parsed.resolve_probed_favorite_device(&fav);
-                let probed_id = probed.id.clone();
+                freshly_probed_ids.insert(probed.id.clone());
                 self.upsert_unicast_probed_device(probed);
-                freshly_probed_ids.insert(probed_id);
             }
         }
 
@@ -461,7 +470,7 @@ impl DeviceDiscoveryRegistry {
 
     fn probed_id_matches(parsed: &BootstrapProbeMetadata, expected_id: &str) -> bool {
         match parsed.device_id.as_deref().map(str::trim) {
-            None | Some("") => true,
+            None | Some("") => false,
             Some(parsed_id) => parsed_id == expected_id,
         }
     }

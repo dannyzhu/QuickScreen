@@ -1533,6 +1533,42 @@ pub unsafe extern "C" fn qs_receiver_request_keyframe(handle: *mut QsReceiverHan
     })
 }
 
+/// Publish numeric timing for the matching QuickScreen Direct session only.
+///
+/// # Safety
+/// Both strings must be valid NUL-terminated C strings for the duration of the call.
+#[no_mangle]
+pub unsafe extern "C" fn qs_receiver_update_decoder_sample(
+    handle: *mut QsReceiverHandle,
+    session_id: *const c_char,
+    json: *const c_char,
+) -> i32 {
+    let Ok(sid) = cstr_to_str(session_id) else {
+        return QS_ERR_INVALID_INPUT;
+    };
+    let Ok(raw) = cstr_to_str(json) else {
+        return QS_ERR_INVALID_INPUT;
+    };
+    let Ok(sample) = serde_json::from_str(raw) else {
+        return QS_ERR_INVALID_INPUT;
+    };
+    let entry = match lookup_receiver(handle) {
+        Ok(e) => e,
+        Err(rc) => return rc,
+    };
+    shared_runtime().block_on(async {
+        let guard = entry.server.read().await;
+        let Some(server) = guard.as_ref() else {
+            return QS_ERR_CLOSED;
+        };
+        if server.update_decoder_sample(sid, sample).await {
+            QS_OK
+        } else {
+            QS_ERR_CLOSED
+        }
+    })
+}
+
 /// Stops and unregisters a receiver handle, waking any concurrent pollers cleanly without UAF.
 ///
 /// # Safety
@@ -1846,6 +1882,316 @@ pub unsafe extern "C" fn qs_sender_send_video(
     data: *const u8,
     data_len: usize,
 ) -> i32 {
+    qs_sender_send_video_with_encoder(
+        handle,
+        frame_id,
+        pts_ms,
+        is_keyframe,
+        is_codec_config,
+        0,
+        data,
+        data_len,
+    )
+}
+
+/// Like qs_sender_send_video, with sender encoder telemetry (1 hardware, 2 software).
+///
+/// # Safety
+/// Same handle and buffer requirements as qs_sender_send_video.
+#[no_mangle]
+pub unsafe extern "C" fn qs_sender_send_video_with_encoder(
+    handle: *mut QsSenderHandle,
+    frame_id: u32,
+    pts_ms: u32,
+    is_keyframe: u8,
+    is_codec_config: u8,
+    encoder: u8,
+    data: *const u8,
+    data_len: usize,
+) -> i32 {
+    qs_sender_send_video_timed(
+        handle,
+        frame_id,
+        pts_ms,
+        is_keyframe,
+        is_codec_config,
+        encoder,
+        Default::default(),
+        data,
+        data_len,
+    )
+}
+
+// Keep the original by-value ABI for clients built before stage diagnostics.
+#[derive(Default)]
+#[repr(C)]
+pub struct LegacyFrameTiming {
+    width: u32,
+    height: u32,
+    fps: u32,
+    codec: u32,
+    prepare_us: u64,
+    encode_us: u64,
+    queue_us: u64,
+    queue_drops: u64,
+    cached: u32,
+}
+
+/// Send a frame with local preparation and encoder timings. Timing stays on the sender.
+///
+/// # Safety
+/// Same handle and buffer requirements as qs_sender_send_video.
+#[no_mangle]
+pub unsafe extern "C" fn qs_sender_send_video_timed(
+    handle: *mut QsSenderHandle,
+    frame_id: u32,
+    pts_ms: u32,
+    is_keyframe: u8,
+    is_codec_config: u8,
+    encoder: u8,
+    timing: LegacyFrameTiming,
+    data: *const u8,
+    data_len: usize,
+) -> i32 {
+    let timing = crate::performance::FrameTiming {
+        width: timing.width,
+        height: timing.height,
+        fps: timing.fps,
+        codec: timing.codec,
+        prepare_us: timing.prepare_us,
+        encode_us: timing.encode_us,
+        queue_us: timing.queue_us,
+        queue_drops: timing.queue_drops,
+        cached: timing.cached,
+        ..Default::default()
+    };
+    send_profile(
+        handle,
+        frame_id,
+        pts_ms,
+        is_keyframe,
+        is_codec_config,
+        encoder,
+        timing,
+        data,
+        data_len,
+    )
+}
+
+#[repr(C)]
+pub struct LegacyFrameProfile {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub codec: u32,
+    pub prepare_us: u64,
+    pub encode_us: u64,
+    pub queue_us: u64,
+    pub queue_drops: u64,
+    pub cached: u32,
+    pub capture_us: u64,
+    pub readback_us: u64,
+    pub scale_us: u64,
+    pub convert_us: u64,
+    pub pipeline_wait_us: u64,
+    pub target_kbps: u32,
+    pub burst_bytes: u32,
+    pub pipeline_skips: u64,
+}
+
+/// Send a frame with local preparation and encoder timings. Timing stays on the sender.
+///
+/// # Safety
+/// Same handle and buffer requirements as qs_sender_send_video.
+#[no_mangle]
+pub unsafe extern "C" fn qs_sender_send_video_profiled(
+    handle: *mut QsSenderHandle,
+    frame_id: u32,
+    pts_ms: u32,
+    is_keyframe: u8,
+    is_codec_config: u8,
+    encoder: u8,
+    timing: LegacyFrameProfile,
+    data: *const u8,
+    data_len: usize,
+) -> i32 {
+    let timing = timing.into();
+    send_profile(
+        handle,
+        frame_id,
+        pts_ms,
+        is_keyframe,
+        is_codec_config,
+        encoder,
+        timing,
+        data,
+        data_len,
+    )
+}
+
+impl From<LegacyFrameProfile> for crate::performance::FrameTiming {
+    fn from(timing: LegacyFrameProfile) -> Self {
+        crate::performance::FrameTiming {
+            width: timing.width,
+            height: timing.height,
+            fps: timing.fps,
+            codec: timing.codec,
+            prepare_us: timing.prepare_us,
+            encode_us: timing.encode_us,
+            queue_us: timing.queue_us,
+            queue_drops: timing.queue_drops,
+            cached: timing.cached,
+            capture_us: timing.capture_us,
+            readback_us: timing.readback_us,
+            scale_us: timing.scale_us,
+            convert_us: timing.convert_us,
+            pipeline_wait_us: timing.pipeline_wait_us,
+            target_kbps: timing.target_kbps,
+            burst_bytes: timing.burst_bytes,
+            pipeline_skips: timing.pipeline_skips,
+            ..Default::default()
+        }
+    }
+}
+
+#[repr(C)]
+pub struct LegacyFrameProfileV2 {
+    base: LegacyFrameProfile,
+    gop_frames: u32,
+    min_qp: u32,
+    controls_requested: u32,
+    controls_accepted: u32,
+    controls_verified: u32,
+}
+
+/// Send a frame with local preparation and encoder timings. Timing stays on the sender.
+///
+/// # Safety
+/// Same handle and buffer requirements as qs_sender_send_video.
+#[no_mangle]
+pub unsafe extern "C" fn qs_sender_send_video_profiled_v2(
+    handle: *mut QsSenderHandle,
+    frame_id: u32,
+    pts_ms: u32,
+    is_keyframe: u8,
+    is_codec_config: u8,
+    encoder: u8,
+    timing: LegacyFrameProfileV2,
+    data: *const u8,
+    data_len: usize,
+) -> i32 {
+    qs_sender_send_video_profiled_v3(
+        handle,
+        frame_id,
+        pts_ms,
+        is_keyframe,
+        is_codec_config,
+        encoder,
+        timing,
+        0,
+        data,
+        data_len,
+    )
+}
+
+/// Send a frame with local preparation and encoder timings. Timing stays on the sender.
+///
+/// # Safety
+/// Same handle and buffer requirements as qs_sender_send_video.
+#[no_mangle]
+pub unsafe extern "C" fn qs_sender_send_video_profiled_v3(
+    handle: *mut QsSenderHandle,
+    frame_id: u32,
+    pts_ms: u32,
+    is_keyframe: u8,
+    is_codec_config: u8,
+    encoder: u8,
+    timing: LegacyFrameProfileV2,
+    refresh_request: u32,
+    data: *const u8,
+    data_len: usize,
+) -> i32 {
+    qs_sender_send_video_profiled_v4(
+        handle,
+        frame_id,
+        pts_ms,
+        is_keyframe,
+        is_codec_config,
+        encoder,
+        timing,
+        refresh_request,
+        0,
+        0,
+        0,
+        data,
+        data_len,
+    )
+}
+
+/// Send a frame with local preparation and encoder timings. Timing stays on the sender.
+///
+/// # Safety
+/// Same handle and buffer requirements as qs_sender_send_video.
+#[no_mangle]
+pub unsafe extern "C" fn qs_sender_send_video_profiled_v4(
+    handle: *mut QsSenderHandle,
+    frame_id: u32,
+    pts_ms: u32,
+    is_keyframe: u8,
+    is_codec_config: u8,
+    encoder: u8,
+    timing: LegacyFrameProfileV2,
+    refresh_request: u32,
+    fixed_fps: u32,
+    scheduler_late_us: u64,
+    replaced_inputs: u64,
+    data: *const u8,
+    data_len: usize,
+) -> i32 {
+    let p = timing.base;
+    let timing = crate::performance::FrameTiming {
+        gop_frames: timing.gop_frames,
+        min_qp: timing.min_qp,
+        controls_requested: timing.controls_requested,
+        controls_accepted: timing.controls_accepted,
+        controls_verified: timing.controls_verified,
+        refresh_request,
+        fixed_fps,
+        scheduler_late_us,
+        replaced_inputs,
+        ..p.into()
+    };
+    send_profile(
+        handle,
+        frame_id,
+        pts_ms,
+        is_keyframe,
+        is_codec_config,
+        encoder,
+        timing,
+        data,
+        data_len,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn send_profile(
+    handle: *mut QsSenderHandle,
+    frame_id: u32,
+    pts_ms: u32,
+    is_keyframe: u8,
+    is_codec_config: u8,
+    encoder: u8,
+    timing: crate::performance::FrameTiming,
+    data: *const u8,
+    data_len: usize,
+) -> i32 {
+    use crate::media::EncoderKind;
+    let kind = match encoder {
+        1 => EncoderKind::Hardware,
+        2 => EncoderKind::Software,
+        _ => EncoderKind::Unknown,
+    };
     if data.is_null() {
         return QS_ERR_NULL_ARG;
     }
@@ -1860,11 +2206,13 @@ pub unsafe extern "C" fn qs_sender_send_video(
             return QS_ERR_CLOSED;
         };
         match client
-            .send_video_frame(
+            .send_timed_video(
                 frame_id,
                 pts_ms,
                 is_keyframe != 0,
                 is_codec_config != 0,
+                kind,
+                timing,
                 slice,
             )
             .await

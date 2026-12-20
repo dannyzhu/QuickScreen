@@ -17,6 +17,7 @@ import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
+import android.os.SystemClock
 import android.os.Looper
 import android.util.DisplayMetrics
 import android.util.Log
@@ -50,6 +51,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
 import java.io.File
 import java.net.Inet4Address
@@ -189,8 +192,11 @@ internal fun intersectDisplayAndDecoderCapabilities(
 class QuickScreenForegroundService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-    private var multicastLock: WifiManager.MulticastLock? = null
-    private var nsdManager: NsdManager? = null
+    private var discoveryWifiLock: WifiManager.WifiLock? = null
+    @Volatile private var multicastLock: WifiManager.MulticastLock? = null
+    private var nsdManager: TvServicePublisher? = null
+    @Volatile private var destroyed = false
+    @Volatile private var directPublishedName: String? = null
     private var registrationListener: NsdManager.RegistrationListener? = null
     private var displayManager: DisplayManager? = null
     private var displayListener: DisplayManager.DisplayListener? = null
@@ -250,18 +256,13 @@ class QuickScreenForegroundService : Service() {
             },
         )
         audioSink = LowLatencyAudioSink(videoPtsMsProvider = { videoDecoder.lastRenderedVideoPtsMs })
-        nsdManager = getSystemService(Context.NSD_SERVICE) as? NsdManager
+        nsdManager = TvServicePublisher(
+            getSystemService(Context.NSD_SERVICE) as? NsdManager,
+            isWifi = { isDiscoveryWifi(findInterfaceNameForIp(it)) },
+            address = { detectLanIpv4() },
+        )
 
-        val wifiManager = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-        multicastLock = runCatching {
-            wifiManager?.createMulticastLock("quickscreen_multicast")?.apply {
-                setReferenceCounted(false)
-                acquire()
-                Log.i(TAG, "Acquired WifiManager.MulticastLock (quickscreen_multicast)")
-            }
-        }.onFailure { e ->
-            Log.w(TAG, "Failed to acquire WifiManager.MulticastLock: ${e.message}")
-        }.getOrNull()
+        renewMulticastLock()
 
         val displayCaps = detectTvDisplayCapabilities()
         val (displayW, displayH, displayFps) = displayCaps.displaySpec
@@ -334,10 +335,12 @@ class QuickScreenForegroundService : Service() {
             },
             mdnsAdvertiser = object : MdnsAdvertiser {
                 override fun publish(broadcastName: String, txtRecords: Map<String, String>) {
-                    lastMdnsBroadcastName = broadcastName
-                    lastMdnsTxtRecords = txtRecords
-                    if (::coreBridge.isInitialized && coreBridge.isListening) {
-                        reRegisterNsdService(broadcastName, txtRecords, coreBridge.boundTcpPort)
+                    synchronized(this@QuickScreenForegroundService) {
+                        lastMdnsBroadcastName = broadcastName
+                        lastMdnsTxtRecords = txtRecords
+                        if (::coreBridge.isInitialized && coreBridge.isListening) {
+                            reRegisterNsdService(broadcastName, txtRecords, coreBridge.boundTcpPort)
+                        }
                     }
                     if (::uxPlayBridge.isInitialized) {
                         uxPlayBridge.updateBroadcastName(broadcastName)
@@ -356,12 +359,15 @@ class QuickScreenForegroundService : Service() {
             nsdManager = nsdManager,
             onHlsUrlRequested = { _, _ -> /* Observed reactively by MainActivity via coordinator.state */ },
             onAvailabilityChanged = { avail ->
-                coordinator.updateEngineHealth { cur ->
-                    cur.copy(
-                        airplayLoaded = avail.nativeLoaded,
-                        airplayListening = avail.listening,
-                        airplayMdnsPublished = avail.mdnsPublished,
-                    )
+                // Never take the coordinator lock inside a native DNS callback.
+                serviceScope.launch(Dispatchers.Main) {
+                    coordinator.updateEngineHealth { cur ->
+                        cur.copy(
+                            airplayLoaded = avail.nativeLoaded,
+                            airplayListening = avail.listening,
+                            airplayMdnsPublished = avail.mdnsPublished,
+                        )
+                    }
                 }
             },
         )
@@ -479,14 +485,158 @@ class QuickScreenForegroundService : Service() {
                 }
             }
         }
+        startDiscoveryMonitor()
         observeForegroundActivation()
         ActiveRuntime.attach(this)
+    }
+
+    private fun isDiscoveryWifi(iface: String?): Boolean {
+        if (iface == null) return false
+        if (iface.startsWith("wlan")) return true
+        if (iface.startsWith("eth")) return false
+        return runCatching {
+            val cm = getSystemService(ConnectivityManager::class.java)
+            val active = cm?.activeNetwork ?: return false
+            cm.getLinkProperties(active)?.interfaceName.equals(iface, ignoreCase = true) &&
+                cm.getNetworkCapabilities(active)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true
+        }.getOrDefault(false)
+    }
+
+    @Volatile private var discoveryOnWifi = false
+
+    @Synchronized
+    private fun updateDiscoveryWifiLock(foreground: Boolean) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return
+        if (!foreground || destroyed || !discoveryOnWifi || nsdManager?.selfAnnouncing != true) {
+            discoveryWifiLock?.let { runCatching { if (it.isHeld) it.release() } }
+            discoveryWifiLock = null
+        } else if (discoveryWifiLock == null) {
+            val manager = applicationContext.getSystemService(WifiManager::class.java) ?: return
+            discoveryWifiLock = runCatching {
+                manager.createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "QuickScreenDiscovery").apply {
+                    setReferenceCounted(false)
+                    acquire()
+                }
+            }.getOrNull()
+        }
+    }
+
+    private fun renewMulticastLock() {
+        val manager = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return
+        val fresh = runCatching {
+            manager.createMulticastLock("quickscreen_multicast").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        }.getOrElse {
+            Log.w(TAG, "Multicast lock unavailable")
+            return
+        }
+        val old = multicastLock
+        multicastLock = fresh
+        runCatching { if (old?.isHeld == true) old.release() }
+    }
+
+    private fun discoveryIdle() = !destroyed && coordinator.state.value.state == CastState.IDLE
+
+    private fun advertisedServices(): Map<DiscoveryService, DiscoveryEndpoint?> = buildMap {
+        if (coreBridge.isListening) put(DiscoveryService.DIRECT, directPublishedName?.let { DiscoveryEndpoint(it, coreBridge.boundTcpPort) })
+        if (uxPlayBridge.availability.value.listening) {
+            for (service in listOf(DiscoveryService.AIRPLAY, DiscoveryService.RAOP)) {
+                put(service, uxPlayBridge.publishedEndpoint(service.type))
+            }
+        }
+    }
+
+    private fun startDiscoveryMonitor() {
+        val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        serviceScope.launch(Dispatchers.IO) {
+            val evidence = DiscoveryEvidence()
+            var lastProbeSummary = ""
+            val watchdog = DiscoveryWatchdog()
+            var nextProbe = SystemClock.elapsedRealtime() + 20_000L
+            var lastTick = SystemClock.elapsedRealtime()
+            while (isActive && !destroyed) {
+                try {
+                    val now = SystemClock.elapsedRealtime()
+                    // Deep sleep may preserve both the IP and network handle.
+                    if (now - lastTick > 30_000L) watchdog.sample(now, null, false, null)
+                    lastTick = now
+                    val ip = detectLanIpv4()
+                    val network = cm?.activeNetwork
+                    val iface = if (ip.isBlank()) null else findInterfaceNameForIp(ip)
+                    val link = iface?.let { "$it/$ip/${network?.networkHandle}" }
+                    val wifi = isDiscoveryWifi(iface)
+                    discoveryOnWifi = wifi
+                    updateDiscoveryWifiLock(coordinator.state.value.appInForeground)
+                    val path = nsdManager?.path
+                    var canSwitch = false
+                    val missing = if (link != null && discoveryIdle() && now >= nextProbe) {
+                        nextProbe = now + 20_000L
+                        val services = advertisedServices()
+                        val registered = services.mapNotNull { (k, v) -> v?.let { k to it } }.toMap()
+                        val replies = runCatching { DiscoveryProbe.query(ip, registered) }.getOrNull()
+                        val silent = registered.filter { (type, endpoint) -> replies?.seen(type, endpoint.name) != true }.keys
+                        val resolved = replies?.resolved(registered).orEmpty()
+                        val lockMissing = wifi && multicastLock?.isHeld != true
+                        // An unavailable probe socket or Wi-Fi lock is not proof
+                        // that the responder is broken. Registration failures still count.
+                        if (lockMissing) renewMulticastLock()
+                        canSwitch = nsdManager?.canSwitch == true
+                        val failed = if (replies == null || lockMissing) services.keys - registered.keys else {
+                            evidence.missing("$link/$path", services.keys, registered.keys, silent, resolved)
+                        }
+                        if (BuildConfig.DEBUG) {
+                            val summary = "path=$path registered=${registered.keys} local=${registered.keys - silent} resolved=$resolved failed=$failed"
+                            if (summary != lastProbeSummary) Log.d(TAG, "Discovery check $summary")
+                            lastProbeSummary = summary
+                        }
+                        failed
+                    } else null
+                    val repair = watchdog.sample(
+                        now, link, discoveryIdle(), missing, wifi,
+                        selfAnnouncing = nsdManager?.selfAnnouncing == true,
+                        canSwitch = canSwitch,
+                    )
+                    if (repair != null && ip == detectLanIpv4() && network == cm?.activeNetwork) {
+                        withContext(Dispatchers.Main) {
+                            if (discoveryIdle() && path == nsdManager?.path) refreshDiscovery(repair, wifi)
+                        }
+                    }
+                } catch (e: Exception) {
+                    if (!isActive) break
+                    Log.w(TAG, "Discovery check failed: ${e.javaClass.simpleName}")
+                }
+                delay(5_000L)
+            }
+        }
+    }
+
+    private fun refreshDiscovery(repair: DiscoveryRepair, wifi: Boolean) {
+        if (wifi) renewMulticastLock()
+        if (repair.services.size == DiscoveryService.entries.size) nsdManager?.reset(repair.reason)
+        // Once reset has been queued, complete the batch or a cast starting between
+        // registrations can leave one of the services unpublished until the next repair.
+        for (service in repair.services) {
+            when (service) {
+                DiscoveryService.DIRECT -> synchronized(this) {
+                    if (coreBridge.isListening) {
+                        // A missing service needs a fresh probe even when its TXT is unchanged.
+                        unregisterNsdLocked()
+                        reRegisterNsdService(lastMdnsBroadcastName, lastMdnsTxtRecords, coreBridge.boundTcpPort)
+                    }
+                }
+                else -> if (uxPlayBridge.availability.value.listening) uxPlayBridge.refreshAdvertisement(service.type)
+            }
+        }
+        Log.i(TAG, "Discovery refresh reason=${repair.reason} services=${repair.services}")
     }
 
     private fun observeForegroundActivation() {
         serviceScope.launch {
             var lastActivatedSessionId: String? = null
             coordinator.state.collect { snap ->
+                updateDiscoveryWifiLock(snap.appInForeground)
                 val isActiveCast = snap.state == CastState.CASTING_QSD ||
                     snap.state == CastState.CASTING_AP_MIRROR ||
                     snap.state == CastState.CASTING_AP_VIDEO
@@ -589,6 +739,8 @@ class QuickScreenForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int = START_STICKY
 
     override fun onDestroy() {
+        destroyed = true
+        updateDiscoveryWifiLock(false)
         ActiveRuntime.detach(this)
         displayListener?.let { listener ->
             runCatching { displayManager?.unregisterDisplayListener(listener) }
@@ -599,6 +751,7 @@ class QuickScreenForegroundService : Service() {
         runCatching { if (::dlnaServer.isInitialized) dlnaServer.stop() }
         runCatching { webServer.stop() }
         runCatching { uxPlayBridge.stop() }
+        nsdManager?.close()
         runCatching { coreBridge.stopReceiver() }
         runCatching {
             multicastLock?.let { lock ->
@@ -781,8 +934,8 @@ class QuickScreenForegroundService : Service() {
         attempt: Int = 0,
     ) {
         val mgr = nsdManager ?: return
-        if (boundPort <= 0 || !::webServer.isInitialized) return
-        unregisterNsdLocked()
+        if (destroyed || boundPort <= 0 || !::webServer.isInitialized) return
+        val previous = registrationListener
         val info = NsdServiceInfo().apply {
             serviceName = directMdnsInstanceName(broadcastName)
             serviceType = "_quickscreen._tcp."
@@ -794,11 +947,19 @@ class QuickScreenForegroundService : Service() {
             coreBridge.certSha256?.takeIf { it.isNotBlank() }?.let { setAttribute("cert", it) }
         }
         val listener = object : NsdManager.RegistrationListener {
+            private fun published(name: String?) {
+                synchronized(this@QuickScreenForegroundService) {
+                    if (registrationListener === this) directPublishedName = name
+                }
+            }
+
             override fun onServiceRegistered(serviceInfo: NsdServiceInfo) {
-                Log.i(TAG, "Direct mDNS registered: '${serviceInfo.serviceName}':$boundPort")
+                published(serviceInfo.serviceName)
+                Log.i(TAG, "Direct mDNS registered on port $boundPort")
             }
 
             override fun onRegistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
+                published(null)
                 Log.w(TAG, "Direct mDNS register failed: $errorCode")
                 if (attempt >= 5) return
                 val failed = this
@@ -812,17 +973,19 @@ class QuickScreenForegroundService : Service() {
                 }
             }
 
-            override fun onServiceUnregistered(serviceInfo: NsdServiceInfo) = Unit
+            override fun onServiceUnregistered(serviceInfo: NsdServiceInfo) = published(null)
             override fun onUnregistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) = Unit
         }
+        directPublishedName = null
         registrationListener = listener
-        runCatching { mgr.registerService(info, NsdManager.PROTOCOL_DNS_SD, listener) }
+        runCatching { mgr.registerService(info, listener, previous) }
             .onFailure { listener.onRegistrationFailed(info, NsdManager.FAILURE_INTERNAL_ERROR) }
     }
 
     @Synchronized
     private fun unregisterNsdLocked() {
         val listener = registrationListener ?: return
+        directPublishedName = null
         registrationListener = null
         runCatching { nsdManager?.unregisterService(listener) }
     }

@@ -1,0 +1,3 @@
+# MyGo v0.10 checks the exact generated Go header, including its LF terminator.
+windows/internal/qsengine/*.go text eol=lf
+windows/internal/qsengine/rust/src/mygo.rs text eol=lf

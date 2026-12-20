@@ -1,6 +1,7 @@
 package com.quickscreen.tv.web
 
 import com.quickscreen.tv.config.WallpaperItem
+import com.quickscreen.tv.config.wallpaperCompanions
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
@@ -96,10 +97,46 @@ class MediaStorageService(
         return WallpaperItem(id = id, file = "media/$fileName", label = deriveLabel(originalFileName, id))
     }
 
+    val maxHeicBytes = 24L * 1024 * 1024
+
+    fun saveHeic(parts: Map<String, Path>, originalName: String?, ratio: Float): WallpaperItem {
+        val hdr = ratio > 1f
+        val expected = if (hdr) setOf("original", "base", "gain") else setOf("original", "base")
+        if (ratio !in 1f..16f || parts.keys != expected) throw MediaStorageException("Invalid HEIC components")
+        val original = parts.getValue("original")
+        val header = readHeaderBytes(original, 32)
+        if (Files.size(original) !in 16..maxHeicBytes || header.size < 16 ||
+            String(header, 4, 4, Charsets.US_ASCII) != "ftyp" ||
+            String(header, 8, 4, Charsets.US_ASCII) !in setOf("heic", "heix", "mif1", "hevc", "hevx")) {
+            throw MediaStorageException("Invalid HEIC original")
+        }
+        for ((name, image) in parts) {
+            if (name != "original" && (Files.size(image) !in 4..maxWallpaperBytes || !isJpeg(readHeaderBytes(image, 16))))
+                throw MediaStorageException("Invalid HEIC rendition")
+        }
+        val id = "wp-" + UUID.randomUUID().toString().replace("-", "").take(10)
+        val file = if (hdr) "$id.hdr.jpg" else "$id.heic.jpg"
+        try {
+            moveIntoMediaDir(original, mediaDir.resolve("$id.heic"))
+            if (hdr) moveIntoMediaDir(parts.getValue("gain"), mediaDir.resolve("$id.gain"))
+            moveIntoMediaDir(parts.getValue("base"), mediaDir.resolve(file))
+        } catch (failure: Exception) {
+            deleteMediaFile(file)
+            throw failure
+        }
+        return WallpaperItem(id, "media/$file", deriveLabel(originalName, id), ratio)
+    }
+
+    // Original HEICs can contain GPS data. Only the metadata-free preview is public.
+    fun publicMediaFile(name: String): Path? =
+        if (name.lowercase().removeSuffix(".tmp").endsWith(".heic") ||
+            name.lowercase().removeSuffix(".tmp").endsWith(".gain")) null else resolveSafeMediaFile(name)
+
     fun deleteMediaFile(relativeMediaPath: String) {
         if (relativeMediaPath.startsWith("builtin://")) return
         val fileName = relativeMediaPath.removePrefix("media/")
         resolveSafeMediaFile(fileName)?.let { Files.deleteIfExists(it) }
+        wallpaperCompanions(fileName).forEach { Files.deleteIfExists(mediaDir.resolve(it)) }
     }
 
     fun resolveSafeMediaFile(fileName: String): Path? {

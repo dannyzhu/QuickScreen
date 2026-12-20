@@ -1,6 +1,8 @@
 package com.quickscreen.tv.ui
 
 import android.graphics.BitmapFactory
+import android.os.Build
+import android.util.Log
 import android.media.ExifInterface
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -29,6 +31,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -42,6 +45,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -54,8 +58,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.Coil
 import coil.compose.AsyncImage
+import coil.request.CachePolicy
 import coil.request.ImageRequest
 import coil.size.Precision
+import coil.size.Scale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -83,7 +89,6 @@ internal fun buildMediaFileCacheKey(file: File): String =
     "${file.absolutePath}:${file.lastModified()}:${file.length()}"
 
 internal const val WALLPAPER_CROSSFADE_DURATION_MS = 1_200
-internal const val WALLPAPER_DECODE_GUARD_TIMEOUT_MS = 600L
 
 internal data class WallpaperLayerAlphas(
     val outgoingAlpha: Float,
@@ -181,12 +186,14 @@ internal fun reduceWallpaperTargetChanged(
  * Promotes a decoded `pending` slide into `active` and moves the previous `active` slide into `outgoing`,
  * triggering a crossfade animation.
  */
-internal fun reduceWallpaperPendingReady(
+internal fun reduceWallpaperDecodeFinished(
     state: WallpaperCrossfadeState,
     readyKey: String,
+    success: Boolean = true,
 ): Pair<WallpaperCrossfadeState, Boolean> {
     val pending = state.pending ?: return state to false
     if (pending.slideKey != readyKey) return state to false
+    if (!success) return state.copy(pending = null) to false
     return WallpaperCrossfadeState(
         active = pending,
         outgoing = state.active,
@@ -441,14 +448,42 @@ internal fun decodeOrientedImageBounds(
     }
 }.getOrNull()
 
+internal fun wallpaperIndex(current: Int, count: Int, intervalSec: Int): Int = when {
+    count <= 0 -> -1
+    intervalSec <= 0 -> 0
+    else -> current.coerceIn(0, count - 1)
+}
+
+internal fun wallpaperRequest(
+    context: android.content.Context,
+    file: File,
+    key: String,
+    uhd: Boolean,
+): ImageRequest = ImageRequest.Builder(context)
+    .data(file)
+    .size(if (uhd) 3840 else 1920, if (uhd) 2160 else 1080)
+    .scale(Scale.FIT)
+    .precision(Precision.INEXACT)
+    .apply {
+        // Pre-O has a small combined bitmap budget. The active and fading painters
+        // own their images until the fade finishes; do not pin old slides too.
+        if (uhd && Build.VERSION.SDK_INT < 26) memoryCachePolicy(CachePolicy.DISABLED)
+    }
+    .memoryCacheKey(if (uhd) "uhd:$key" else "hd:$key")
+    .diskCacheKey(key)
+    .build()
+
 @Composable
 fun StandbyScreen(
     uiState: QuickScreenUiState,
     mediaDir: File,
     modifier: Modifier = Modifier,
+    uhd: Boolean = false,
+    onWallpaperDecoded: (Pair<Int, Int>?) -> Unit = {},
     onActiveWallpaperChanged: (String?) -> Unit = {},
 ) {
     val cfg = uiState.config
+    val wallpaperGl = LocalWallpaperGl.current
     val style = uiState.effectiveStyle
     var nowMillis by remember { mutableStateOf(System.currentTimeMillis()) }
     var activeWallpaperIdx by remember { mutableIntStateOf(0) }
@@ -460,26 +495,18 @@ fun StandbyScreen(
         }
     }
 
-    // Immediately clamp index on wallpaper deletion and drive slideshow rotation
-    LaunchedEffect(cfg.wallpapers.items, cfg.wallpapers.intervalSec) {
-        val count = cfg.wallpapers.items.size
-        if (count == 0) {
-            activeWallpaperIdx = 0
-            return@LaunchedEffect
-        }
-        if (activeWallpaperIdx >= count) {
-            activeWallpaperIdx = count - 1
-        }
-        if (count <= 1 || cfg.wallpapers.intervalSec <= 0) {
-            return@LaunchedEffect
-        }
+    val count = cfg.wallpapers.items.size
+    val interval = cfg.wallpapers.intervalSec
+    val safeIndex = wallpaperIndex(activeWallpaperIdx, count, interval)
+    LaunchedEffect(cfg.wallpapers.items, interval) {
+        activeWallpaperIdx = safeIndex.coerceAtLeast(0)
+        if (count <= 1 || interval <= 0) return@LaunchedEffect
         while (true) {
-            delay(cfg.wallpapers.intervalSec * 1_000L)
+            delay(interval * 1_000L)
             activeWallpaperIdx = (activeWallpaperIdx + 1) % count
         }
     }
 
-    val safeIndex = if (cfg.wallpapers.items.isEmpty()) -1 else activeWallpaperIdx.coerceIn(0, cfg.wallpapers.items.lastIndex)
     val currentWallpaper = if (safeIndex >= 0) cfg.wallpapers.items[safeIndex] else null
     val hasCustomPoster = remember(cfg.wallpapers.items, mediaDir) {
         cfg.wallpapers.items.any { item ->
@@ -494,20 +521,17 @@ fun StandbyScreen(
 
     // Preload the next scheduled wallpaper into Coil memory cache so slideshow crossfades start instantly.
     val preloadContext = LocalContext.current
-    LaunchedEffect(safeIndex, cfg.wallpapers.items, mediaDir) {
+    LaunchedEffect(safeIndex, cfg.wallpapers.items, interval, mediaDir, uhd, cfg.display.layout, wallpaperGl) {
+        if (wallpaperGl != null) return@LaunchedEffect
         val items = cfg.wallpapers.items
-        if (items.size > 1 && safeIndex >= 0) {
+        // A third UHD bitmap during a crossfade can exhaust the pre-O Java heap.
+        if (uhd && Build.VERSION.SDK_INT < 26) return@LaunchedEffect
+        if (interval > 0 && items.size > 1 && safeIndex >= 0 && cfg.display.layout != "guide") {
             val nextFile = items[(safeIndex + 1) % items.size].file
             val nextSpec = resolveWallpaperSlideSpec(nextFile, mediaDir)
             if (nextSpec.localFile != null) {
-                val preloadReq = ImageRequest.Builder(preloadContext)
-                    .data(nextSpec.localFile)
-                    .size(2560, 2560)
-                    .precision(Precision.INEXACT)
-                    .memoryCacheKey(nextSpec.slideKey)
-                    .diskCacheKey(nextSpec.slideKey)
-                    .build()
-                Coil.imageLoader(preloadContext).enqueue(preloadReq)
+                val preloadReq = wallpaperRequest(preloadContext, nextSpec.localFile, nextSpec.slideKey, uhd)
+                Coil.imageLoader(preloadContext).execute(preloadReq)
             }
         }
     }
@@ -517,22 +541,23 @@ fun StandbyScreen(
     val rightFraction = (style.panelWidthPct / 100f).coerceIn(0.24f, 0.58f)
     val leftFraction = (1f - rightFraction).coerceIn(0.42f, 0.76f)
 
-    Box(
-        modifier = modifier
-            .fillMaxSize()
-            .background(
-                Brush.linearGradient(
-                    listOf(Color(0xFF090E1A), Color(0xFF121C33), Color(0xFF0B1324)),
-                ),
-            ),
-    ) {
+    // Immersive wallpaper already paints an opaque backdrop, including while loading.
+    val background = if (cfg.display.layout == "immersive") Modifier else Modifier.background(
+        Brush.linearGradient(listOf(Color(0xFF090E1A), Color(0xFF121C33), Color(0xFF0B1324))),
+    )
+    Box(modifier = modifier.fillMaxSize().then(background)) {
         when (cfg.display.layout) {
             "immersive" -> {
                 val bgAlpha = style.panelBgOpacityPct.coerceIn(0, 100) / 100f
-                WallpaperSurface(
+                if (wallpaperGl != null) {
+                    wallpaperGl.Load(resolveWallpaperSlideSpec(currentWallpaper?.file, mediaDir),
+                        currentWallpaper?.hdrHeadroom ?: 1f, onWallpaperDecoded)
+                } else WallpaperSurface(
                     wallpaperFile = currentWallpaper?.file,
                     fitMode = cfg.wallpapers.fitMode,
                     mediaDir = mediaDir,
+                    uhd = uhd,
+                    onWallpaperDecoded = onWallpaperDecoded,
                     dynamicMotion = cfg.wallpapers.dynamicMotion,
                     modifier = Modifier.fillMaxSize(),
                 )
@@ -638,6 +663,8 @@ fun StandbyScreen(
                             wallpaperFile = currentWallpaper?.file,
                             fitMode = cfg.wallpapers.fitMode,
                             mediaDir = mediaDir,
+                            uhd = uhd,
+                            onWallpaperDecoded = onWallpaperDecoded,
                             dynamicMotion = cfg.wallpapers.dynamicMotion,
                             modifier = Modifier
                                 .weight(leftFraction)
@@ -1028,13 +1055,30 @@ private fun BrandInfoPanel(
 }
 
 @Composable
+internal fun WallpaperLayers(
+    state: WallpaperCrossfadeState,
+    content: @Composable (WallpaperSlideSpec) -> Unit,
+) {
+    // Keys are scoped to one call site. Changing roles must not recreate the painter,
+    // image bounds or running pan/zoom animation while the slide is still visible.
+    for (slide in listOfNotNull(state.outgoing, state.active, state.pending)) {
+        key(slide.slideKey) { content(slide) }
+    }
+}
+
+@Composable
 private fun WallpaperSurface(
     wallpaperFile: String?,
     fitMode: String,
     mediaDir: File,
-    dynamicMotion: Boolean = true,
+    uhd: Boolean,
+    onWallpaperDecoded: (Pair<Int, Int>?) -> Unit,
     modifier: Modifier = Modifier,
+    dynamicMotion: Boolean = true,
 ) {
+    DisposableEffect(Unit) {
+        onDispose { onWallpaperDecoded(null) }
+    }
     val targetSpec = resolveWallpaperSlideSpec(wallpaperFile, mediaDir)
     var crossfadeState by remember { mutableStateOf(WallpaperCrossfadeState(active = targetSpec)) }
     val fadeProgress = remember { Animatable(1f) }
@@ -1045,17 +1089,8 @@ private fun WallpaperSurface(
         crossfadeState = nextState
     }
 
-    // Safety guard: if a pending local file takes unusually long to decode or fails without callback,
-    // promote it anyway so slideshow rotation never stalls.
-    val pendingKey = crossfadeState.pending?.slideKey
-    LaunchedEffect(pendingKey) {
-        if (pendingKey != null) {
-            delay(WALLPAPER_DECODE_GUARD_TIMEOUT_MS)
-            val (nextState, _) = reduceWallpaperPendingReady(crossfadeState, pendingKey)
-            crossfadeState = nextState
-        }
-    }
-
+    // Only a successful decode can replace the current image. The slideshow timer
+    // keeps advancing independently, so a hung request is superseded at the next tick.
     LaunchedEffect(crossfadeState.fadeGen) {
         val gen = crossfadeState.fadeGen
         if (gen > 0 && crossfadeState.outgoing != null) {
@@ -1082,61 +1117,35 @@ private fun WallpaperSurface(
         val viewportWidthPx = with(density) { maxWidth.toPx() }
         val viewportHeightPx = with(density) { maxHeight.toPx() }
 
-        val progress = when {
-            crossfadeState.outgoing == null -> 1f
-            activeAnimGen != crossfadeState.fadeGen -> 0f
-            else -> fadeProgress.value
-        }
-        val alphas = computeWallpaperCrossfadeAlphas(
-            progress = progress,
-            fitMode = fitMode,
-            incomingIsFullBleedImage = crossfadeState.active.localFile != null,
-        )
-
-        // 1. Outgoing slide (fading out underneath while preserving its independent Ken Burns motion)
-        val outgoing = crossfadeState.outgoing
-        if (outgoing != null) {
-            key(outgoing.slideKey) {
-                WallpaperSlideLayer(
-                    spec = outgoing,
-                    fitMode = fitMode,
-                    dynamicMotion = dynamicMotion,
-                    viewportWidthPx = viewportWidthPx,
-                    viewportHeightPx = viewportHeightPx,
-                    layerAlpha = alphas.outgoingAlpha,
-                )
-            }
-        }
-
-        // 2. Active slide (fading in smoothly on top, or steady at alpha = 1f)
-        key(crossfadeState.active.slideKey) {
+        val state = crossfadeState
+        WallpaperLayers(state) { slide ->
             WallpaperSlideLayer(
-                spec = crossfadeState.active,
+                spec = slide,
+                uhd = uhd,
                 fitMode = fitMode,
                 dynamicMotion = dynamicMotion,
                 viewportWidthPx = viewportWidthPx,
                 viewportHeightPx = viewportHeightPx,
-                layerAlpha = if (outgoing != null) alphas.incomingAlpha else 1f,
+                layerAlpha = {
+                    when {
+                        slide == state.pending -> 0f
+                        state.outgoing == null -> 1f
+                        else -> {
+                            val alphas = computeWallpaperCrossfadeAlphas(
+                                progress = if (activeAnimGen == state.fadeGen) fadeProgress.value else 0f,
+                                fitMode = fitMode,
+                                incomingIsFullBleedImage = state.active.localFile != null,
+                            )
+                            if (slide == state.outgoing) alphas.outgoingAlpha else alphas.incomingAlpha
+                        }
+                    }
+                },
+                active = slide == state.active,
+                onWallpaperDecoded = onWallpaperDecoded,
+                onDecodeFinished = { success ->
+                    crossfadeState = reduceWallpaperDecodeFinished(crossfadeState, slide.slideKey, success).first
+                },
             )
-        }
-
-        // 3. Pending slide (pre-decoding invisibly at alpha = 0f to guarantee zero black flash)
-        val pending = crossfadeState.pending
-        if (pending != null) {
-            key(pending.slideKey) {
-                WallpaperSlideLayer(
-                    spec = pending,
-                    fitMode = fitMode,
-                    dynamicMotion = dynamicMotion,
-                    viewportWidthPx = viewportWidthPx,
-                    viewportHeightPx = viewportHeightPx,
-                    layerAlpha = 0f,
-                    onImageReady = {
-                        val (nextState, _) = reduceWallpaperPendingReady(crossfadeState, pending.slideKey)
-                        crossfadeState = nextState
-                    },
-                )
-            }
         }
     }
 }
@@ -1144,12 +1153,15 @@ private fun WallpaperSurface(
 @Composable
 private fun WallpaperSlideLayer(
     spec: WallpaperSlideSpec,
+    uhd: Boolean,
     fitMode: String,
     dynamicMotion: Boolean,
     viewportWidthPx: Float,
     viewportHeightPx: Float,
-    layerAlpha: Float,
-    onImageReady: (() -> Unit)? = null,
+    layerAlpha: () -> Float,
+    active: Boolean,
+    onWallpaperDecoded: (Pair<Int, Int>?) -> Unit,
+    onDecodeFinished: (Boolean) -> Unit,
 ) {
     val contentScale = if (fitMode == "contain") ContentScale.Fit else ContentScale.Crop
     val localFile = spec.localFile
@@ -1172,6 +1184,10 @@ private fun WallpaperSlideLayer(
 
     val invertDirection = ((spec.wallpaperFile?.hashCode() ?: 0) and 1) != 0
 
+    var loadedBounds by remember(spec.slideKey, uhd) { mutableStateOf<Pair<Int, Int>?>(null) }
+    LaunchedEffect(active, loadedBounds) {
+        if (active) onWallpaperDecoded(loadedBounds)
+    }
     if (localFile != null) {
         val context = LocalContext.current
         val wpCacheKey = spec.slideKey
@@ -1179,7 +1195,6 @@ private fun WallpaperSlideLayer(
         LaunchedEffect(wpCacheKey) {
             headerBounds = withContext(Dispatchers.IO) { decodeOrientedImageBounds(localFile) }
         }
-        var loadedBounds by remember(wpCacheKey) { mutableStateOf<Pair<Int, Int>?>(null) }
         val imageBounds = headerBounds ?: loadedBounds
         val imgW = imageBounds?.first ?: 0
         val imgH = imageBounds?.second ?: 0
@@ -1201,32 +1216,36 @@ private fun WallpaperSlideLayer(
             Modifier.fillMaxSize()
         }
 
-        val wpRequest = remember(context, wpCacheKey) {
-            ImageRequest.Builder(context)
-                .data(localFile)
-                .size(2560, 2560)
-                .precision(Precision.INEXACT)
-                .memoryCacheKey(wpCacheKey)
-                .diskCacheKey(wpCacheKey)
-                .build()
+        var requestUhd by remember(wpCacheKey, uhd) { mutableStateOf(uhd) }
+        val wpRequest = remember(context, wpCacheKey, requestUhd) {
+            wallpaperRequest(context, localFile, wpCacheKey, requestUhd)
         }
         AsyncImage(
             model = wpRequest,
             contentDescription = "待机壁纸",
             contentScale = contentScale,
             onSuccess = { state ->
-                if (headerBounds == null) {
-                    val drawable = state.result.drawable
-                    if (drawable.intrinsicWidth > 0 && drawable.intrinsicHeight > 0) {
-                        loadedBounds = drawable.intrinsicWidth to drawable.intrinsicHeight
-                    }
+                val drawable = state.result.drawable
+                val bitmap = (drawable as? android.graphics.drawable.BitmapDrawable)?.bitmap
+                val w = bitmap?.width ?: drawable.intrinsicWidth
+                val h = bitmap?.height ?: drawable.intrinsicHeight
+                if (w > 0 && h > 0) {
+                    loadedBounds = w to h
                 }
-                onImageReady?.invoke()
+                onDecodeFinished(true)
             },
             onError = {
-                onImageReady?.invoke()
+                if (requestUhd) {
+                    Log.w("QuickScreenDisplay", "Retrying wallpaper at HD")
+                    requestUhd = false
+                } else {
+                    onDecodeFinished(false)
+                }
             },
             modifier = surfaceModifier.graphicsLayer {
+                // A slide is one bitmap. Apply alpha to that draw instead of allocating
+                // another full-size translucent render target during every crossfade.
+                compositingStrategy = CompositingStrategy.ModulateAlpha
                 val phase = motionPhaseState?.value ?: 0f
                 val frame = computeWallpaperMotionFrame(
                     dynamicMotionEnabled = dynamicMotion,
@@ -1238,7 +1257,7 @@ private fun WallpaperSlideLayer(
                     phase = phase,
                     invertDirection = invertDirection,
                 )
-                alpha = layerAlpha.coerceIn(0f, 1f)
+                alpha = layerAlpha().coerceIn(0f, 1f)
                 scaleX = frame.scale
                 scaleY = frame.scale
                 translationX = frame.translationXPx
@@ -1246,14 +1265,11 @@ private fun WallpaperSlideLayer(
             },
         )
     } else {
-        LaunchedEffect(spec.slideKey) {
-            onImageReady?.invoke()
-        }
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .graphicsLayer {
-                    alpha = layerAlpha.coerceIn(0f, 1f)
+                    alpha = layerAlpha().coerceIn(0f, 1f)
                     if (dynamicMotion) {
                         val phase = motionPhaseState?.value ?: 0f
                         val frame = computeWallpaperMotionFrame(

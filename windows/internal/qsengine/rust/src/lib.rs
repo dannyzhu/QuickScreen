@@ -21,7 +21,7 @@ use std::time::Duration;
 use tokio::runtime::{Builder as RuntimeBuilder, Runtime};
 use tokio::sync::broadcast::error::RecvError;
 
-const OFFLINE_FAVORITE_PROBE_INTERVAL: Duration = Duration::from_secs(10);
+const OFFLINE_FAVORITE_PROBE_INTERVAL: Duration = Duration::from_secs(5);
 
 pub fn make_engine() -> Result<Arc<dyn Engine>, Error> {
     let rt = RuntimeBuilder::new_multi_thread()
@@ -574,6 +574,18 @@ impl Engine for NativeEngine {
     fn set_tray_only_mode(&self, enabled: bool) -> Result<String, Error> {
         let coord = self.coord()?;
         coord.set_tray_only_mode(enabled);
+        Ok(self.snapshot_json(&coord))
+    }
+
+    fn set_fixed_fps(&self, fps: u32) -> Result<String, Error> {
+        let coord = self.coord()?;
+        coord.set_fixed_fps(fps);
+        Ok(self.snapshot_json(&coord))
+    }
+
+    fn set_auto_reduce_resolution(&self, enabled: bool) -> Result<String, Error> {
+        let coord = self.coord()?;
+        coord.set_auto_reduce_resolution(enabled);
         Ok(self.snapshot_json(&coord))
     }
 

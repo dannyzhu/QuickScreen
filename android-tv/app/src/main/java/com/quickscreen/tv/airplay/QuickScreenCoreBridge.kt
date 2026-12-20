@@ -142,9 +142,21 @@ class QuickScreenCoreBridge(
         polling.set(true)
 
         eventThread = Thread({
+            var nextReport = 0L
             while (polling.get() && !Thread.currentThread().isInterrupted) {
                 val activePtr = synchronized(handleLock) { handlePtr }
                 if (activePtr == 0L) break
+                val timing = videoDecoder.timing
+                if (timing != null && System.nanoTime() >= nextReport) {
+                    nextReport = System.nanoTime() + 250_000_000L
+                    val session = coordinator.state.value
+                    if (session.state == CastState.CASTING_QSD && session.sessionId != null) {
+                        runCatching {
+                            val sample = timing.snapshot(videoDecoder.snapshotStats())
+                            nativeUpdateDecoderSample(activePtr, session.sessionId.orEmpty(), sample.toString())
+                        }
+                    }
+                }
                 val eventJson = nativePollEvent(activePtr, 100) ?: continue
                 handleReceiverEventJson(eventJson)
             }
@@ -166,6 +178,7 @@ class QuickScreenCoreBridge(
                 val ptsUs = meta[1] * 1_000L
                 val isKey = meta[2] != 0L
                 val isConfig = meta[3] != 0L
+                if (!isConfig) videoDecoder.timing?.arrive(meta[0], ptsUs, keyframe = isKey)
                 videoDecoder.submitAnnexBFrame(
                     nalBytes = frame,
                     ptsUs = ptsUs,
@@ -413,6 +426,7 @@ class QuickScreenCoreBridge(
     private external fun nativeSetExternalBusy(handlePtr: Long, casterNameOrNull: String?): Int
     private external fun nativePreemptActive(handlePtr: Long, byClientName: String): Int
     private external fun nativeForceDisconnect(handlePtr: Long): Int
+    private external fun nativeUpdateDecoderSample(handlePtr: Long, sessionId: String, json: String): Int
     private external fun nativeRequestKeyframe(handlePtr: Long): Int
     private external fun nativeReceiverStop(handlePtr: Long)
     private external fun nativeEncodeQuickCode(ipv4: String, port: Int): String?

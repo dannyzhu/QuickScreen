@@ -20,21 +20,23 @@ use std::io::Write;
 use std::time::{Duration, Instant};
 
 use quickscreen_win_kit::{CaptureBackendError, EncodedVideoFrame, VideoCodec};
-use windows::core::{GUID, Interface};
+use windows::core::{Interface, GUID};
 use windows::Win32::Media::MediaFoundation::{
-    ICodecAPI, IMFActivate, IMFMediaEventGenerator, IMFSample, IMFTransform, MFCreateMediaType,
-    MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFShutdown, MFStartup, MFTEnumEx,
-    MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
-    CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncMPVDefaultBPictureCount,
-    CODECAPI_AVEncMPVGOPSize, CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode,
-    METransformHaveOutput, METransformNeedInput,
-    MFSTARTUP_NOSOCKET, MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG, MFT_ENUM_FLAG_HARDWARE,
-    MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_INPUT_STREAM_INFO,
-    MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
-    MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_END_STREAMING,
-    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
-    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MF_E_NO_EVENTS_AVAILABLE,
-    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_EVENT_FLAG_NO_WAIT,
+    eAVEncCommonRateControlMode_CBR, CODECAPI_AVEncCommonBufferSize,
+    CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonRateControlMode,
+    CODECAPI_AVEncCommonQualityVsSpeed, CODECAPI_AVEncVideoMinQP,
+    CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
+    CODECAPI_AVEncNumWorkerThreads, CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode,
+    ICodecAPI, IMFActivate, IMFMediaEventGenerator, IMFSample, IMFTransform, METransformHaveOutput,
+    METransformNeedInput, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
+    MFMediaType_Video, MFShutdown, MFStartup, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_HEVC,
+    MFVideoFormat_NV12, MFVideoInterlace_Progressive, MFSTARTUP_NOSOCKET,
+    MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER,
+    MFT_ENUM_FLAG_SYNCMFT, MFT_INPUT_STREAM_INFO, MFT_MESSAGE_COMMAND_FLUSH,
+    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
+    MFT_MESSAGE_NOTIFY_END_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
+    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MF_EVENT_FLAG_NO_WAIT,
+    MF_E_NO_EVENTS_AVAILABLE, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
     MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
     MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE, MF_MT_MPEG_SEQUENCE_HEADER,
     MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_TRANSFORM_ASYNC, MF_TRANSFORM_ASYNC_UNLOCK,
@@ -59,15 +61,49 @@ const CLSID_CMSH264_ENCODER_MFT: GUID = GUID::from_u128(0x6ca50344_051a_4ded_977
 const H264_PROFILE_BASE: u32 = 66;
 const H264_PROFILE_MAIN: u32 = 77;
 
+#[derive(Default)]
+struct Controls {
+    plan: Option<(u32, u32, u32)>,
+    requested: u32,
+    accepted: u32,
+    verified: u32,
+    workers_requested: u32,
+}
+
+impl Controls {
+    // Keep readback independent of setter success. Some MFTs accept a property
+    // only before streaming and later reject even a write of the same value.
+    fn set(&mut self, api: &ICodecAPI, bit: u32, key: &GUID, value: u32) {
+        self.requested |= bit;
+        unsafe {
+            if api.SetValue(key, &VARIANT::from(value)).is_ok() {
+                self.accepted |= bit;
+            }
+            if api.GetValue(key).ok().and_then(|v| u32::try_from(&v).ok()) == Some(value) {
+                self.verified |= bit;
+            }
+        }
+    }
+}
+
+fn workers() -> u32 {
+    std::thread::available_parallelism().map_or(1, |n| {
+        // Reserve a lane for acquisition. Larger guests may use more slices.
+        n.get().saturating_sub(1).clamp(1, 12) as u32
+    })
+}
+
 /// Low-latency Windows Media Foundation H.264 / H.265 encoder.
 pub struct MfVideoEncoder {
     transform: IMFTransform,
     codec_api: Option<ICodecAPI>,
+    controls: Controls,
     event_gen: Option<IMFMediaEventGenerator>,
     codec: VideoCodec,
     width: u32,
     height: u32,
     fps: u32,
+    sample_fps: u32,
     current_bitrate_kbps: u32,
     input_stride: usize,
     input_aligned_height: usize,
@@ -85,6 +121,40 @@ pub struct MfVideoEncoder {
 }
 
 impl MfVideoEncoder {
+    // Probe the actual NV12 path. A listed hardware MFT can still reject input
+    // or stall on a virtual adapter. Never invoke the normal software fallback here.
+    pub fn probe_hardware_hevc(width: u32, height: u32, fps: u32) -> bool {
+        let (w, h) = ensure_macroblock_dimensions(width, height);
+        let fps = fps.clamp(1, 120);
+        if w > 8192 || h > 8192 || unsafe { MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) }.is_err() {
+            return false;
+        }
+        let Ok(mut enc) = Self::try_create_with_flags(
+            MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
+            true,
+            true,
+            w,
+            h,
+            fps,
+            VideoCodec::H265,
+            12_000,
+        ) else {
+            unsafe {
+                let _ = MFShutdown();
+            }
+            return false;
+        };
+        let nv12 = vec![128; w as usize * h as usize * 3 / 2];
+        for i in 0..5 {
+            match enc.encode_nv12_inner(&nv12, i * 1000 / fps) {
+                Ok(frames) if frames.iter().any(|f| !f.is_codec_config) => return true,
+                Err(_) => return false,
+                _ => {}
+            }
+        }
+        false
+    }
+
     /// Creates and configures a Media Foundation encoder for `(width, height, fps, codec)`.
     /// Attempts hardware MFTs first (`MFT_ENUM_FLAG_HARDWARE`), falling back to strictly
     /// synchronous software MFTs (`MFT_ENUM_FLAG_SYNCMFT` / `CMSH264EncoderMFT`).
@@ -128,9 +198,13 @@ impl MfVideoEncoder {
         match Self::try_create_software_sync_already_started(
             safe_w,
             safe_h,
-            safe_fps,
+            safe_fps.min(30),
             codec,
-            safe_bitrate,
+            safe_bitrate.min(if safe_w.max(safe_h) > 1920 {
+                24000
+            } else {
+                14000
+            }),
         ) {
             Ok(enc) => Ok(enc),
             Err(sw_err) => {
@@ -163,9 +237,13 @@ impl MfVideoEncoder {
         match Self::try_create_software_sync_already_started(
             safe_w,
             safe_h,
-            safe_fps,
+            safe_fps.min(30),
             codec,
-            safe_bitrate,
+            safe_bitrate.min(if safe_w.max(safe_h) > 1920 {
+                24000
+            } else {
+                14000
+            }),
         ) {
             Ok(enc) => Ok(enc),
             Err(err) => {
@@ -221,12 +299,16 @@ impl MfVideoEncoder {
                     ) {
                         Ok(enc) => return Ok(enc),
                         Err(e) => {
-                            last_err = format!("CLSID_CMSH264EncoderMFT configure failed: {e} (prev: {last_err})");
+                            last_err = format!(
+                                "CLSID_CMSH264EncoderMFT configure failed: {e} (prev: {last_err})"
+                            );
                         }
                     }
                 }
                 Err(e) => {
-                    last_err = format!("CoCreateInstance(CMSH264EncoderMFT) failed: {e} (prev: {last_err})");
+                    last_err = format!(
+                        "CoCreateInstance(CMSH264EncoderMFT) failed: {e} (prev: {last_err})"
+                    );
                 }
             }
         }
@@ -277,7 +359,11 @@ impl MfVideoEncoder {
         if count == 0 || activates_ptr.is_null() {
             return Err(format!(
                 "no {} MFT registered for {:?}",
-                if is_hardware { "hardware" } else { "sync software" },
+                if is_hardware {
+                    "hardware"
+                } else {
+                    "sync software"
+                },
                 codec
             ));
         }
@@ -372,11 +458,32 @@ impl MfVideoEncoder {
                 let zero_b_frames = VARIANT::from(0u32);
                 let _ = api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &zero_b_frames);
 
-                let gop_size = VARIANT::from(fps.saturating_mul(2));
+                let gop_size =
+                    VARIANT::from(fps.saturating_mul(if width.max(height) > 1920 || width.min(height) > 1080 { if is_hardware { 4 } else { 12 } } else { 2 }));
                 let _ = api.SetValue(&CODECAPI_AVEncMPVGOPSize, &gop_size);
 
                 let mean_bps = VARIANT::from(bitrate_kbps.saturating_mul(1000));
                 let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &mean_bps);
+            }
+
+            if !is_hardware {
+                if let Some(api) = &codec_api {
+                    let _ = api.SetValue(&CODECAPI_AVEncNumWorkerThreads, &VARIANT::from(workers()));
+                    if codec == VideoCodec::H264 && (width.max(height) > 1920 || width.min(height) > 1080) {
+                        let _ = api.SetValue(&CODECAPI_AVEncCommonQualityVsSpeed, &VARIANT::from(33u32));
+                    }
+                    if codec == VideoCodec::H264 {
+                        // The H.264 HRD buffer is specified in bytes. Treat the
+                        // request as a hint: some MFTs ignore optional controls.
+                        let _ = api.SetValue(
+                            &CODECAPI_AVEncCommonRateControlMode,
+                            &VARIANT::from(eAVEncCommonRateControlMode_CBR.0 as u32),
+                        );
+                        let buffer = quickscreen_win_kit::burst_budget(bitrate_kbps);
+                        let _ =
+                            api.SetValue(&CODECAPI_AVEncCommonBufferSize, &VARIANT::from(buffer));
+                    }
+                }
             }
 
             let output_subtype = match codec {
@@ -471,7 +578,8 @@ impl MfVideoEncoder {
                 let zero_b_frames = VARIANT::from(0u32);
                 let _ = api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &zero_b_frames);
 
-                let gop_size = VARIANT::from(fps.saturating_mul(2));
+                let gop_size =
+                    VARIANT::from(fps.saturating_mul(if width.max(height) > 1920 || width.min(height) > 1080 { if is_hardware { 4 } else { 12 } } else { 2 }));
                 let _ = api.SetValue(&CODECAPI_AVEncMPVGOPSize, &gop_size);
 
                 let mean_bps = VARIANT::from(bitrate_kbps.saturating_mul(1000));
@@ -515,10 +623,12 @@ impl MfVideoEncoder {
                 transform,
                 codec_api,
                 event_gen,
+                controls: Controls::default(),
                 codec,
                 width,
                 height,
                 fps,
+                sample_fps: fps,
                 current_bitrate_kbps: bitrate_kbps,
                 input_stride,
                 input_aligned_height,
@@ -540,6 +650,18 @@ impl MfVideoEncoder {
             enc.seed_sequence_header_from_output_type();
             Ok(enc)
         }
+    }
+
+    pub fn bitrate_kbps(&self) -> u32 {
+        self.current_bitrate_kbps
+    }
+
+    pub fn set_sample_fps(&mut self, fps: u32) {
+        self.sample_fps = fps.max(1);
+    }
+
+    pub fn fps(&self) -> u32 {
+        self.fps
     }
 
     pub fn dimensions(&self) -> (u32, u32) {
@@ -565,6 +687,39 @@ impl MfVideoEncoder {
         )
     }
 
+    pub fn apply_software_controls(&mut self, timing: &mut quickscreen_win_kit::FrameTiming) {
+        let Some(api) = &self.codec_api else { return };
+        // Do not repeat a full property negotiation on every pacing change.
+        let ceiling = if self.width.max(self.height) > 1920 || self.width.min(self.height) > 1080 {
+            self.fps.max(30).saturating_mul(12)
+        } else { timing.gop_frames };
+        let plan = (self.current_bitrate_kbps, ceiling, timing.min_qp);
+        if self.controls.plan != Some(plan) {
+            let mut status = Controls { plan: Some(plan), ..Default::default() };
+            if self.codec == VideoCodec::H264 {
+                status.set(api, 64, &CODECAPI_AVEncCommonRateControlMode, eAVEncCommonRateControlMode_CBR.0 as u32);
+                status.set(api, 2, &CODECAPI_AVEncCommonBufferSize, timing.burst_bytes);
+                status.set(api, 8, &CODECAPI_AVEncVideoMinQP, timing.min_qp);
+                if self.width.max(self.height) > 1920 || self.width.min(self.height) > 1080 {
+                    status.set(api, 16, &CODECAPI_AVEncCommonQualityVsSpeed, 33);
+                }
+            }
+            status.set(api, 1, &CODECAPI_AVEncCommonMeanBitRate, self.current_bitrate_kbps.saturating_mul(1000));
+            if timing.gop_frames != 0 {
+                // Some MFTs only latch this ceiling at negotiation. Shorter
+                // adaptive intervals are driven by actual picture feedback.
+                status.set(api, 4, &CODECAPI_AVEncMPVGOPSize, ceiling);
+            }
+            status.workers_requested = workers();
+            status.set(api, 128, &CODECAPI_AVEncNumWorkerThreads, status.workers_requested);
+            self.controls = status;
+        }
+        timing.encoder_workers_requested = self.controls.workers_requested;
+        timing.controls_requested = self.controls.requested;
+        timing.controls_accepted = self.controls.accepted;
+        timing.controls_verified = self.controls.verified;
+    }
+
     /// Updates target bitrate dynamically while streaming.
     pub fn update_bitrate(&mut self, bitrate_kbps: u32) {
         let clamped = bitrate_kbps.max(500);
@@ -573,6 +728,10 @@ impl MfVideoEncoder {
             let bps = VARIANT::from(clamped.saturating_mul(1000));
             unsafe {
                 let _ = api.SetValue(&CODECAPI_AVEncCommonMeanBitRate, &bps);
+                if !self.is_hardware && self.codec == VideoCodec::H264 {
+                    let buffer = quickscreen_win_kit::burst_budget(clamped);
+                    let _ = api.SetValue(&CODECAPI_AVEncCommonBufferSize, &VARIANT::from(buffer));
+                }
             }
         }
     }
@@ -603,7 +762,10 @@ impl MfVideoEncoder {
 
         match self.encode_nv12_inner(nv12, pts_ms) {
             Ok(frames) => {
-                if can_fallback && frames.is_empty() && self.inputs_fed >= 5 && self.frame_counter == 0
+                if can_fallback
+                    && frames.is_empty()
+                    && self.inputs_fed >= 5
+                    && self.frame_counter == 0
                 {
                     append_encoder_log(&format!(
                         "MFT ({}) produced 0 frames after {} inputs; switching in-place to sync software MFT",
@@ -765,7 +927,7 @@ impl MfVideoEncoder {
                 .AddBuffer(&buffer)
                 .map_err(|e| CaptureBackendError::EncoderUnavailable(format!("AddBuffer: {e}")))?;
             let sample_time_100ns = (pts_ms as i64) * 10_000;
-            let sample_dur_100ns = 10_000_000i64 / (self.fps.max(1) as i64);
+            let sample_dur_100ns = 10_000_000i64 / (self.sample_fps as i64);
             let _ = sample.SetSampleTime(sample_time_100ns);
             let _ = sample.SetSampleDuration(sample_dur_100ns);
 
@@ -943,7 +1105,10 @@ impl MfVideoEncoder {
 
             let mut splits = self.splitter.process_annexb(&bytes, clean_point);
             if splits.is_empty() {
-                if let Ok(lp) = self.splitter.process_length_prefixed(&bytes, 4, clean_point) {
+                if let Ok(lp) = self
+                    .splitter
+                    .process_length_prefixed(&bytes, 4, clean_point)
+                {
                     splits = lp;
                 }
             }
@@ -956,7 +1121,14 @@ impl MfVideoEncoder {
                     pts_ms,
                     is_keyframe: split.is_keyframe,
                     is_codec_config: split.is_codec_config,
+                    encoder: if self.is_hardware() {
+                        quickscreen_win_kit::EncoderKind::Hardware
+                    } else {
+                        quickscreen_win_kit::EncoderKind::Software
+                    },
                     codec: self.codec,
+                    timing: Default::default(),
+                    encoded_at: None,
                     annex_b_data: split.annexb_data,
                 });
             }

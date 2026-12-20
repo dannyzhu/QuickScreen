@@ -12,6 +12,65 @@ import org.junit.Test
 import java.nio.ByteBuffer
 
 class LowLatencySurfaceDecoderTest {
+    @Test fun rendersFirstAndMostRecentWhenDecodedFramesBackUp() {
+        val codec = RecordingDecoderCodec(MediaFormat.MIMETYPE_VIDEO_AVC)
+        codec.ready.addAll(listOf(1, 2, 3, 4))
+        val decoder = LowLatencySurfaceDecoder(surfaceValidator = { true }).apply {
+            decoderCodecFactoryForTest = { codec }
+        }
+        try {
+            decoder.configureAndStart(Surface(SurfaceTexture(0)), codec.mimeType, 3840, 2160)
+            val deadline = System.nanoTime() + 1_000_000_000L
+            while (codec.outputs.size < 4 && System.nanoTime() < deadline) Thread.sleep(5)
+            assertEquals(listOf(1 to true, 2 to false, 3 to false, 4 to true), codec.outputs.toList())
+            assertEquals(200L, decoder.lastRenderedVideoPtsMs)
+        } finally {
+            decoder.release(clearCsd = true)
+        }
+    }
+
+    @Test fun debugDisplaySampleUsesFramePtsAndPlatformTimestamp() {
+        val timing = DisplayTiming()
+        timing.arrive(42, 31000, 1_000_000)
+        timing.queue(31000, 2_000_000)
+        timing.release(31000, 6_000_000)
+        val stats = SurfaceDecoderStats(decoderName = "not for export")
+        assertFalse(timing.snapshot(stats, 7_000_000).toString().contains("surface_us"))
+        timing.rendered(31000, 9_000_000, 10_500_000)
+        val report = timing.snapshot(stats, 11_000_000)
+        val frame = report["frame"] as kotlinx.serialization.json.JsonObject
+        assertEquals("42", frame["frame_id"].toString())
+        assertEquals("31", frame["pts_ms"].toString())
+        assertEquals("1000", frame["input_wait_us"].toString())
+        assertEquals("4000", frame["decode_us"].toString())
+        assertEquals("1500", frame["callback_us"].toString())
+        assertEquals("3000", frame["surface_us"].toString())
+        assertEquals("10000", frame["age_us"].toString())
+        assertFalse(report.toString().contains("not for export"))
+        timing.reset()
+        assertFalse(timing.snapshot(stats).containsKey("frame"))
+    }
+
+
+    @Test fun keyframeSurvivesLaterFramesAndExpires() {
+        val tracker = DisplayTiming()
+        val stats = SurfaceDecoderStats()
+        tracker.arrive(7, 1000, 1000, keyframe = true)
+        tracker.queue(1000, 2000)
+        tracker.release(1000, 3000)
+        tracker.arrive(8, 2000, 4000)
+        tracker.queue(2000, 5000)
+        tracker.release(2000, 6000)
+        tracker.rendered(2000, 8000)
+        tracker.rendered(1000, 7000)
+        val snap = tracker.snapshot(stats, 10000)
+        fun id(k: String) = (snap[k] as kotlinx.serialization.json.JsonObject)["frame_id"].toString()
+        assertEquals("7", id("keyframe"))
+        assertEquals("8", id("frame"))
+        assertFalse(tracker.snapshot(stats, 4_000_000_000).containsKey("keyframe"))
+        tracker.reset()
+        assertFalse(tracker.snapshot(stats, 12000).containsKey("keyframe"))
+    }
 
     private data class QueuedFrame(
         val data: ByteArray,
@@ -24,6 +83,8 @@ class LowLatencySurfaceDecoderTest {
         private val spec: VideoCodecSpec = VideoCodecSpec(),
         var failedDequeueAttemptsRemaining: Int = 0,
     ) : DecoderCodec {
+        val ready = java.util.concurrent.ConcurrentLinkedQueue<Int>()
+        val outputs = java.util.concurrent.CopyOnWriteArrayList<Pair<Int, Boolean>>()
         val queued = mutableListOf<QueuedFrame>()
         val configureEnhancedFlags = mutableListOf<Boolean>()
         val configuredFormats = mutableListOf<MediaFormat>()
@@ -67,11 +128,16 @@ class LowLatencySurfaceDecoderTest {
         }
 
         override fun dequeueOutputBuffer(info: MediaCodec.BufferInfo, timeoutUs: Long): Int {
+            ready.poll()?.let { index ->
+                info.presentationTimeUs = index * 50_000L
+                info.flags = 0
+                return index
+            }
             Thread.sleep(25L)
             return MediaCodec.INFO_TRY_AGAIN_LATER
         }
 
-        override fun releaseOutputBuffer(index: Int, render: Boolean) = Unit
+        override fun releaseOutputBuffer(index: Int, render: Boolean) { outputs.add(index to render) }
         override val outputFormat: MediaFormat = MediaFormat()
     }
 

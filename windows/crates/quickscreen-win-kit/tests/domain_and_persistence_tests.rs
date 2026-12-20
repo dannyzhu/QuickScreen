@@ -125,6 +125,18 @@ fn test_codec_caps_and_preferred_codecs() {
         vec![VideoCodec::H265, VideoCodec::H264]
     );
 
+    assert_eq!(
+        dev.sender_codecs(1920, 1080, false),
+        vec![VideoCodec::H264, VideoCodec::H265]
+    );
+    assert_eq!(
+        dev.sender_codecs(1920, 1080, true),
+        vec![VideoCodec::H265, VideoCodec::H264]
+    );
+    assert_eq!(
+        dev.sender_codecs(3840, 2160, false),
+        vec![VideoCodec::H265, VideoCodec::H264]
+    );
     let code = dev.quick_connect_code().expect("should generate code");
     let resolved = QuickConnectResolver::resolve(&code).unwrap();
     assert_eq!(resolved.host, "192.168.1.88");
@@ -172,11 +184,16 @@ fn favorite_retains_management_port_distinct_from_control_port() {
 fn test_favorites_store_persistence_and_tray_only_mode() {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("favorites.json");
+    std::fs::write(&path, r#"{"trayOnlyMode":false}"#).unwrap();
     let dev = DiscoveredDevice::new("tv-fav-1", "一楼会议室", "192.168.10.12");
 
     {
         let store = FavoritesStore::with_path(&path);
         assert!(!store.tray_only_mode());
+        assert_eq!(store.fixed_fps(),0);
+        store.set_fixed_fps(20);
+        assert!(!store.auto_reduce_resolution());
+        store.set_auto_reduce_resolution(true);
         assert!(store.toggle_favorite(&dev.id, Some(&dev)));
         assert!(store.is_favorite(&dev.id));
         store.set_tray_only_mode(true);
@@ -186,6 +203,10 @@ fn test_favorites_store_persistence_and_tray_only_mode() {
     let reloaded = FavoritesStore::with_path(&path);
     assert!(reloaded.is_favorite("tv-fav-1"));
     assert!(reloaded.tray_only_mode());
+    assert_eq!(reloaded.fixed_fps(),20);
+    assert!(reloaded.auto_reduce_resolution());
+    reloaded.set_auto_reduce_resolution(false);
+    assert!(!FavoritesStore::with_path(&path).auto_reduce_resolution());
     assert_eq!(reloaded.favorite_records().len(), 1);
     assert_eq!(reloaded.favorite_records()[0].room_name, "一楼会议室");
 }
@@ -271,6 +292,35 @@ fn test_discovery_sorting_realtime_favorite_and_strict_locking() {
     assert!(registry.resolved_target_device(Some("tv-b")).is_none());
     assert_eq!(registry.offline_favorites().len(), 1);
     assert_eq!(registry.offline_favorites()[0].id, "tv-b");
+}
+
+#[tokio::test]
+async fn recent_success_returns_without_mdns_only_for_matching_identity() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("recent.json");
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let store = FavoritesStore::with_path(path.clone());
+    let mut tv = DiscoveredDevice::new("known", "TV", "127.0.0.1");
+    tv.web_port = Some(port);
+    store.remember_connection(&tv);
+    let registry = DeviceDiscoveryRegistry::new(Arc::new(FavoritesStore::with_path(path)));
+    assert!(registry.devices().is_empty() && registry.offline_favorites().is_empty());
+    let server = tokio::spawn(async move {
+        for id in ["other", "", "known"] {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = sock.read(&mut [0u8; 512]).await;
+            let body = serde_json::json!({"device_id":id,"room_name":"TV"}).to_string();
+            let response = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body);
+            sock.write_all(response.as_bytes()).await.unwrap();
+        }
+    });
+    for count in [0,0,1] {
+        registry.probe_offline_favorites_once(None, 9980, Duration::from_secs(1)).await;
+        assert_eq!(registry.devices().len(), count);
+    }
+    server.await.unwrap();
+    assert!(!registry.is_favorite("known"));
 }
 
 #[tokio::test]
@@ -402,6 +452,41 @@ impl CastTransport for SlowTransport {
 }
 
 #[tokio::test]
+async fn capture_gate_detects_stale_and_queued_video_and_clears_on_reset() {
+    let transport = Arc::new(SlowTransport {
+        video_sent: Default::default(),
+        audio_sent: Default::default(),
+        delay: Duration::from_millis(25),
+    });
+    let queue = MediaSendQueue::new(transport, 8, 32, None, Arc::new(|| {}));
+    let mut frame = EncodedVideoFrame {
+        frame_id: 1,
+        pts_ms: 0,
+        is_keyframe: true,
+        is_codec_config: false,
+        encoder: quickscreen_win_kit::EncoderKind::Software,
+        timing: Default::default(),
+        encoded_at: Some(std::time::Instant::now() - Duration::from_millis(100)),
+        codec: VideoCodec::H264,
+        annex_b_data: vec![1],
+    };
+    // No yield on this current-thread runtime until after the queue checks.
+    queue.enqueue_video(frame.clone(), None);
+    assert!(queue.video_backlogged());
+    queue.reset(false);
+    assert!(!queue.video_backlogged());
+    frame.encoded_at = None;
+    queue.enqueue_video(frame.clone(), None);
+    assert!(!queue.video_backlogged());
+    frame.frame_id += 1;
+    queue.enqueue_video(frame, None);
+    assert!(queue.video_backlogged());
+    assert_eq!(queue.stats().dropped_video_frames, 0);
+    queue.close();
+    assert!(!queue.video_backlogged());
+}
+
+#[tokio::test]
 async fn test_session_clock_and_media_send_queue_backpressure() {
     let now_ns = Arc::new(Mutex::new(1_000_000_000u64));
     let provider = {
@@ -447,6 +532,9 @@ async fn test_session_clock_and_media_send_queue_backpressure() {
             pts_ms: 0,
             is_keyframe: false,
             is_codec_config: true,
+            encoder: quickscreen_win_kit::EncoderKind::Unknown,
+            timing: Default::default(),
+            encoded_at: None,
             codec: VideoCodec::H264,
             annex_b_data: vec![0, 0, 0, 1, 0x67],
         },
@@ -459,6 +547,9 @@ async fn test_session_clock_and_media_send_queue_backpressure() {
                 pts_ms: id * 16,
                 is_keyframe: id == 2,
                 is_codec_config: false,
+                encoder: quickscreen_win_kit::EncoderKind::Unknown,
+                timing: Default::default(),
+                encoded_at: None,
                 codec: VideoCodec::H264,
                 annex_b_data: vec![0, 0, 0, 1, 0x41],
             },
@@ -481,7 +572,24 @@ async fn test_session_clock_and_media_send_queue_backpressure() {
     );
 
     tokio::time::sleep(Duration::from_millis(250)).await;
-    assert!(drop_callbacks.load(Ordering::SeqCst) >= 1);
+    // The missing IDR invalidates every queued P frame. No new IDR has arrived.
+    assert_eq!(*video_sent.lock().unwrap(), vec![1]);
+    assert_eq!(drop_callbacks.load(Ordering::SeqCst), 1);
+    for id in 9..=11 {
+        queue.enqueue_video(EncodedVideoFrame {
+            frame_id: id,
+            pts_ms: id * 16,
+            is_keyframe: id == 10,
+            is_codec_config: false,
+            encoder: quickscreen_win_kit::EncoderKind::Software,
+            timing: Default::default(),
+            encoded_at: None,
+            codec: VideoCodec::H264,
+            annex_b_data: vec![1],
+        }, active_tok);
+    }
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(*video_sent.lock().unwrap(), vec![1, 10, 11]);
     assert!(queue.stats().dropped_video_frames >= 1);
     assert!(video_sent.lock().unwrap().contains(&1)); // CSD frame preserved!
     assert!(audio_sent.lock().unwrap().is_empty()); // Stale audio dropped!
@@ -544,6 +652,8 @@ fn test_ui_app_state_snapshot_json_schema() {
         pending_cert_verification: None,
         last_error: None,
         tray_only_mode: false,
+        fixed_fps: 0,
+        auto_reduce_resolution: false,
         app_version: "1.0.23".into(),
     };
 

@@ -142,6 +142,10 @@ sequenceDiagram
 }
 ```
 
+#### 可选的双端诊断
+
+开启详细诊断日志后，发送端每秒在当前 TLS 控制连接上发送一次 `DIAGNOSTICS_PROBE`，携带随机的 64 位整数 `id`。调试版接收端取得本会话解码样本后，可用 `DIAGNOSTICS_REPORT` 返回相同的 `id` 及 `report` 数值对象。发送端仅接受匹配的响应，等待上限为 600 毫秒。该探测独立于 PING 心跳，旧版跳过未知消息，缺失回传不会中断投屏。调试版电视可在 `report.decoder.keyframe` 中附加独立的关键帧样本，结构与 `report.decoder.frame` 相同。字段缺失时仍使用普通样本。字段和计时边界见[双端诊断说明](performance-diagnostics.md)。
+
 #### 会话终止、抢占与断线宽限语义（Control Termination Semantics）
 
 发送端必须严格区分以下三类连接中断语义，不得混用状态机：
@@ -160,7 +164,7 @@ sequenceDiagram
 | :---: | :--- | :---: | :--- |
 | `0` | `magic_ver` | `u8` | 高 4 位魔数 `0xA`，低 4 位版本 `0x1`（固定 `0xA1`） |
 | `1` | `pkt_type` | `u8` | `0x01`=Video (Annex B H.264/HEVC), `0x02`=Audio (`48kHz 16-bit Stereo Little-Endian PCM`, 即 PCM16), `0x03`=NACK, `0x04`=Probe/KeepAlive |
-| `2` | `flags` | `u8` | bit0: `IS_KEYFRAME`, bit1: `END_OF_FRAME`, bit2: `CODEC_CONFIG (SPS/PPS/VPS)` |
+| `2` | `flags` | `u8` | bit0: `IS_KEYFRAME`, bit1: `END_OF_FRAME`, bit2: `CODEC_CONFIG (SPS/PPS/VPS)`，仅视频包使用 bit3（0x08，硬编）和 bit4（0x10，软编）。所有分片保持一致，两位均为 0、同时置位或分片冲突时为未知 |
 | `3` | `frag_hi` | `u8` | **12 位分片扩展高位字节**：高 4 位 = `frag_idx[11..8]`，低 4 位 = `frag_total[11..8]`。当 `frag_idx <= 255` 且 `frag_total <= 255` 时恒为 `0x00`，与 8 位分片完全前向/后向兼容 |
 | `4..5` | `seq_num` | `u16` | 递增包序号（用于丢包检测与 NACK 精确重传） |
 | `6..9` | `frame_id` | `u32` | 单帧自增 ID（同一视频/音频帧的所有分片共享相同 `frame_id`） |

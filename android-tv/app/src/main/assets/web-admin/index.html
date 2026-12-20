@@ -316,7 +316,7 @@
           <h3>背景图库（按电视分辨率自动压缩）</h3>
           <label class="btn btn-primary btn-sm">
             添加壁纸
-            <input id="input-wallpapers" type="file" accept="image/*" multiple hidden />
+            <input id="input-wallpapers" type="file" accept="image/*,.heic,.heif" multiple hidden />
           </label>
         </div>
         <p id="wallpaper-upload-status" class="muted" role="status" aria-live="polite"></p>
@@ -338,6 +338,15 @@
           <span>背景灵动动效（高图上下移动 · 宽图左右移动 · 同比例呼吸缩放）</span>
           <input id="toggle-wallpaper-motion" type="checkbox" checked />
         </label>
+        <label class="switch-row">
+          <span>待机 4K 解码与渲染（根据输出分辨率和设备能力自动适配，建议上传 3840×2160 原图）</span>
+          <input id="toggle-wallpaper-uhd" type="checkbox" checked />
+        </label>
+        <label class="switch-row">
+          <span>HDR 壁纸（沉浸布局，按设备能力自动适配）</span>
+          <input id="toggle-wallpaper-hdr" type="checkbox" checked />
+        </label>
+        <p class="muted">HEIC / HEIF 原图上限 24 MiB。在本机提取 Apple HDR 增益图，无法使用 HDR 时显示 SDR 底图。原图保存在电视本机，备份只包含显示所需的底图和增益图。<a href="/libheif-license.txt" target="_blank" rel="noopener">解码器许可</a></p>
         <ul id="wallpaper-list" class="wallpaper-list"></ul>
       </div>
     </section>

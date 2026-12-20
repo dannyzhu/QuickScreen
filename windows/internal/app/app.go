@@ -48,22 +48,25 @@ type App struct {
 	installingVdd bool
 
 	// Dropdown selection mirrors (bound to ui.Select)
-	extendPresetChoice string
-	mirrorDisplayLabel string
-	mirrorResChoice    string
-	windowResChoice    string
-	audioCheckbox      bool
-	dualAudioCheckbox  bool
-	trayOnlyCheckbox   bool
+	extendPresetChoice  string
+	mirrorDisplayLabel  string
+	mirrorResChoice     string
+	windowResChoice     string
+	audioCheckbox       bool
+	dualAudioCheckbox   bool
+	trayOnlyCheckbox    bool
+	autoReduceCheckbox  bool
+	performanceCheckbox bool
 }
 
 // New constructs the App UI controller with an initial Snapshot and Backend.
 func New(initial Snapshot, be Backend, host Host) *App {
 	a := &App{
-		Snap:    initial,
-		Be:      be,
-		Host:    host,
-		Bitmaps: newBitmapCache(),
+		Snap:                initial,
+		Be:                  be,
+		Host:                host,
+		Bitmaps:             newBitmapCache(),
+		performanceCheckbox: performanceEnabled(),
 	}
 	a.syncControlsFromSnapshot()
 	return a
@@ -97,6 +100,7 @@ func (a *App) syncControlsFromSnapshot() {
 	a.audioCheckbox = a.Snap.AudioToTvEnabled
 	a.dualAudioCheckbox = a.Snap.DualAudioEnabled
 	a.trayOnlyCheckbox = a.Snap.TrayOnlyMode
+	a.autoReduceCheckbox = a.Snap.AutoReduceResolution
 	if d := a.Snap.SelectedMirrorDisplay(); d != nil {
 		a.mirrorDisplayLabel = displayOptionLabel(*d)
 	} else {
@@ -312,7 +316,7 @@ func (a *App) TriggerPrimaryAction() {
 		}
 		return
 	}
-	if a.Snap.SelectedMode == "extend" && a.Snap.VddStatus.Kind != "installed" {
+	if a.Snap.SelectedMode == "extend" && !a.Snap.VddStatus.canExtend() {
 		a.InstallVdd()
 		return
 	}

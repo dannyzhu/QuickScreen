@@ -25,6 +25,28 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
 class BackupAndApkValidatorTest {
+    @Test
+    fun `HDR safe clone includes the gain but excludes private HEIC originals`(@TempDir tempDir: Path) {
+        val id = "wp-0123456789"
+        val item = WallpaperItem(id, "media/$id.hdr.jpg", "photo", 3.25f)
+        val cfg = QuickScreenConfig(deviceId = "source", wallpapers = WallpapersConfig(
+            items = listOf(item), hdrEnabled = false))
+        val files = listOf("$id.hdr.jpg", "$id.heic", "$id.gain")
+        files.forEach { Files.writeString(tempDir.resolve(it), it) }
+        val backup = tempDir.resolve("copy.zip")
+        val target = tempDir.resolve("target")
+        val service = BackupArchiveService()
+        service.exportBackup(cfg, tempDir, backup)
+        val restored = service.importBackup(backup, target, QuickScreenConfig(deviceId = "new"), true)
+        assertEquals(cfg.wallpapers, restored.wallpapers)
+        files.filterNot { it.endsWith(".heic") }.forEach { assertEquals(it, Files.readString(target.resolve(it))) }
+        assertFalse(Files.exists(target.resolve("$id.heic")))
+        java.util.zip.ZipFile(backup.toFile()).use { assertTrue(it.getEntry("media/$id.heic") == null) }
+        service.exportBackup(restored, target, tempDir.resolve("again.zip"))
+        Files.delete(tempDir.resolve("$id.gain"))
+        assertThrows(BackupArchiveException::class.java) { service.exportBackup(cfg, tempDir, backup) }
+    }
+
 
     @Test
     fun `exports and imports qsbackup zip preserving room name when keepRoomName is true`(@TempDir tempDir: Path) {

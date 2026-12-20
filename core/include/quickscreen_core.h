@@ -2,6 +2,7 @@
 #define QUICKSCREEN_CORE_H
 
 #include <stddef.h>
+#include <stdbool.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -258,6 +259,7 @@ int32_t qs_receiver_preempt_active(
     const char *by_client_name
 );
 int32_t qs_receiver_force_disconnect(QsReceiverHandle *handle);
+int32_t qs_receiver_update_decoder_sample(QsReceiverHandle *handle, const char *session_id, const char *json);
 int32_t qs_receiver_request_keyframe(QsReceiverHandle *handle);
 void qs_receiver_stop(QsReceiverHandle *handle);
 
@@ -287,6 +289,80 @@ int32_t qs_sender_send_video(
     uint8_t is_codec_config,
     const uint8_t *data,
     size_t data_len
+);
+/* encoder: 0 = unknown, 1 = hardware, 2 = software. */
+int32_t qs_sender_send_video_with_encoder(
+    QsSenderHandle *handle,
+    uint32_t frame_id,
+    uint32_t pts_ms,
+    uint8_t is_keyframe,
+    uint8_t is_codec_config,
+    uint8_t encoder,
+    const uint8_t *data,
+    size_t data_len
+);
+typedef struct {
+    uint32_t width, height, fps, codec;
+    uint64_t prepare_us, encode_us, queue_us, queue_drops;
+    uint32_t cached;
+} QsFrameTiming;
+typedef struct {
+    uint32_t fps, reduced, bitrate_kbps, burst_bytes, gop_frames;
+    uint32_t automatic, samples, late, fast, slow_windows, fast_windows, oversized, penalty;
+} QsVideoPolicy;
+bool qs_video_refresh_due(uint32_t distance, uint32_t interval);
+uint32_t qs_video_min_qp(QsVideoPolicy state);
+QsVideoPolicy qs_video_policy_step_with_rate(QsVideoPolicy state, uint32_t requested_fps,
+    uint32_t bitrate_kbps, uint8_t above_hd, uint8_t automatic, uint64_t work_us,
+    uint32_t keyframe_bytes, uint32_t fixed_fps);
+QsVideoPolicy qs_video_policy_step(QsVideoPolicy state, uint32_t requested_fps,
+    uint32_t bitrate_kbps, uint8_t above_hd, uint8_t automatic, uint64_t work_us,
+    uint32_t keyframe_bytes);
+
+int32_t qs_sender_send_video_timed(
+    QsSenderHandle *handle,
+    uint32_t frame_id,
+    uint32_t pts_ms,
+    uint8_t is_keyframe,
+    uint8_t is_codec_config,
+    uint8_t encoder,
+    QsFrameTiming timing,
+    const uint8_t *data,
+    size_t data_len
+);
+typedef struct {
+    uint32_t width, height, fps, codec;
+    uint64_t prepare_us, encode_us, queue_us, queue_drops;
+    uint32_t cached;
+    uint64_t capture_us, readback_us, scale_us, convert_us, pipeline_wait_us;
+    uint32_t target_kbps, burst_bytes;
+    uint64_t pipeline_skips;
+} QsFrameProfile;
+int32_t qs_sender_send_video_profiled(
+    QsSenderHandle *handle, uint32_t frame_id, uint32_t pts_ms,
+    uint8_t is_keyframe, uint8_t is_codec_config, uint8_t encoder,
+    QsFrameProfile timing, const uint8_t *data, size_t data_len
+);
+typedef struct {
+    QsFrameProfile base;
+    uint32_t gop_frames, min_qp, controls_requested, controls_accepted, controls_verified;
+} QsFrameProfileV2;
+int32_t qs_sender_send_video_profiled_v2(
+    QsSenderHandle *handle, uint32_t frame_id, uint32_t pts_ms,
+    uint8_t is_keyframe, uint8_t is_codec_config, uint8_t encoder,
+    QsFrameProfileV2 timing, const uint8_t *data, size_t data_len
+);
+int32_t qs_sender_send_video_profiled_v3(
+    QsSenderHandle *handle, uint32_t frame_id, uint32_t pts_ms,
+    uint8_t is_keyframe, uint8_t is_codec_config, uint8_t encoder,
+    QsFrameProfileV2 timing, uint32_t refresh_request, const uint8_t *data, size_t data_len
+);
+int32_t qs_sender_send_video_profiled_v4(
+    QsSenderHandle *handle, uint32_t frame_id, uint32_t pts_ms,
+    uint8_t is_keyframe, uint8_t is_codec_config, uint8_t encoder,
+    QsFrameProfileV2 timing, uint32_t refresh_request, uint32_t fixed_fps,
+    uint64_t scheduler_late_us, uint64_t replaced_inputs,
+    const uint8_t *data, size_t data_len
 );
 int32_t qs_sender_send_audio(
     QsSenderHandle *handle,

@@ -506,13 +506,38 @@ func (a *App) castModeCard(c *ui.Context, p *Palette) {
 				a.SwitchCastMode(id)
 			})
 
+			var is4K bool
 			switch a.Snap.SelectedMode {
 			case "mirror":
 				a.mirrorModeControls(c, p)
+				is4K = a.Snap.MirrorResolutionPreset == "4k"
 			case "app_window":
 				a.appWindowModeControls(c, p)
+				is4K = a.Snap.WindowResolutionPreset == "4k"
 			default:
 				a.extendModeControls(c, p)
+				is4K = strings.HasPrefix(a.Snap.SelectedPreset, "4k")
+			}
+			ui.Row(c).AlignItems(ui.Center).Gap(10).Children(func() {
+				ui.Text(c, "软编帧率").FontSize(fsSmall).FontWeight(600).TextColor(p.Text).Shrink(0)
+				ui.Box(c).Grow(1).Children(func() {
+					segmentedBar(c, "soft-fps", []segOption{
+						{ID: "0", Label: "自动"}, {ID: "15", Label: "15 fps"}, {ID: "20", Label: "20 fps"},
+						{ID: "24", Label: "24 fps"}, {ID: "30", Label: "30 fps"},
+					}, fmt.Sprint(a.Snap.FixedFPS), func(id string) {
+						fps := map[string]uint32{"15": 15, "20": 20, "24": 24, "30": 30}[id]
+						a.Snap.FixedFPS = fps
+						if a.Be != nil {
+							a.Be.SetFixedFPS(fps)
+						}
+					})
+				})
+			})
+			if a.Snap.FixedFPS != 0 {
+				ui.Text(c, "固定目标受信号源和电脑性能限制，硬编不受影响。").FontSize(fsCaption).TextColor(p.Text2)
+			}
+			if is4K {
+				a.softwareResolutionControl(c, p)
 			}
 
 			ui.Box(c).Height(1).Background(p.Border)
@@ -544,7 +569,10 @@ func (a *App) castModeCard(c *ui.Context, p *Palette) {
 
 func (a *App) extendModeControls(c *ui.Context, p *Palette) {
 	// Driverless guidance banner when IddCx VDD is not installed
-	if a.Snap.VddStatus.Kind != "installed" {
+	if a.Snap.VddStatus.Kind == "vmware_tools" {
+		ui.Text(c, "使用 VMware Tools 临时扩展单屏桌面，无需安装驱动。两个屏幕可能并排显示在虚拟机窗口中，电视只接收新增的副屏。").
+			FontSize(fsCaption).TextColor(p.Text2)
+	} else if !a.Snap.VddStatus.canExtend() {
 		ui.Column(c).
 			Background(p.WarningSoft).
 			Border(1, p.Warning.Alpha(0.4)).
@@ -554,18 +582,18 @@ func (a *App) extendModeControls(c *ui.Context, p *Palette) {
 			Children(func() {
 				ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
 					ui.Icon(c, icWarning).FontSize(15).TextColor(p.Warning).Shrink(0)
-					ui.Text(c, "扩展副屏需要安装虚拟显示器驱动 (IddCx)").FontSize(fsSmall).FontWeight(700).TextColor(p.Warning)
+					ui.Text(c, "虚拟副屏驱动尚未就绪").FontSize(fsSmall).FontWeight(700).TextColor(p.Warning)
 				})
-				msg := "「镜像屏幕」与「共享应用窗口」模式免驱即用；如需将电视作为无线扩展副屏，请点击下方一键安装。"
+				msg := "扩展副屏需要虚拟显示器驱动。安装或修复会尝试启用或重启已有的同型号设备。镜像和窗口共享无需安装。"
 				if a.Snap.VddStatus.Kind == "error" && strings.TrimSpace(a.Snap.VddStatus.Message) != "" {
 					msg = a.Snap.VddStatus.Message
 				}
 				ui.Text(c, msg).FontSize(fsCaption).TextColor(p.Text2)
 				ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 					c.Key("btn-install-vdd")
-					installLbl := "一键安装虚拟副屏驱动"
+					installLbl := "安装或修复虚拟副屏驱动"
 					if a.installingVdd {
-						installLbl = "正在安装驱动（请确认管理员权限）..."
+						installLbl = "请确认管理员权限…"
 					}
 					instBtn := actionButton(c, btnPrimary, nil, installLbl).Height(28)
 					if a.installingVdd {
@@ -589,6 +617,10 @@ func (a *App) extendModeControls(c *ui.Context, p *Palette) {
 	}
 
 	ui.Text(c, "虚拟副屏清晰度").FontSize(fsCaption).FontWeight(600).TextColor(p.Text2)
+	if a.Snap.VddStatus.Kind == "vmware_tools" && a.Snap.IsActiveOrConnecting() {
+		ui.Text(c, ExtendPresetLabel(a.Snap.SelectedPreset)+"，停止投屏后可修改").FontSize(fsCaption).TextColor(p.Text2)
+		return
+	}
 	presets := a.Snap.SupportedExtendPresets
 	if len(presets) == 0 {
 		presets = []string{"1080p60"}
@@ -613,8 +645,27 @@ func (a *App) extendModeControls(c *ui.Context, p *Palette) {
 			}
 		}
 	}
+	if a.Snap.VddStatus.Kind == "vmware_tools" {
+		ui.Text(c, "缩放比例由 Windows 控制。投屏时请保持虚拟机窗口大小不变，停止后将尝试恢复单屏。").FontSize(fsCaption).TextColor(p.Text2)
+		return
+	}
 	ui.Text(c, "4K HiDPI 以 2× 缩放渲染并输出 4K 画面，文字锐利、字号适中；4K 原生 1:1 视野最大但界面偏小。清晰度已自动匹配目标电视上限。").
 		FontSize(fsCaption).TextColor(p.Text2)
+}
+
+func (a *App) softwareResolutionControl(c *ui.Context, p *Palette) {
+	c.Key("chk-auto-reduce-resolution")
+	if ui.Checkbox(c, &a.autoReduceCheckbox, "4K 软编时自动调整分辨率").Changed() {
+		a.Snap.AutoReduceResolution = a.autoReduceCheckbox
+		if a.Be != nil {
+			a.Be.SetAutoReduceResolution(a.autoReduceCheckbox)
+		}
+	}
+	hint := "保留所选分辨率，自动模式可降低帧率。"
+	if a.autoReduceCheckbox {
+		hint = "持续过载时可降至 1080p。关闭后恢复所选分辨率。"
+	}
+	ui.Text(c, hint).FontSize(fsCaption).TextColor(p.Text2)
 }
 
 func (a *App) mirrorModeControls(c *ui.Context, p *Palette) {
@@ -826,12 +877,12 @@ func (a *App) primaryActionRow(c *ui.Context, p *Palette) {
 		} else {
 			label = "取消连接"
 		}
-	case a.Snap.SelectedMode == "extend" && a.Snap.VddStatus.Kind != "installed":
+	case a.Snap.SelectedMode == "extend" && !a.Snap.VddStatus.canExtend():
 		if a.installingVdd {
-			label = "正在安装虚拟副屏驱动..."
+			label = "正在安装或修复虚拟副屏驱动…"
 			disabled = true
 		} else {
-			label = "一键安装虚拟副屏驱动"
+			label = "安装或修复虚拟副屏驱动"
 		}
 	case a.Snap.IsSelectedDeviceOffline:
 		label = "目标已离线，请重选"
@@ -849,6 +900,9 @@ func (a *App) primaryActionRow(c *ui.Context, p *Palette) {
 			label = "共享窗口至 " + target.DisplayName()
 		default:
 			label = "开始扩展副屏至 " + target.DisplayName()
+			if a.Snap.VddStatus.Kind == "vmware_tools" {
+				label = "用 VMware Tools 扩展至 " + target.DisplayName()
+			}
 		}
 	}
 
@@ -865,7 +919,7 @@ func (a *App) primaryActionRow(c *ui.Context, p *Palette) {
 func (a *App) footerRow(c *ui.Context, p *Palette) {
 	ui.Row(c).AlignItems(ui.Center).Justify(ui.SpaceBetween).Padding(2, 0, 0, 0).Children(func() {
 		c.Key("chk-tray-only")
-		cb := ui.Checkbox(c, &a.trayOnlyCheckbox, "纯托盘模式（隐藏任务栏）")
+		cb := ui.Checkbox(c, &a.trayOnlyCheckbox, "纯托盘模式")
 		if cb.Changed() {
 			a.Snap.TrayOnlyMode = a.trayOnlyCheckbox
 			if a.Be != nil {
@@ -876,6 +930,21 @@ func (a *App) footerRow(c *ui.Context, p *Palette) {
 			}
 		}
 
+		c.Key("chk-performance")
+		if ui.Checkbox(c, &a.performanceCheckbox, "详细诊断日志").Changed() {
+			if err := setPerformanceEnabled(a.performanceCheckbox); err != nil {
+				a.performanceCheckbox = performanceEnabled()
+				message := "无法更改诊断日志设置。" + err.Error()
+				a.Snap.LastError = &message
+			}
+		}
+		c.Key("btn-open-performance")
+		if actionButton(c, btnSecondary, nil, "日志目录").Height(24).Clicked() {
+			if err := openPerformanceDir(); err != nil {
+				message := "无法打开诊断日志目录。" + err.Error()
+				a.Snap.LastError = &message
+			}
+		}
 		ver := strings.TrimSpace(a.Snap.AppVersion)
 		if ver == "" {
 			ver = "1.0.25"

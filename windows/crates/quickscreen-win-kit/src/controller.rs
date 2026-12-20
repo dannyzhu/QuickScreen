@@ -147,6 +147,7 @@ pub struct CastController {
     active_capture_token: ActiveCaptureTokenBox,
     primary_audio_gate: Arc<AtomicBool>,
     send_queue: Arc<MediaSendQueue>,
+    connection_history: std::sync::OnceLock<Arc<FavoritesStore>>,
     rt_handle: Mutex<Option<TokioHandle>>,
     inner: Mutex<ControllerState>,
     grace_task: Mutex<Option<JoinHandle<()>>>,
@@ -177,6 +178,7 @@ impl CastController {
                 capturer_for_drop.request_key_frame();
             }),
         );
+        screen_capturer.bind_send_queue(Arc::downgrade(&send_queue));
 
         let vdd_status = virtual_display.driver_status();
         let (change_tx, _) = broadcast::channel(128);
@@ -194,6 +196,7 @@ impl CastController {
             active_capture_token,
             primary_audio_gate: Arc::new(AtomicBool::new(false)),
             send_queue,
+            connection_history: Default::default(),
             rt_handle: Mutex::new(TokioHandle::try_current().ok()),
             inner: Mutex::new(ControllerState {
                 state: CastSessionState::Idle,
@@ -399,16 +402,27 @@ impl CastController {
     }
 
     pub fn install_vdd_driver(&self) -> Result<(), VirtualDisplayError> {
+        if self.virtual_display.driver_status() == VddDriverStatus::VmwareTools {
+            self.refresh_vdd_status();
+            return Ok(());
+        }
         let res = self.virtual_display.launch_driver_installer();
         let status = self.virtual_display.driver_status();
+        let res = res.and_then(|()| match &status {
+            VddDriverStatus::Installed { .. } | VddDriverStatus::VmwareTools => Ok(()),
+            VddDriverStatus::Error { message } => Err(VirtualDisplayError::DriverError(message.clone())),
+            VddDriverStatus::NotInstalled => Err(VirtualDisplayError::DriverError(
+                "控制通道尚未就绪，请稍后刷新状态。".into(),
+            )),
+        });
         {
             let mut g = self.inner.lock().unwrap();
-            g.vdd_status = status;
-            if let Err(ref e) = res {
-                g.last_error = Some(e.to_string());
-            } else {
-                g.last_error = None;
-            }
+            // Keep installation failures in the VDD banner so refresh replaces them
+            // without clearing unrelated connection errors.
+            g.vdd_status = match &res {
+                Err(e) => VddDriverStatus::Error { message: e.to_string() },
+                Ok(()) => status,
+            };
         }
         self.notify_change();
         res
@@ -552,12 +566,15 @@ impl CastController {
         let mode = self.selected_mode();
 
         // Driverless graceful degradation for Extend mode
-        if mode == CastMode::Extend && matches!(current_vdd_status, VddDriverStatus::NotInstalled) {
+        if mode == CastMode::Extend && !current_vdd_status.can_extend() {
             {
                 let mut g = self.inner.lock().unwrap();
                 if g.connect_operation_id == op_id {
                     g.active_connect_owner_id = None;
-                    g.last_error = Some(VirtualDisplayError::DriverNotInstalled.to_string());
+                    g.last_error = Some(match current_vdd_status {
+                        VddDriverStatus::Error { message } => message,
+                        _ => VirtualDisplayError::DriverNotInstalled.to_string(),
+                    });
                     g.state = CastSessionState::Idle;
                 }
             }
@@ -619,7 +636,7 @@ impl CastController {
             planned_window,
         );
 
-        let (dims, request) = {
+        let (dims, mut request) = {
             let mut g = self.inner.lock().unwrap();
             g.state = CastSessionState::Connecting {
                 device: device.clone(),
@@ -638,8 +655,22 @@ impl CastController {
             };
             (dims, request)
         };
-        let _ = dims;
         self.notify_change();
+        let fallback = device.sender_codecs(dims.0, dims.1, false);
+        if fallback != request.supported_codecs {
+            let capturer = Arc::clone(&self.screen_capturer);
+            let hardware = tokio::task::spawn_blocking(move || {
+                capturer.supports_hardware_hevc(dims.0, dims.1, dims.2)
+            })
+            .await
+            .unwrap_or(false);
+            if self.inner.lock().unwrap().connect_operation_id != op_id {
+                return;
+            }
+            if !hardware {
+                request.supported_codecs = fallback;
+            }
+        }
 
         let controller_weak = Arc::downgrade(self);
         let event_handler = Arc::new(move |event: TransportEvent| {
@@ -960,9 +991,11 @@ impl CastController {
         // Pre-flight checks BEFORE tearing down active stream!
         if new_mode == CastMode::Extend {
             let status = self.refresh_vdd_status();
-            if matches!(status, VddDriverStatus::NotInstalled) {
-                self.inner.lock().unwrap().last_error =
-                    Some(VirtualDisplayError::DriverNotInstalled.to_string());
+            if !status.can_extend() {
+                self.inner.lock().unwrap().last_error = Some(match status {
+                    VddDriverStatus::Error { message } => message,
+                    _ => VirtualDisplayError::DriverNotInstalled.to_string(),
+                });
                 self.notify_change();
                 return;
             }
@@ -1084,6 +1117,7 @@ impl CastController {
                             CaptureTarget::Display {
                                 id: display_id,
                                 preserves_aspect_ratio: true,
+                                require_secondary: true,
                             },
                             AudioCaptureScope::SystemGlobal,
                             Some(display_id),
@@ -1149,6 +1183,7 @@ impl CastController {
                                 CaptureTarget::Display {
                                     id: display_id,
                                     preserves_aspect_ratio: true,
+                                    require_secondary: false,
                                 },
                                 AudioCaptureScope::SystemGlobal,
                                 Some(display_id),
@@ -1166,6 +1201,7 @@ impl CastController {
                                 CaptureTarget::Display {
                                     id: mirror_id,
                                     preserves_aspect_ratio: true,
+                                    require_secondary: false,
                                 },
                                 AudioCaptureScope::SystemGlobal,
                                 Some(mirror_id),
@@ -1850,6 +1886,7 @@ impl CastController {
                         CaptureTarget::Display {
                             id: handle.display_id,
                             preserves_aspect_ratio: true,
+                            require_secondary: true,
                         },
                         AudioCaptureScope::SystemGlobal,
                         Some(handle.display_id),
@@ -1875,6 +1912,7 @@ impl CastController {
                             CaptureTarget::Display {
                                 id: handle.display_id,
                                 preserves_aspect_ratio: true,
+                                require_secondary: false,
                             },
                             AudioCaptureScope::SystemGlobal,
                             Some(handle.display_id),
@@ -1892,6 +1930,7 @@ impl CastController {
                             CaptureTarget::Display {
                                 id: mirror_id,
                                 preserves_aspect_ratio: true,
+                                require_secondary: false,
                             },
                             AudioCaptureScope::SystemGlobal,
                             Some(mirror_id),
@@ -1987,6 +2026,9 @@ impl CastController {
             return Ok(());
         }
 
+        if let Some(history) = self.connection_history.get() {
+            history.remember_connection(&session.device);
+        }
         self.inner.lock().unwrap().state = CastSessionState::Streaming { session };
         self.notify_change();
         Ok(())
@@ -2474,6 +2516,7 @@ impl CastController {
                             Some(disp) => Ok(CaptureTarget::Display {
                                 id: disp.display_id,
                                 preserves_aspect_ratio: true,
+                                require_secondary: true,
                             }),
                             None => Err(TransportError::TargetDisplayUnavailable(
                                 session.display_id.unwrap_or(0),
@@ -2483,6 +2526,7 @@ impl CastController {
                             Some(id) => Ok(CaptureTarget::Display {
                                 id,
                                 preserves_aspect_ratio: true,
+                                require_secondary: false,
                             }),
                             None => Err(TransportError::TargetDisplayUnavailable(0)),
                         },
@@ -2979,6 +3023,11 @@ impl AppCoordinator {
         }
 
         let (change_tx, _) = broadcast::channel(128);
+        controller
+            .screen_capturer
+            .set_auto_reduce_resolution(favorites.auto_reduce_resolution());
+        controller.screen_capturer.set_fixed_fps(favorites.fixed_fps());
+        let _ = controller.connection_history.set(favorites.clone());
         let coordinator = Arc::new(Self {
             discovery,
             favorites,
@@ -3060,6 +3109,18 @@ impl AppCoordinator {
 
     pub fn selected_device_id(&self) -> Option<String> {
         self.selected_device_id.lock().unwrap().clone()
+    }
+
+    pub fn set_fixed_fps(&self, value: u32) {
+        self.favorites.set_fixed_fps(value);
+        self.controller.screen_capturer.set_fixed_fps(self.favorites.fixed_fps());
+        self.notify_change();
+    }
+
+    pub fn set_auto_reduce_resolution(&self, enabled: bool) {
+        self.controller.screen_capturer.set_auto_reduce_resolution(enabled);
+        self.favorites.set_auto_reduce_resolution(enabled);
+        self.notify_change();
     }
 
     pub fn set_tray_only_mode(&self, enabled: bool) {
@@ -3184,7 +3245,10 @@ impl AppCoordinator {
         let is_selected_device_offline = selected_device_id.is_some() && locked_device.is_none();
 
         let active_or_target = self.controller.active_target_device().or(resolved_target.clone());
-        let supported_extend = VirtualDisplayPreset::supported_presets(active_or_target.as_ref());
+        let mut supported_extend = VirtualDisplayPreset::supported_presets(active_or_target.as_ref());
+        if ctrl.vdd_status == VddDriverStatus::VmwareTools {
+            supported_extend.retain(|p| matches!(p, VirtualDisplayPreset::Hd1080p60 | VirtualDisplayPreset::Uhd4k60));
+        }
         let supported_mirror = MirrorResolutionPreset::supported_presets(active_or_target.as_ref());
         let supported_window = MirrorResolutionPreset::supported_presets(active_or_target.as_ref());
 
@@ -3230,6 +3294,8 @@ impl AppCoordinator {
             pending_cert_verification: ctrl.pending_cert_verification,
             last_error: ctrl.last_error,
             tray_only_mode: self.favorites.tray_only_mode(),
+            fixed_fps: self.favorites.fixed_fps(),
+            auto_reduce_resolution: self.favorites.auto_reduce_resolution(),
             app_version: self.app_version.clone(),
         }
     }

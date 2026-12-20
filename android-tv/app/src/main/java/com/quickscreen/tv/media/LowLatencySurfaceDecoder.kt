@@ -178,6 +178,7 @@ internal data class VideoCodecSpec(
 )
 
 internal interface DecoderCodec {
+    fun listenForRender(listener: (Long, Long) -> Unit) {}
     fun querySpec(mimeType: String): VideoCodecSpec
     fun configure(format: MediaFormat, surface: Surface, enhanced: Boolean)
     fun start()
@@ -195,6 +196,13 @@ internal interface DecoderCodec {
 }
 
 private class MediaCodecAdapter(private val mediaCodec: MediaCodec) : DecoderCodec {
+    override fun listenForRender(listener: (Long, Long) -> Unit) {
+        mediaCodec.setOnFrameRenderedListener(
+            { _, pts, ns -> listener(pts, ns) },
+            android.os.Handler(android.os.Looper.getMainLooper()),
+        )
+    }
+
     override val codecName: String?
         get() = runCatching { mediaCodec.name }.getOrNull()
 
@@ -300,7 +308,7 @@ class LowLatencySurfaceDecoder(
     private val consecutiveInputTimeouts = AtomicInteger(0)
     @Volatile
     private var forceBaselineNextStart: Boolean = false
-    private var codec: DecoderCodec? = null
+    @Volatile private var codec: DecoderCodec? = null
     private var currentMime: String = MediaFormat.MIMETYPE_VIDEO_HEVC
     private var currentWidth: Int = 1920
     private var currentHeight: Int = 1080
@@ -348,6 +356,7 @@ class LowLatencySurfaceDecoder(
     private val pliRequestsCounter = AtomicLong(0L)
     private val inputBytesCounter = AtomicLong(0L)
     private val latencyTracker = DecodeLatencyTracker()
+    internal val timing = if (com.quickscreen.tv.BuildConfig.DEBUG) DisplayTiming() else null
 
     @Volatile
     private var activeCodecName: String? = null
@@ -391,6 +400,7 @@ class LowLatencySurfaceDecoder(
         pliRequestsCounter.set(0L)
         inputBytesCounter.set(0L)
         latencyTracker.reset()
+        timing?.reset()
     }
 
     val hasAttachedSurface: Boolean
@@ -466,6 +476,13 @@ class LowLatencySurfaceDecoder(
             }
 
             codec = activeDecoder
+            timing?.let { tracker ->
+                runCatching {
+                    activeDecoder.listenForRender { pts, ns ->
+                        if (activeDecoder === codec) tracker.rendered(pts, ns)
+                    }
+                }
+            }
             activeCodecHasCsd = false
             activeCodecHasKeyFrame = false
             consecutiveInputTimeouts.set(0)
@@ -683,9 +700,13 @@ class LowLatencySurfaceDecoder(
         supportsLowLatency: Boolean,
     ): MediaFormat {
         val format = MediaFormat.createVideoFormat(mimeType, width, height) ?: MediaFormat()
-        if (enhanced && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && supportsLowLatency) {
-            format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+        if (enhanced) {
+            // Real-time scheduling also works on API 24–29 without FEATURE_LowLatency.
             format.setInteger(MediaFormat.KEY_PRIORITY, 0)
+            format.setInteger(MediaFormat.KEY_OPERATING_RATE, 60)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && supportsLowLatency) {
+                format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+            }
         }
         return format
     }
@@ -1030,6 +1051,7 @@ class LowLatencySurfaceDecoder(
                         keyFramesCounter.incrementAndGet()
                     }
                     latencyTracker.recordEnqueue(ptsUs)
+                    timing?.queue(ptsUs)
                 }
                 decoder.queueInputBuffer(inputIndex, 0, data.size, ptsUs, flags)
                 consecutiveInputTimeouts.set(0)
@@ -1064,18 +1086,48 @@ class LowLatencySurfaceDecoder(
     }
 
     private fun drainOutputLoop(decoder: DecoderCodec) {
-        val info = MediaCodec.BufferInfo()
+        var info = MediaCodec.BufferInfo()
+        var spare = MediaCodec.BufferInfo()
+        var pending: Int? = null
+        var skipped = 0
         while (running.get() && !Thread.currentThread().isInterrupted) {
             try {
-                val outIndex = decoder.dequeueOutputBuffer(info, 10_000)
+                val outIndex = pending ?: decoder.dequeueOutputBuffer(info, 10_000)
+                pending = null
                 when {
                     outIndex >= 0 -> {
                         consecutiveInputTimeouts.set(0)
+                        // Never wait for a future frame. A zero-time poll can also consume a
+                        // format change, which must be processed on the following iteration.
+                        if (hasRenderedFirstFrame && skipped < 3 && info.flags == 0) {
+                            val next = decoder.dequeueOutputBuffer(spare, 0)
+                            if (next != MediaCodec.INFO_TRY_AGAIN_LATER) pending = next
+                        }
+                        val superseded = (pending ?: -1) >= 0 &&
+                            spare.flags and (MediaCodec.BUFFER_FLAG_END_OF_STREAM or MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 &&
+                            spare.presentationTimeUs > info.presentationTimeUs
+                        if (superseded) {
+                            decoder.releaseOutputBuffer(outIndex, false)
+                            timing?.skip(info.presentationTimeUs)
+                            skipped++
+                            val old = info
+                            info = spare
+                            spare = old
+                            continue
+                        }
+                        skipped = 0
                         renderedFramesCounter.incrementAndGet()
                         latencyTracker.recordDequeue(info.presentationTimeUs)
                         lastRenderedVideoPtsMs = info.presentationTimeUs / 1_000L
                         val becameReady = updateFirstFrameLocked(true)
-                        decoder.releaseOutputBufferAtTime(outIndex, System.nanoTime())
+                        val releaseNs = System.nanoTime()
+                        timing?.release(info.presentationTimeUs, releaseNs)
+                        decoder.releaseOutputBufferAtTime(outIndex, releaseNs)
+                        if ((pending ?: -1) >= 0) {
+                            val old = info
+                            info = spare
+                            spare = old
+                        }
                         if (becameReady) {
                             onFirstFrameRendered?.invoke(true)
                         }

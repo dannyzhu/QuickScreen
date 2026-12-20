@@ -42,6 +42,7 @@ class QuickScreenConfigRepositoryTest {
         assertEquals(84, loaded.display.qrSizeDp)
         assertTrue(loaded.display.qrShowText)
         assertTrue(loaded.wallpapers.dynamicMotion)
+        assertTrue(loaded.wallpapers.uhdDecode)
         assertEquals("last_wins", loaded.security.preemptionPolicy)
         assertEquals(9980, loaded.system.webPort)
         assertEquals(9870, loaded.system.controlPort)
@@ -66,6 +67,7 @@ class QuickScreenConfigRepositoryTest {
         assertEquals(84, root["display"]!!.jsonObject["qr_size_dp"]!!.jsonPrimitive.int)
         assertTrue(root["display"]!!.jsonObject["qr_show_text"]!!.jsonPrimitive.boolean)
         assertTrue(root["wallpapers"]!!.jsonObject["dynamic_motion"]!!.jsonPrimitive.boolean)
+        assertTrue(root["wallpapers"]!!.jsonObject["uhd_decode"]!!.jsonPrimitive.boolean)
     }
 
     @Test
@@ -399,18 +401,22 @@ class QuickScreenConfigRepositoryTest {
         val repo = QuickScreenConfigRepository(configPath)
         val legacyLoaded = repo.loadOrCreate()
         assertTrue(legacyLoaded.wallpapers.dynamicMotion)
+        assertTrue(legacyLoaded.wallpapers.uhdDecode)
 
         val disabled = repo.update { cfg ->
-            cfg.copy(wallpapers = cfg.wallpapers.copy(dynamicMotion = false))
+            cfg.copy(wallpapers = cfg.wallpapers.copy(dynamicMotion = false, uhdDecode = false))
         }
         assertFalse(disabled.wallpapers.dynamicMotion)
+        assertFalse(disabled.wallpapers.uhdDecode)
 
         val rawJson = Files.readString(configPath)
         val root = Json.parseToJsonElement(rawJson).jsonObject
         assertFalse(root["wallpapers"]!!.jsonObject["dynamic_motion"]!!.jsonPrimitive.boolean)
+        assertFalse(root["wallpapers"]!!.jsonObject["uhd_decode"]!!.jsonPrimitive.boolean)
 
         val reloaded = QuickScreenConfigRepository(configPath).loadOrCreate()
         assertFalse(reloaded.wallpapers.dynamicMotion)
+        assertFalse(reloaded.wallpapers.uhdDecode)
     }
 
     @Test

@@ -3,6 +3,24 @@ import XCTest
 @testable import QuickScreenKit
 
 final class DiscoveryAndFavoritesTests: XCTestCase {
+    @MainActor
+    func testRecentConnectionDoesNotTrustReassignedAddress() async {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let store = FavoritesStore(storageURL: url)
+        let tv = DiscoveredDevice(id: "known", roomName: "TV", host: "127.0.0.1", port: 9870)
+        store.rememberConnection(tv)
+        let registry = DeviceDiscoveryRegistry(favorites: FavoritesStore(storageURL: url))
+        XCTAssertTrue(registry.devices.isEmpty && registry.offlineFavorites.isEmpty)
+        for id in ["other", "", "known"] {
+            await registry.probeMissing(activeID: nil) { _ in BootstrapProbeMetadata(device_id: id, room_name: "TV") }
+            XCTAssertEqual(registry.devices.count, id == "known" ? 1 : 0)
+        }
+        XCTAssertFalse(registry.isFavorite("known"))
+        registry.remove(deviceID: "known")
+        XCTAssertTrue(FavoritesStore(storageURL: url).recentConnections.isEmpty)
+    }
+
     func testParsesQuickScreenTxtRecordIntoDiscoveredDevice() throws {
         let txt: [String: String] = [
             "v": "1",
@@ -777,6 +795,7 @@ final class DiscoveryAndFavoritesTests: XCTestCase {
         XCTAssertEqual(hevcOnly.effectiveSupportedCodecs, [.h265])
         XCTAssertNil(hevcOnly.resolutionSpecIfSupported(for: .h264))
         XCTAssertEqual(hevcOnly.resolutionSpecIfSupported(for: .h265), DeviceResolutionSpec(width: 3840, height: 2160, refreshRateHz: 60))
+        XCTAssertEqual(hevcOnly.preferredCodecs(forWidth: 1920, height: 1080, hardwareHEVC: false), [.h265])
         XCTAssertEqual(hevcOnly.preferredCodecs(forWidth: 3840, height: 2160), [.h265])
 
         // 3. Dual codec asymmetric caps
@@ -790,6 +809,7 @@ final class DiscoveryAndFavoritesTests: XCTestCase {
             codecCapabilities: "h265:1920x1080@60,h264:3840x2160@60"
         )
         XCTAssertEqual(dualAsym.effectiveSupportedCodecs, [.h265, .h264])
+        XCTAssertEqual(dualAsym.preferredCodecs(forWidth: 1920, height: 1080, hardwareHEVC: false), [.h264, .h265])
         XCTAssertEqual(dualAsym.preferredCodecs(forWidth: 3840, height: 2160), [.h264, .h265])
         XCTAssertEqual(dualAsym.preferredCodecs(forWidth: 1920, height: 1080), [.h265, .h264])
 
@@ -806,6 +826,7 @@ final class DiscoveryAndFavoritesTests: XCTestCase {
         XCTAssertEqual(legacyDual.effectiveSupportedCodecs, [.h265, .h264])
         XCTAssertEqual(legacyDual.resolutionSpecIfSupported(for: .h265), DeviceResolutionSpec(width: 1920, height: 1080, refreshRateHz: 60))
         XCTAssertEqual(legacyDual.resolutionSpecIfSupported(for: .h264), DeviceResolutionSpec(width: 1920, height: 1080, refreshRateHz: 60))
+        XCTAssertEqual(legacyDual.preferredCodecs(forWidth: 1920, height: 1080, hardwareHEVC: false), [.h264, .h265])
         XCTAssertEqual(legacyDual.preferredCodecs(forWidth: 1920, height: 1080), [.h265, .h264])
 
         let legacyAVC = DiscoveredDevice(

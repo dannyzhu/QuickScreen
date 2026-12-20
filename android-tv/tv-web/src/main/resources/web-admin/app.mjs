@@ -1,3 +1,4 @@
+import { isHeic, prepareHeic } from './heic.mjs';
 import {
   STYLE_LIMITS,
   buildAuthHeaders,
@@ -756,6 +757,8 @@ function applyConfigToUi(cfg, { preserveFocused = false } = {}) {
   setInputValueIfNotFocused('select-fit-mode', cfg.wallpapers.fit_mode, preserveFocused);
   setInputValueIfNotFocused('input-interval-sec', cfg.wallpapers.interval_sec, preserveFocused);
   setCheckboxIfNotFocused('toggle-wallpaper-motion', cfg.wallpapers.dynamic_motion !== false, preserveFocused);
+  setCheckboxIfNotFocused('toggle-wallpaper-hdr', cfg.wallpapers.hdr_enabled !== false, preserveFocused);
+  setCheckboxIfNotFocused('toggle-wallpaper-uhd', cfg.wallpapers.uhd_decode !== false, preserveFocused);
   renderWallpapers(cfg.wallpapers.items || []);
 
   // Security
@@ -824,7 +827,8 @@ function renderWallpapers(items) {
     }
     const label = document.createElement('span');
     label.className = 'wallpaper-label';
-    label.textContent = item.label || item.id;
+    label.textContent = (item.label || item.id) + (item.hdr_headroom > 1 ? ' · HEIC HDR' :
+      item.file.endsWith('.heic.jpg') ? ' · HEIC SDR' : '');
     label.title = item.label || item.id;
     info.appendChild(label);
 
@@ -1139,6 +1143,12 @@ function bindEvents() {
   $('toggle-wallpaper-motion').addEventListener('change', () =>
     patchConfig({ wallpapers: { dynamic_motion: $('toggle-wallpaper-motion').checked } })
   );
+  $('toggle-wallpaper-hdr').addEventListener('change', () =>
+    patchConfig({ wallpapers: { hdr_enabled: $('toggle-wallpaper-hdr').checked } })
+  );
+  $('toggle-wallpaper-uhd').addEventListener('change', () =>
+    patchConfig({ wallpapers: { uhd_decode: $('toggle-wallpaper-uhd').checked } })
+  );
 
   // Wallpapers per-file upload progress (preserves unsaved form state on failure)
   $('input-wallpapers').addEventListener('change', async (e) => {
@@ -1155,11 +1165,19 @@ function bindEvents() {
       const file = files[i];
       status.textContent = `正在处理第 ${i + 1}/${files.length} 张：${file.name}（压缩中）…`;
       try {
-        const compressed = await compressImageForTv(file);
-        status.textContent = `正在上传第 ${i + 1}/${files.length} 张：${file.name} (${formatBytes(compressed.size)})…`;
-        const form = new FormData();
-        form.append('files', compressed, compressed.name);
-        const res = await apiJson('/api/v1/media/wallpapers', { method: 'POST', body: form });
+        let form, query = '';
+        if (isHeic(file)) {
+          const prepared = await prepareHeic(file);
+          form = prepared.form;
+          query = '?heicHeadroom=' + prepared.ratio;
+        } else {
+          const compressed = await compressImageForTv(file);
+          form = new FormData();
+          form.append('files', compressed, compressed.name);
+        }
+        const size = [...form.values()].reduce((total, f) => total + f.size, 0);
+        status.textContent = `正在上传第 ${i + 1}/${files.length} 张：${file.name} (${formatBytes(size)})…`;
+        const res = await apiJson('/api/v1/media/wallpapers' + query, { method: 'POST', body: form });
         applyConfigResponse(res, { preserveFocused: true });
         succeeded += 1;
       } catch (err) {

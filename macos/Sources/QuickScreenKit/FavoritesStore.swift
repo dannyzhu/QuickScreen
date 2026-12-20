@@ -80,12 +80,14 @@ public final class FavoritesStore: @unchecked Sendable {
     private struct PersistedPayload: Codable {
         var ids: [String]
         var records: [String: FavoriteDeviceRecord]
+        var recent: [FavoriteDeviceRecord]? = nil
         var manualIDs: [String]?
     }
 
     private let lock = NSLock()
     private let storageURL: URL
     private var favorites: Set<String>
+    private var recent: [FavoriteDeviceRecord]
     private var manualDevices: Set<String>
     private var records: [String: FavoriteDeviceRecord]
 
@@ -102,7 +104,24 @@ public final class FavoritesStore: @unchecked Sendable {
         let loaded = Self.load(from: self.storageURL)
         self.favorites = loaded.ids
         self.manualDevices = loaded.manualIDs
+        self.recent = Array(loaded.recent.prefix(5))
         self.records = loaded.records
+    }
+
+    public var recentConnections: [FavoriteDeviceRecord] {
+        lock.withLock { recent.filter { Date().timeIntervalSince($0.lastSeenAt) < 7 * 86400 } }
+    }
+
+    public func rememberConnection(_ device: DiscoveredDevice) {
+        guard !device.id.isEmpty, !device.host.isEmpty else { return }
+        lock.withLock {
+            recent.removeAll { $0.id == device.id }
+            recent.insert(FavoriteDeviceRecord(id: device.id, roomName: "", host: device.host,
+                port: device.port, webPort: device.webPort, maxResolution: device.maxResolution,
+                codecCapabilities: device.codecCapabilities), at: 0)
+            recent = Array(recent.prefix(5))
+            Self.save(makePayloadLocked(), to: storageURL)
+        }
     }
 
     public var starredDeviceIDs: Set<String> {
@@ -156,7 +175,9 @@ public final class FavoritesStore: @unchecked Sendable {
 
     public func removeManualDevice(deviceID: String) {
         let (shouldSave, payload, url) = lock.withLock { () -> (Bool, PersistedPayload, URL) in
-            guard manualDevices.remove(deviceID) != nil else {
+            let count = recent.count
+            recent.removeAll { $0.id == deviceID }
+            guard manualDevices.remove(deviceID) != nil || count != recent.count else {
                 return (false, PersistedPayload(ids: [], records: [:], manualIDs: nil), storageURL)
             }
             if !favorites.contains(deviceID) {
@@ -230,22 +251,23 @@ public final class FavoritesStore: @unchecked Sendable {
         PersistedPayload(
             ids: Array(favorites).sorted(),
             records: records,
+            recent: recent,
             manualIDs: Array(manualDevices).sorted()
         )
     }
 
-    private static func load(from url: URL) -> (ids: Set<String>, manualIDs: Set<String>, records: [String: FavoriteDeviceRecord]) {
+    private static func load(from url: URL) -> (ids: Set<String>, manualIDs: Set<String>, records: [String: FavoriteDeviceRecord], recent: [FavoriteDeviceRecord]) {
         guard let data = try? Data(contentsOf: url) else {
-            return ([], [], [:])
+            return ([], [], [:], [])
         }
         if let payload = try? JSONDecoder().decode(PersistedPayload.self, from: data) {
-            return (Set(payload.ids), Set(payload.manualIDs ?? []), payload.records)
+            return (Set(payload.ids), Set(payload.manualIDs ?? []), payload.records, payload.recent ?? [])
         }
         // Backward compatibility with v1.0 array-of-IDs format
         if let legacyIDs = try? JSONDecoder().decode([String].self, from: data) {
-            return (Set(legacyIDs), [], [:])
+            return (Set(legacyIDs), [], [:], [])
         }
-        return ([], [], [:])
+        return ([], [], [:], [])
     }
 
     private static func save(_ payload: PersistedPayload, to url: URL) {

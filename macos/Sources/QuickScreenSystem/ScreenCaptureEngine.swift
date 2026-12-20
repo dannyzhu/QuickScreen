@@ -5,6 +5,7 @@ import CoreVideo
 import Foundation
 import QuickScreenKit
 import ScreenCaptureKit
+import VideoToolbox
 
 public enum ScreenCaptureError: Error, Sendable, LocalizedError {
     case displayNotFound(UInt32)
@@ -24,13 +25,37 @@ public enum ScreenCaptureError: Error, Sendable, LocalizedError {
 }
 
 public final class ScreenCaptureEngine: NSObject, ScreenCapturing, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
+    public func supportsHardwareHEVC(width: Int, height: Int, fps: Int) -> Bool {
+        let spec = [kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder: true] as CFDictionary
+        var session: VTCompressionSession?
+        let status = VTCompressionSessionCreate(
+            allocator: kCFAllocatorDefault,
+            width: Int32(max(64, width / 2 * 2)),
+            height: Int32(max(64, height / 2 * 2)),
+            codecType: kCMVideoCodecType_HEVC,
+            encoderSpecification: spec,
+            imageBufferAttributes: nil, compressedDataAllocator: nil,
+            outputCallback: nil, refcon: nil, compressionSessionOut: &session
+        )
+        guard status == noErr, let session else { return false }
+        defer { VTCompressionSessionInvalidate(session) }
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+        VTSessionSetProperty(session, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: fps))
+        return VTCompressionSessionPrepareToEncodeFrames(session) == noErr
+    }
+
     private let sampleQueue = DispatchQueue(label: "com.quickscreen.capture.video", qos: .userInteractive)
     private let audioSampleQueue = DispatchQueue(label: "com.quickscreen.capture.audio", qos: .userInteractive)
     private let lock = NSLock()
     private let sessionClock: SessionMediaClock
     private var streamGeneration: UInt64 = 0
     private var stream: SCStream?
-    private var encoder: VideoToolboxEncoder?
+    private var encoder: CaptureEncoder?
+    private weak var sendQueue: MediaSendQueue?
+
+    public func bindSendQueue(_ queue: MediaSendQueue) {
+        lock.withLock { sendQueue = queue }
+    }
     private var windowClosedHandler: (@Sendable () -> Void)?
     private var fallbackAudioHandler: (@Sendable (EncodedAudioPacket) -> Void)?
 
@@ -145,7 +170,7 @@ public final class ScreenCaptureEngine: NSObject, ScreenCapturing, SCStreamOutpu
     ) async throws {
         // Atomically claim a new stream generation and detach any prior stream/encoder
         // so concurrent startCapture/stopCapture calls cannot overwrite each other.
-        let (myGen, previousStream, previousEncoder) = lock.withLock { () -> (UInt64, SCStream?, VideoToolboxEncoder?) in
+        let (myGen, previousStream, previousEncoder) = lock.withLock { () -> (UInt64, SCStream?, CaptureEncoder?) in
             streamGeneration &+= 1
             let gen = streamGeneration
             let s = stream
@@ -236,7 +261,7 @@ public final class ScreenCaptureEngine: NSObject, ScreenCapturing, SCStreamOutpu
 
         guard isGenerationCurrent(myGen) else { return }
 
-        let vtEncoder = try VideoToolboxEncoder(
+        let vtEncoder = try CaptureEncoder(
             width: width,
             height: height,
             fps: fps,
@@ -249,7 +274,8 @@ public final class ScreenCaptureEngine: NSObject, ScreenCapturing, SCStreamOutpu
                 qualityTier: qualityTier
             ),
             quality: qualityTier.encoderQuality,
-            onFrame: onFrame
+            onFrame: onFrame,
+            sendQueue: lock.withLock { sendQueue }
         )
 
         let scStream = SCStream(filter: filter, configuration: config, delegate: self)
@@ -321,7 +347,7 @@ public final class ScreenCaptureEngine: NSObject, ScreenCapturing, SCStreamOutpu
     }
 
     public func stopCapture() async {
-        let (activeStream, activeEncoder) = lock.withLock { () -> (SCStream?, VideoToolboxEncoder?) in
+        let (activeStream, activeEncoder) = lock.withLock { () -> (SCStream?, CaptureEncoder?) in
             streamGeneration &+= 1
             let s = stream
             let e = encoder
@@ -345,14 +371,15 @@ public final class ScreenCaptureEngine: NSObject, ScreenCapturing, SCStreamOutpu
 
         switch type {
         case .screen:
+            let captureStart = DispatchTime.now().uptimeNanoseconds
             guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-            let activeEncoder: VideoToolboxEncoder? = lock.withLock {
+            let activeEncoder: CaptureEncoder? = lock.withLock {
                 guard self.stream === stream else { return nil }
                 return encoder
             }
             guard let activeEncoder else { return }
             let ptsMs = sessionClock.ptsMilliseconds()
-            try? activeEncoder.encode(pixelBuffer: pixelBuffer, ptsMs: ptsMs)
+            activeEncoder.submit(pixelBuffer: pixelBuffer, ptsMs: ptsMs, captureStartNs: captureStart)
 
         case .audio:
             let handler: (@Sendable (EncodedAudioPacket) -> Void)? = lock.withLock {

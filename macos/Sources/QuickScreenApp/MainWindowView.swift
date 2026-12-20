@@ -1,9 +1,51 @@
+import AppKit
 import QuickScreenKit
 import QuickScreenSystem
 import SwiftUI
 
 struct MainWindowView: View {
     @Bindable var container: AppContainer
+    private static let logDirectory = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Logs/QuickScreen", isDirectory: true)
+    private static let marker = logDirectory.appendingPathComponent("performance.enabled")
+    @AppStorage("softwareFixedFPS") private var softwareFixedFPS = 0
+    @AppStorage("autoReduceResolution") private var autoReduceResolution = false
+
+    private var uses4K: Bool {
+        switch castController.selectedMode {
+        case .extend: presetBinding.wrappedValue.pixelWidth > 1920
+        case .mirror: mirrorResolutionBinding.wrappedValue == .uhd4K
+        default: windowResolutionBinding.wrappedValue == .uhd4K
+        }
+    }
+
+    @State private var logging = FileManager.default.fileExists(atPath: MainWindowView.marker.path)
+
+    private func changeLogging(_ enabled: Bool) {
+        do {
+            if enabled {
+                try FileManager.default.createDirectory(at: Self.logDirectory, withIntermediateDirectories: true)
+                try Data().write(to: Self.marker, options: .atomic)
+            } else if FileManager.default.fileExists(atPath: Self.marker.path) {
+                try FileManager.default.removeItem(at: Self.marker)
+            }
+            logging = enabled
+        } catch {
+            container.uiAlertMessage = "无法更改诊断日志设置。\(error.localizedDescription)"
+        }
+    }
+
+    private func openLogs() {
+        do {
+            try FileManager.default.createDirectory(at: Self.logDirectory, withIntermediateDirectories: true)
+            if !NSWorkspace.shared.open(Self.logDirectory) {
+                container.uiAlertMessage = "无法打开诊断日志目录"
+            }
+        } catch {
+            container.uiAlertMessage = error.localizedDescription
+        }
+    }
+
     @State private var pinDigits: String = ""
 
     private var castController: CastController { container.castController }
@@ -350,6 +392,29 @@ struct MainWindowView: View {
                         }
                     }
 
+                    Picker("软编帧率", selection: $softwareFixedFPS) {
+                        Text("自动").tag(0)
+                        ForEach([15, 20, 24, 30], id: \.self) { fps in
+                            Text("\(fps) fps").tag(fps)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    if softwareFixedFPS != 0 {
+                        Text("固定目标受信号源和电脑性能限制，硬编不受影响。")
+                            .font(.caption2).foregroundStyle(.secondary)
+                    }
+
+                    if uses4K {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Toggle("4K 软编时自动调整分辨率", isOn: $autoReduceResolution)
+                                .toggleStyle(.checkbox)
+                            Text(autoReduceResolution
+                                 ? "持续过载时可降至 1080p。关闭后恢复所选分辨率。"
+                                 : "保留所选分辨率，自动模式可降低帧率。")
+                                .font(.caption2).foregroundStyle(.secondary)
+                        }
+                    }
+
                     Divider()
 
                     VStack(alignment: .leading, spacing: 4) {
@@ -404,10 +469,20 @@ struct MainWindowView: View {
             }
 
             HStack {
-                Toggle("纯菜单栏模式（隐藏 Dock）", isOn: $container.menuBarOnlyMode)
+                Toggle("纯菜单栏模式", isOn: $container.menuBarOnlyMode)
                     .font(.caption)
                     .toggleStyle(.checkbox)
 
+                Toggle("详细诊断日志", isOn: Binding(get: { logging }, set: changeLogging))
+                    .font(.caption)
+                    .toggleStyle(.checkbox)
+                    .help("投屏时每秒记录本机和电视的性能数据，仅保存在本机")
+                Button(action: openLogs) {
+                    Image(systemName: "folder")
+                }
+                .buttonStyle(.borderless)
+                .help("打开诊断日志目录")
+                .accessibilityLabel("打开诊断日志目录")
                 Spacer()
 
                 Text("v\(appVersionText)")

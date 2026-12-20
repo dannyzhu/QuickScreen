@@ -152,6 +152,8 @@ data class WallpapersPatch(
     @SerialName("fit_mode") val fitMode: String? = null,
     @SerialName("interval_sec") val intervalSec: Int? = null,
     @SerialName("dynamic_motion") val dynamicMotion: Boolean? = null,
+    @SerialName("hdr_enabled") val hdrEnabled: Boolean? = null,
+    @SerialName("uhd_decode") val uhdDecode: Boolean? = null,
 )
 
 @Serializable

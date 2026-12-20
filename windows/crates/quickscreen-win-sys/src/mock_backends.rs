@@ -269,6 +269,9 @@ impl ScreenCaptureBackend for MockScreenCaptureBackend {
                         pts_ms,
                         is_keyframe: part.is_keyframe,
                         is_codec_config: part.is_codec_config,
+                        encoder: quickscreen_win_kit::EncoderKind::Unknown,
+                        timing: Default::default(),
+                        encoded_at: None,
                         codec,
                         annex_b_data: part.annexb_data,
                     });
@@ -549,7 +552,7 @@ impl VirtualDisplayBackend for MockVirtualDisplayBackend {
             VddDriverStatus::Error { message } => {
                 return Err(VirtualDisplayError::DriverError(message))
             }
-            VddDriverStatus::Installed { .. } => {}
+            VddDriverStatus::Installed { .. } | VddDriverStatus::VmwareTools => {}
         }
 
         let handle = VirtualDisplayHandle {

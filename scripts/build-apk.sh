@@ -161,7 +161,11 @@ fi
 # Keep Android app web-admin assets synchronized with tv-web bundle if present
 if [[ -d "$ANDROID_DIR/tv-web/src/main/resources/web-admin" ]]; then
   mkdir -p "$ANDROID_DIR/app/src/main/assets/web-admin"
-  cp -R "$ANDROID_DIR/tv-web/src/main/resources/web-admin/." "$ANDROID_DIR/app/src/main/assets/web-admin/"
+  # libheif and its license ship once via the tv-web classpath resources.
+  for asset in "$ANDROID_DIR/tv-web/src/main/resources/web-admin/"*; do
+    case "${asset##*/}" in libheif.mjs|libheif-license.txt) continue ;; esac
+    cp -R "$asset" "$ANDROID_DIR/app/src/main/assets/web-admin/"
+  done
 fi
 
 # Ensure local.properties points to ANDROID_HOME
@@ -260,6 +264,8 @@ for apk in "${BUILT_APKS[@]}"; do
     "lib/armeabi-v7a/libquickscreen_jni.so" \
     "lib/armeabi-v7a/libcrypto.so" \
     "lib/armeabi-v7a/libc++_shared.so" \
+    "web-admin/libheif.mjs" \
+    "assets/web-admin/heic.mjs" \
     "assets/web-admin/index.html"; do
     if ! grep -Fq "$required" <<< "$CONTENTS"; then
       echo "ERROR: Missing required entry '$required' in $apk" >&2

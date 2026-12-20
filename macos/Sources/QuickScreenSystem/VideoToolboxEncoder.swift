@@ -27,11 +27,13 @@ public final class VideoToolboxEncoder: @unchecked Sendable {
     public let encodedWidth: Int
     public let encodedHeight: Int
 
+    private let fps: Int
     private let codec: VideoCodec
     private let onFrame: @Sendable (EncodedVideoFrame) -> Void
     private let lock = NSLock()
     private var session: VTCompressionSession?
-    private var forceNextKeyFrame: Bool = true
+    let encoderKind: VideoEncoderKind
+    private var nextRefresh: UInt32 = 1
     private var frameCounter: UInt32 = 0
     private var isInvalidated = false
 
@@ -57,12 +59,14 @@ public final class VideoToolboxEncoder: @unchecked Sendable {
         codec: VideoCodec = .h265,
         bitrateKbps: Int = 0,
         quality: Float = StreamQualityTier.high.encoderQuality,
+        allowHardware: Bool = true,
         onFrame: @escaping @Sendable (EncodedVideoFrame) -> Void
     ) throws {
         let safeWidth = max(64, (width / 2) * 2)
         let safeHeight = max(64, (height / 2) * 2)
         self.encodedWidth = safeWidth
         self.encodedHeight = safeHeight
+        self.fps = fps
         self.codec = codec
         self.onFrame = onFrame
 
@@ -73,7 +77,7 @@ public final class VideoToolboxEncoder: @unchecked Sendable {
         let codecType: CMVideoCodecType = (codec == .h265) ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264
         var createdSession: VTCompressionSession?
         let encoderSpec: [CFString: Any] = [
-            kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: true
+            kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: allowHardware
         ]
 
         let status = VTCompressionSessionCreate(
@@ -95,9 +99,10 @@ public final class VideoToolboxEncoder: @unchecked Sendable {
 
         // Low-latency zero-B-frame real-time encoding configuration
         VTSessionSetProperty(vtSession, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+        VTSessionSetProperty(vtSession, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: NSNumber(value: 2))
         VTSessionSetProperty(vtSession, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
         VTSessionSetProperty(vtSession, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: fps))
-        VTSessionSetProperty(vtSession, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: fps * 2))
+        VTSessionSetProperty(vtSession, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: fps * (max(safeWidth, safeHeight) > 1920 ? 4 : 2)))
         Self.applyBitrateProperties(kbps: effectiveBitrateKbps, to: vtSession)
         let clampedQuality = max(0.2, min(1.0, quality))
         VTSessionSetProperty(vtSession, key: kVTCompressionPropertyKey_Quality, value: NSNumber(value: clampedQuality))
@@ -112,12 +117,26 @@ public final class VideoToolboxEncoder: @unchecked Sendable {
         }
 
         VTCompressionSessionPrepareToEncodeFrames(vtSession)
+        // Enabling hardware only expresses a preference. Query the prepared session.
+        var usingHardware: Unmanaged<CFBoolean>?
+        let query = VTSessionCopyProperty(
+            vtSession,
+            key: kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder,
+            allocator: kCFAllocatorDefault,
+            valueOut: &usingHardware
+        )
+        if query == noErr, let enabled = usingHardware?.takeRetainedValue() {
+            self.encoderKind = CFBooleanGetValue(enabled) ? .hardware : .software
+        } else {
+            // Some software-only sessions do not expose the readback property.
+            self.encoderKind = allowHardware ? .unknown : .software
+        }
         self.session = vtSession
     }
 
     public func requestKeyFrame() {
         lock.lock()
-        forceNextKeyFrame = true
+        if nextRefresh == 0 { nextRefresh = 2 }
         lock.unlock()
     }
 
@@ -151,18 +170,58 @@ public final class VideoToolboxEncoder: @unchecked Sendable {
         VTSessionSetProperty(vtSession, key: kVTCompressionPropertyKey_DataRateLimits, value: dataRateLimits as CFArray)
     }
 
-    public func encode(pixelBuffer: CVPixelBuffer, ptsMs: UInt32) throws {
+    // Bit assignments match the Windows MFT adapter. A successful property
+    // write and a matching readback are independent observations.
+    struct Controls {
+        var requested: UInt32 = 0
+        var accepted: UInt32 = 0
+        var verified: UInt32 = 0
+    }
+
+    func configureSoftware(fps: Int, bitrate: Int, burst: Int, gop: Int, minQP: Int, quality: Float) -> Controls {
+        var result = Controls()
+        guard let session = lock.withLock({ self.session }) else { return result }
+        func set(_ bit: UInt32, _ key: CFString, _ value: CFTypeRef) {
+            result.requested |= bit
+            if VTSessionSetProperty(session, key: key, value: value) == noErr { result.accepted |= bit }
+            var actual: Unmanaged<CFTypeRef>?
+            if VTSessionCopyProperty(session, key: key, allocator: kCFAllocatorDefault,
+                                     valueOut: &actual) == noErr, let actual,
+               CFEqual(actual.takeRetainedValue(), value) {
+                result.verified |= bit
+            }
+        }
+        set(1, kVTCompressionPropertyKey_AverageBitRate, NSNumber(value: bitrate * 1000))
+        let limits = [NSNumber(value: burst), NSNumber(value: 1.0 / 3)] as CFArray
+        set(2, kVTCompressionPropertyKey_DataRateLimits, limits)
+        set(4, kVTCompressionPropertyKey_MaxKeyFrameInterval, NSNumber(value: gop))
+        set(8, kVTCompressionPropertyKey_MinAllowedFrameQP, NSNumber(value: minQP))
+        // The macOS software encoder may expose Quality but no QP floor.
+        // Keep the user-selected upper bound, and restore it after recovery.
+        if result.accepted & 8 == 0 {
+            let ceiling: Float = minQP >= 24 ? 0.66 : (minQP > 0 ? 0.74 : 1)
+            set(256, kVTCompressionPropertyKey_Quality, NSNumber(value: max(0.2, min(quality, ceiling))))
+        }
+        if max(encodedWidth, encodedHeight) > 1920 || min(encodedWidth, encodedHeight) > 1080 {
+            set(16, kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kCFBooleanTrue)
+        }
+        set(32, kVTCompressionPropertyKey_ExpectedFrameRate, NSNumber(value: fps))
+        return result
+    }
+
+    public func encode(pixelBuffer: CVPixelBuffer, ptsMs: UInt32, captureStartNs: UInt64? = nil,
+                       stages: VideoFrameTiming = VideoFrameTiming()) throws {
         lock.lock()
         guard !isInvalidated, let vtSession = session else {
             lock.unlock()
             throw VideoEncoderError.invalidated
         }
-        let shouldForceKeyFrame = forceNextKeyFrame
-        forceNextKeyFrame = false
+        let request = nextRefresh == 0 ? stages.refreshRequest : nextRefresh
+        nextRefresh = 0
         lock.unlock()
 
         var frameProperties: CFDictionary?
-        if shouldForceKeyFrame {
+        if request != 0 {
             let props: [CFString: Any] = [kVTEncodeFrameOptionKey_ForceKeyFrame: kCFBooleanTrue!]
             frameProperties = props as CFDictionary
         }
@@ -171,6 +230,7 @@ public final class VideoToolboxEncoder: @unchecked Sendable {
         let codecCopy = codec
         let handler = onFrame
 
+        let encodeStart = DispatchTime.now().uptimeNanoseconds
         let status = VTCompressionSessionEncodeFrame(
             vtSession,
             imageBuffer: pixelBuffer,
@@ -184,9 +244,19 @@ public final class VideoToolboxEncoder: @unchecked Sendable {
                 from: sampleBuffer,
                 ptsMs: ptsMs,
                 codec: codecCopy,
+                encoder: self.encoderKind,
                 allocateFrameID: { self.nextFrameID() }
             )
-            for frame in emitted {
+            let end = DispatchTime.now().uptimeNanoseconds
+            for var frame in emitted {
+                frame.timing = stages
+                frame.timing.refreshRequest = request
+                frame.timing.width = UInt32(self.encodedWidth)
+                frame.timing.height = UInt32(self.encodedHeight)
+                frame.timing.fps = stages.fps == 0 ? UInt32(clamping: self.fps) : stages.fps
+                frame.timing.prepareUs = (encodeStart - min(captureStartNs ?? encodeStart, encodeStart)) / 1000
+                frame.timing.encodeUs = (end - encodeStart) / 1000
+                frame.timing.encodedNs = end
                 handler(frame)
             }
         }
@@ -239,6 +309,7 @@ public final class VideoToolboxEncoder: @unchecked Sendable {
         from sampleBuffer: CMSampleBuffer,
         ptsMs: UInt32,
         codec: VideoCodec,
+        encoder: VideoEncoderKind,
         allocateFrameID: () -> UInt32
     ) -> [EncodedVideoFrame] {
         let isKeyFrame = isSampleBufferKeyFrame(sampleBuffer)
@@ -290,6 +361,7 @@ public final class VideoToolboxEncoder: @unchecked Sendable {
                     ptsMs: ptsMs,
                     isKeyFrame: false,
                     isCodecConfig: true,
+                    encoder: encoder,
                     codec: codec,
                     annexBData: csdAnnexB
                 ))
@@ -301,6 +373,7 @@ public final class VideoToolboxEncoder: @unchecked Sendable {
             ptsMs: ptsMs,
             isKeyFrame: isKeyFrame,
             isCodecConfig: false,
+            encoder: encoder,
             codec: codec,
             annexBData: sliceAnnexB
         ))

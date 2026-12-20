@@ -686,6 +686,11 @@ static slice_t *master_playlist_slicer(const char *master_playlist, airplay_vide
         ptr = nl ? nl + 1 : slice[index].last;
         if (is_media_line(&slice[index])) {
             parse_media_line(&slice[index]);
+            // Media3 selects subtitles on the TV, including non-AUTOSELECT tracks.
+            // Pass the complete rendition line through unchanged even on audio rewrites.
+            if (slice[index].type == 's') {
+                slice[index].type = '\0';
+            }
         }
     }
 
@@ -906,9 +911,7 @@ char * select_master_playlist_language(airplay_video_t *airplay_video, char *mas
 
     keep just one language per AUDIO rendition group, set DEFAULT=YES, AUTOSELECT= YES.
 
-    if subtitles are present, keep only one language per SUBTITLE rendition group,
-    if subtitles should be diplayed, set DEFAULT=YES, AUTOSELECT= YES.
-    if they should not be displayed, set DEFAULT=NO, AUTOSELECT= NO.
+    QuickScreen preserves all subtitle renditions for runtime selection.
     */
     /* takes ownership of master_playlist: returns it, or a new string (master_playlist is then freed),
        or NULL on failure (master_playlist is then freed) */

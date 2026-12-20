@@ -636,10 +636,62 @@ pub fn bgra_to_nv12_into(
     );
     let y_plane_len = width * height;
     let uv_plane_len = width * (height / 2);
-    out.clear();
+    let complete = src_stride >= width * 4 && bgra.len() >= src_stride.saturating_mul(height);
+    if !complete { out.clear(); }
     out.resize(y_plane_len + uv_plane_len, 0);
-
     let (y_plane, uv_plane) = out.split_at_mut(y_plane_len);
+
+    // Split only at a chroma row boundary. Read the mapped surface in place
+    // and join both lanes before the caller releases the D3D staging texture.
+    if complete && width * height >= 3840 * 2000
+        && std::thread::available_parallelism().is_ok_and(|n| n.get() >= 4)
+    {
+        let rows = height / 4 * 2;
+        let (first, second) = bgra.split_at(rows * src_stride);
+        let (y0, y1) = y_plane.split_at_mut(rows * width);
+        let (uv0, uv1) = uv_plane.split_at_mut(rows / 2 * width);
+        std::thread::scope(|scope| {
+            scope.spawn(|| convert_complete_rows(first, width, rows, src_stride, y0, uv0));
+            convert_complete_rows(second, width, height - rows, src_stride, y1, uv1);
+        });
+    } else if complete && width > 0 {
+        convert_complete_rows(bgra, width, height, src_stride, y_plane, uv_plane);
+    } else {
+        convert_rows(bgra, width, height, src_stride, y_plane, uv_plane);
+    }
+}
+
+// Walk two source rows at a time while mapped BGRA is hot. Exact row
+// slices let LLVM vectorize the luma pass without checking the pitch per pixel.
+fn convert_complete_rows(
+    bgra: &[u8], width: usize, height: usize, stride: usize,
+    y_plane: &mut [u8], uv_plane: &mut [u8],
+) {
+    for i in 0..height / 2 {
+        let base = i * 2 * stride;
+        let top = &bgra[base..base + width * 4];
+        let bottom = &bgra[base + stride..base + stride + width * 4];
+        let y = &mut y_plane[i * 2 * width..(i + 1) * 2 * width];
+        let uv = &mut uv_plane[i * width..(i + 1) * width];
+        for (row, dst) in [top, bottom].into_iter().zip(y.chunks_exact_mut(width)) {
+            for (p, luma) in row.chunks_exact(4).zip(dst) {
+                let sum = 47 * p[2] as u16 + 157 * p[1] as u16 + 16 * p[0] as u16;
+                *luma = (16 + ((sum + 128) >> 8)).min(235) as u8;
+            }
+        }
+        for ((a,b), dst) in top.chunks_exact(8).zip(bottom.chunks_exact(8)).zip(uv.chunks_exact_mut(2)) {
+            let avg = |k: usize| {
+                (a[k] as i32 + a[k+4] as i32 + b[k] as i32 + b[k+4] as i32 + 2) >> 2
+            };
+            let (r,g,b) = (avg(2),avg(1),avg(0));
+            dst[0] = (128 + ((-26*r - 87*g + 112*b + 128) >> 8)).clamp(16,240) as u8;
+            dst[1] = (128 + ((112*r - 102*g - 10*b + 128) >> 8)).clamp(16,240) as u8;
+        }
+    }
+}
+
+fn convert_rows(bgra: &[u8], width: usize, height: usize, src_stride: usize,
+                y_plane: &mut [u8], uv_plane: &mut [u8]) {
 
     // BT.709 studio-range fixed-point coefficients (scaled by 256):
     // Y  =  16 + ( 47*R + 157*G +  16*B + 128) >> 8
@@ -979,6 +1031,21 @@ mod tests {
         assert_eq!(frames.len(), 2);
         assert!(frames[0].is_codec_config);
         assert!(frames[1].is_keyframe);
+    }
+
+    #[test]
+    fn parallel_4k_matches_serial_with_padding_and_uneven_half_height() {
+        let (width,height,stride)=(3840,2002,3840*4+32);
+        let mut src=vec![0u8;stride*height];
+        for (y,row) in src.chunks_mut(stride).enumerate() {
+            for (x,v) in row.iter_mut().enumerate() { *v=(x*7+y*31) as u8; }
+        }
+        let mut expected=vec![0u8;width*height*3/2];
+        let (y,uv)=expected.split_at_mut(width*height);
+        convert_rows(&src,width,height,stride,y,uv);
+        let mut out=vec![255;expected.len()];
+        bgra_to_nv12_into(&src,width,height,stride,&mut out);
+        assert!(out==expected);
     }
 
     #[test]

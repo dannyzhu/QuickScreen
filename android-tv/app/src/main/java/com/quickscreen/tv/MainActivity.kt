@@ -56,6 +56,7 @@ import com.quickscreen.tv.ui.DiagnosticsHudOverlay
 import com.quickscreen.tv.ui.ManagedPairingApprovalOverlay
 import com.quickscreen.tv.ui.QuickScreenUiState
 import com.quickscreen.tv.ui.RemoteAdminDrawer
+import com.quickscreen.tv.ui.StandbyDisplay
 import com.quickscreen.tv.ui.StandbyScreen
 import com.quickscreen.tv.ui.TransientOsdToast
 import com.quickscreen.tv.ui.TvDiagnosticsCollector
@@ -346,7 +347,22 @@ class MainActivity : ComponentActivity() {
                 }
 
                 val boundDirectPort = svc.boundDirectPort
+                var decodedWallpaper by remember { mutableStateOf<Pair<Int, Int>?>(null) }
+                var wallpaperHdrOutput by remember { mutableStateOf<String?>(null) }
+                var glWallpaper by remember { mutableStateOf(false) }
+                var uhdStandby by remember { mutableStateOf(false) }
                 val uiState = QuickScreenUiState(
+                    uhdStandby = uhdStandby,
+                    glWallpaper = glWallpaper,
+                    wallpaperHdrOutput = wallpaperHdrOutput,
+                    wallpaperSource = activeWallpaperFile?.let { name ->
+                        when {
+                            name.endsWith(".hdr.jpg") -> "HEIC HDR"
+                            name.endsWith(".heic.jpg") -> "HEIC SDR"
+                            else -> null
+                        }
+                    },
+                    decodedWallpaper = decodedWallpaper,
                     config = cfg,
                     preview = preview,
                     activePin = session.activePin,
@@ -515,6 +531,8 @@ class MainActivity : ComponentActivity() {
                             val boundMode = session.activeMode.orEmpty()
                             key(boundSessionId, boundMediaGen, session.activeMediaUrl) {
                                 AirPlayVideoPlayerScreen(
+                                    displayWidth = activeDisplaySpec.first,
+                                    displayHeight = activeDisplaySpec.second,
                                     mediaUrl = session.activeMediaUrl.orEmpty(),
                                     activeSessionId = boundSessionId,
                                     activeMode = boundMode,
@@ -543,6 +561,7 @@ class MainActivity : ComponentActivity() {
                                                 isPlaying = report.isPlaying,
                                                 isReady = report.isReady,
                                                 isBuffering = report.isBuffering,
+                                                speed = report.speed,
                                                 positionMs = report.positionMs,
                                                 durationMs = report.durationMs,
                                             )
@@ -575,11 +594,16 @@ class MainActivity : ComponentActivity() {
                         }
 
                         CastState.IDLE, CastState.PIN_CHALLENGE, CastState.CASTING_AP_AUDIO -> {
-                            StandbyScreen(
-                                uiState = uiState,
-                                mediaDir = File(filesDir, "media"),
-                                onActiveWallpaperChanged = { activeWallpaperFile = it },
-                            )
+                            StandbyDisplay(this@MainActivity, uiState, { glWallpaper = it }, { uhdStandby = it },
+                                { wallpaperHdrOutput = it }) { uhd ->
+                                StandbyScreen(
+                                    uiState = uiState,
+                                    mediaDir = File(filesDir, "media"),
+                                    uhd = uhd,
+                                    onWallpaperDecoded = { decodedWallpaper = it },
+                                    onActiveWallpaperChanged = { activeWallpaperFile = it },
+                                )
+                            }
                         }
                     }
 
@@ -638,6 +662,18 @@ class MainActivity : ComponentActivity() {
                                 it.copy(system = it.system.copy(showDiagnosticsHud = enabled))
                             }
                             osdToast = if (enabled) "已开启左上角性能调试浮层" else "已关闭左上角性能调试浮层"
+                        },
+                        onToggleWallpaperUhd = { enabled ->
+                            svc.configRepository.update {
+                                it.copy(wallpapers = it.wallpapers.copy(uhdDecode = enabled))
+                            }
+                            osdToast = if (enabled) "待机画面将根据设备能力使用 4K" else "已关闭待机 4K 解码与渲染"
+                        },
+                        onToggleWallpaperHdr = { enabled ->
+                            svc.configRepository.update {
+                                it.copy(wallpapers = it.wallpapers.copy(hdrEnabled = enabled))
+                            }
+                            osdToast = if (enabled) "HDR 壁纸将按设备能力自动适配" else "壁纸将使用 SDR 显示"
                         },
                         onToggleWallpaperMotion = { enabled ->
                             svc.configRepository.update {

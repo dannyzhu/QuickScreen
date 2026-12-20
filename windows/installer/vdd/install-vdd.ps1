@@ -1,5 +1,5 @@
 ﻿# QuickScreen Windows IddCx Virtual Display Driver (VDD) Installer Helper
-# Elevated helper invoked by NSIS setup or QuickScreen's "一键安装虚拟副屏驱动" button.
+# Elevated helper invoked by NSIS setup or QuickScreen's "安装或修复虚拟副屏驱动" button.
 # Supports both Windows 10/11 x64 and Windows 11 ARM64 via bundled signed MttVDD + nefcon packages.
 #
 # Exit codes:
@@ -11,6 +11,7 @@
 [CmdletBinding()]
 param(
     [string]$DriverDir = "",
+    [switch]$Repair,
     [switch]$Silent
 )
 
@@ -52,33 +53,31 @@ function Join-SafePath([string]$Base, [string]$Child) {
 }
 
 function Get-HostOsArch {
-    # Detects the true Windows OS architecture even when invoked inside an x64-emulated PowerShell process on Windows 11 ARM64.
-    $candidates = @(
-        ([Environment]::GetEnvironmentVariable("PROCESSOR_ARCHITECTURE", "Machine")),
-        $env:PROCESSOR_ARCHITEW6432,
-        $env:PROCESSOR_ARCHITECTURE
-    )
-    foreach ($val in $candidates) {
-        if (-not [string]::IsNullOrWhiteSpace($val)) {
-            $upper = $val.Trim().ToUpperInvariant()
-            if ($upper -match "ARM64|AARCH64") {
-                return "arm64"
-            }
-        }
+    # Use the guest OS architecture even if QuickScreen itself runs under x64 emulation.
+    if (-not ('QuickScreenMachine' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class QuickScreenMachine {
+    [DllImport("kernel32.dll", SetLastError = true)]
+    public static extern bool IsWow64Process2(IntPtr process, out ushort guest, out ushort native);
+}
+'@
     }
-    try {
-        $sysArm32 = Join-SafePath $env:SystemRoot "SysArm32"
-        if ($sysArm32 -and (Test-Path $sysArm32)) {
-            return "arm64"
-        }
-    } catch {}
-    try {
-        $os = Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction SilentlyContinue
-        if ($os -and "$($os.OSArchitecture)" -match "ARM") {
-            return "arm64"
-        }
-    } catch {}
-    return "x64"
+    [uint16]$guest = 0
+    [uint16]$native = 0
+    if (![QuickScreenMachine]::IsWow64Process2([IntPtr]::new(-1), [ref]$guest, [ref]$native)) {
+        throw '无法确认 Windows 架构，已停止驱动安装。'
+    }
+    return Resolve-VddArch $native
+}
+
+function Resolve-VddArch([uint16]$NativeMachine) {
+    switch ([int]$NativeMachine) {
+        0xAA64 { return 'arm64' }
+        0x8664 { return 'x64' }
+        default { throw "不支持的 Windows 架构 $NativeMachine。" }
+    }
 }
 
 function Test-IsAdministrator {
@@ -88,40 +87,18 @@ function Test-IsAdministrator {
 }
 
 function Test-VddInstalled {
-    # 1. Check live named control pipes (active even when virtual monitor count = 0)
-    $pipes = @("MTTVirtualDisplayPipe", "QuickScreenVddControl")
-    foreach ($p in $pipes) {
-        try {
-            if ([System.IO.Directory]::GetFiles("\\.\pipe\", $p).Length -gt 0) {
-                return $true
-            }
-        } catch {
-            if (Test-Path "\\.\pipe\$p" -ErrorAction SilentlyContinue) {
-                return $true
-            }
-        }
+    # Match the client's readiness probe, including when no monitor is active.
+    if (-not ('QuickScreenPipeProbe' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System.Runtime.InteropServices;
+public static class QuickScreenPipeProbe {
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern bool WaitNamedPipe(string name, uint timeout);
+}
+'@
     }
-
-    # 2. Check PnP display adapters with healthy Status == OK
-    try {
-        $devices = Get-PnpDevice -Class Display -ErrorAction SilentlyContinue
-        foreach ($dev in $devices) {
-            if ($dev.Status -ne "OK") {
-                continue
-            }
-            $name = "$($dev.FriendlyName) $($dev.InstanceId)".ToLowerInvariant()
-            if (
-                $name.Contains("quickscreenvdd") -or
-                $name.Contains("virtual-display-driver") -or
-                $name.Contains("virtual display driver") -or
-                $name.Contains("mttvdd") -or
-                $name.Contains("iddsampledriver")
-            ) {
-                return $true
-            }
-        }
-    } catch {
-        # Fallback for environments without Get-PnpDevice
+    foreach ($name in @('MTTVirtualDisplayPipe','QuickScreenVddControl')) {
+        if ([QuickScreenPipeProbe]::WaitNamedPipe("\\.\pipe\$name", 150)) { return $true }
     }
     return $false
 }
@@ -147,16 +124,13 @@ function Find-DriverInf([string]$ExplicitDir, [string]$Arch) {
 
     foreach ($dir in $searchDirs) {
         if (-not [string]::IsNullOrWhiteSpace($dir) -and (Test-Path $dir)) {
-            # Search non-recursively first so the exact matching architecture directory wins.
-            $inf = Get-ChildItem -Path $dir -Filter "*.inf" -ErrorAction SilentlyContinue |
-                Where-Object { $_.Name -match "(mttvdd|vdd|idd|virtual|quickscreen)" } |
-                Select-Object -First 1
-            if ($null -eq $inf) {
-                $inf = Get-ChildItem -Path $dir -Filter "*.inf" -ErrorAction SilentlyContinue |
-                    Select-Object -First 1
-            }
+            # Restrict the elevated installer to the matching MttVDD package.
+            $inf = Get-Item -LiteralPath (Join-Path $dir 'MttVDD.inf') -ErrorAction SilentlyContinue
             if ($null -ne $inf) {
-                return $inf
+                $section = if ($Arch -eq 'arm64') { 'NTARM64' } else { 'NTamd64' }
+                if ((Get-Content -LiteralPath $inf.FullName -Raw) -match ("(?im)^\[Standard\." + $section + "\]")) {
+                    return $inf
+                }
             }
         }
     }
@@ -201,58 +175,13 @@ function Ensure-VddSettingsAndRegistry([string]$DriverFolder) {
     if (-not (Test-Path $regPath)) {
         New-Item -Path $regPath -Force | Out-Null
     }
-    New-ItemProperty -Path $regPath -Name "VDDPATH" -Value $targetConfigDir -PropertyType String -Force | Out-Null
+    if ((Get-ItemProperty -Path $regPath -Name VDDPATH -ErrorAction SilentlyContinue).VDDPATH) { return }
+    New-ItemProperty -Path $regPath -Name "VDDPATH" -Value $targetConfigDir -PropertyType String | Out-Null
     Write-Log "Configured HKLM:\SOFTWARE\MikeTheTech\VirtualDisplayDriver VDDPATH=$targetConfigDir"
 }
 
-function Import-CatalogCertificates([string]$DriverFolder) {
-    # Import any explicit .cer files first
-    $cerFiles = Get-ChildItem -Path $DriverFolder -Filter "*.cer" -ErrorAction SilentlyContinue
-    foreach ($cer in $cerFiles) {
-        Write-Log "Importing certificate file: $($cer.Name)"
-        & certutil.exe -addstore -f TrustedPublisher $cer.FullName 2>&1 | Out-Null
-    }
-
-    # Extract embedded SignPath X.509 signing certificates from MttVDD.cat so Windows trusts it silently
-    $catFile = Get-ChildItem -Path $DriverFolder -Filter "*.cat" -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($null -ne $catFile) {
-        try {
-            $catBytes = [System.IO.File]::ReadAllBytes($catFile.FullName)
-            $certs = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2Collection
-            $certs.Import($catBytes)
-            $tmpCertDir = Join-Path $env:TEMP "quickscreen-vdd-certs"
-            New-Item -ItemType Directory -Path $tmpCertDir -Force | Out-Null
-            foreach ($cert in $certs) {
-                $cerOut = Join-Path $tmpCertDir "$($cert.Thumbprint).cer"
-                [System.IO.File]::WriteAllBytes(
-                    $cerOut,
-                    $cert.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Cert)
-                )
-                try {
-                    Import-Certificate -FilePath $cerOut -CertStoreLocation "Cert:\LocalMachine\TrustedPublisher" -ErrorAction Stop | Out-Null
-                } catch {
-                    & certutil.exe -addstore -f TrustedPublisher $cerOut 2>&1 | Out-Null
-                }
-                Write-Log "Trusted catalog publisher cert: $($cert.Subject) ($($cert.Thumbprint))"
-            }
-            Remove-Item -Path $tmpCertDir -Recurse -Force -ErrorAction SilentlyContinue
-        } catch {
-            Write-Log "Warning: could not extract catalog certificates from $($catFile.Name): $_"
-        }
-    }
-}
-
-function Install-RootDeviceNative([string]$InfPath, [string]$HardwareId, [string]$ClassGuidStr) {
-    # Native SetupAPI + newdev.dll installer running directly inside the host-architecture PowerShell process.
-    # Avoids ERROR_IN_WOW64 on Windows 11 ARM64 when x64 nefconw.exe cannot invoke SetupDi/UpdateDriver.
-    Write-Log "Falling back to native SetupAPI + UpdateDriverForPlugAndPlayDevicesW for $HardwareId"
-
-    # Stage the signed INF into Windows Driver Store first
-    $pnpOut = & pnputil.exe /add-driver "$InfPath" /install 2>&1
-    foreach ($line in $pnpOut) {
-        Write-Log "pnputil: $line"
-    }
-
+function Initialize-VddApi {
+    if ("QuickScreenNativeVddInstaller" -as [type]) { return }
     $csharp = @"
 using System;
 using System.Runtime.InteropServices;
@@ -261,7 +190,6 @@ public static class QuickScreenNativeVddInstaller {
     private const uint SPDRP_HARDWAREID = 0x00000001;
     private const uint DICD_GENERATE_ID = 0x00000001;
     private const uint DIF_REGISTERDEVICE = 0x00000019;
-    private const uint INSTALLFLAG_FORCE = 0x00000001;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct SP_DEVINFO_DATA {
@@ -301,15 +229,42 @@ public static class QuickScreenNativeVddInstaller {
     [DllImport("setupapi.dll", SetLastError = true)]
     private static extern bool SetupDiDestroyDeviceInfoList(IntPtr deviceInfoSet);
 
-    [DllImport("newdev.dll", SetLastError = true, CharSet = CharSet.Unicode)]
-    private static extern bool UpdateDriverForPlugAndPlayDevicesW(
-        IntPtr hwndParent,
-        string hardwareId,
-        string fullInfPath,
-        uint installFlags,
-        out bool rebootRequired);
+    [DllImport("setupapi.dll", EntryPoint = "SetupDiCreateDeviceInfoList", SetLastError = true)]
+    private static extern IntPtr CreateUnfilteredList(IntPtr classGuid, IntPtr hwndParent);
 
-    public static int Install(string infPath, string hardwareId, string classGuidStr) {
+    [DllImport("setupapi.dll", SetLastError = true, ExactSpelling = true, CharSet = CharSet.Unicode)]
+    private static extern bool SetupDiOpenDeviceInfoW(IntPtr set, string instance, IntPtr parent,
+        uint flags, ref SP_DEVINFO_DATA device);
+
+    [DllImport("newdev.dll", SetLastError = true, ExactSpelling = true)]
+    private static extern bool DiInstallDevice(IntPtr parent, IntPtr set, ref SP_DEVINFO_DATA device,
+        IntPtr driver, uint flags, out bool reboot);
+
+    private static int Bind(IntPtr set, ref SP_DEVINFO_DATA device) {
+        bool reboot;
+        // Use the best matching staged package for this device only.
+        if (!DiInstallDevice(IntPtr.Zero, set, ref device, IntPtr.Zero, 0, out reboot)) {
+            return Marshal.GetLastWin32Error();
+        }
+        return reboot ? 3010 : 0;
+    }
+
+    public static int BindExisting(string instance) {
+        IntPtr set = CreateUnfilteredList(IntPtr.Zero, IntPtr.Zero);
+        if (set == IntPtr.Zero || set == new IntPtr(-1)) return Marshal.GetLastWin32Error();
+        try {
+            SP_DEVINFO_DATA device = new SP_DEVINFO_DATA();
+            device.cbSize = (uint)Marshal.SizeOf(typeof(SP_DEVINFO_DATA));
+            if (!SetupDiOpenDeviceInfoW(set, instance, IntPtr.Zero, 0, ref device)) {
+                return Marshal.GetLastWin32Error();
+            }
+            return Bind(set, ref device);
+        } finally {
+            SetupDiDestroyDeviceInfoList(set);
+        }
+    }
+
+    public static int Install(string hardwareId, string classGuidStr) {
         Guid classGuid = new Guid(classGuidStr);
         IntPtr devInfoSet = SetupDiCreateDeviceInfoList(ref classGuid, IntPtr.Zero);
         if (devInfoSet == IntPtr.Zero || devInfoSet == new IntPtr(-1)) {
@@ -328,101 +283,261 @@ public static class QuickScreenNativeVddInstaller {
             if (!SetupDiCallClassInstaller(DIF_REGISTERDEVICE, devInfoSet, ref devInfo)) {
                 return Marshal.GetLastWin32Error();
             }
-            bool reboot = false;
-            if (!UpdateDriverForPlugAndPlayDevicesW(IntPtr.Zero, hardwareId, infPath, INSTALLFLAG_FORCE, out reboot)) {
-                return Marshal.GetLastWin32Error();
-            }
-            return reboot ? 3010 : 0;
+            return Bind(devInfoSet, ref devInfo);
         } finally {
             SetupDiDestroyDeviceInfoList(devInfoSet);
         }
     }
 }
 "@
-    if (-not ("QuickScreenNativeVddInstaller" -as [type])) {
-        Add-Type -TypeDefinition $csharp -Language CSharp
-    }
-    return [QuickScreenNativeVddInstaller]::Install($InfPath, $HardwareId, $ClassGuidStr)
+    Add-Type -TypeDefinition $csharp -Language CSharp
 }
 
-try {
-    if (-not (Test-IsAdministrator)) {
-        Fail-Install "安装虚拟副屏驱动需要管理员权限 (UAC)。" 1
+function Install-RootDeviceNative([string]$InfPath, [string]$HardwareId, [string]$ClassGuidStr) {
+    Initialize-VddApi
+    $stageRc = Invoke-VddPnpUtil -Arguments @('/add-driver', $InfPath)
+    $rc = [QuickScreenNativeVddInstaller]::Install($HardwareId, $ClassGuidStr)
+    if ($rc -eq 0) { return $stageRc }
+    return $rc
+}
+
+function Install-ExistingVdd([string]$InfPath, [string]$Instance) {
+    Initialize-VddApi
+    # /install would update all matching instances, including unrelated ones.
+    $stageRc = Invoke-VddPnpUtil -Arguments @('/add-driver', $InfPath)
+    $rc = [QuickScreenNativeVddInstaller]::BindExisting($Instance)
+    if ($rc -notin @(0,3010)) {
+        $hex = '0x{0:X8}' -f $rc
+        throw "无法绑定虚拟显示器驱动（Windows 错误 $hex）。请检查系统安装日志 setupapi.dev.log。"
+    }
+    if ($rc -eq 0) { return $stageRc }
+    return $rc
+}
+
+function Get-MttDevices([switch]$PresentOnly) {
+    # A failed installation may have no Display class yet. Never identify by friendly name.
+    Get-PnpDevice -PresentOnly:$PresentOnly -ErrorAction Stop | Where-Object {
+        $_.HardwareID -contains 'Root\MttVDD' -or $_.HardwareID -contains 'MttVDD'
+    }
+}
+
+function Get-VddBinding($Device) {
+    # A root devnode can report CM_PROB_NONE without any associated driver.
+    $inf = Get-PnpDeviceProperty -InstanceId $Device.InstanceId -KeyName 'DEVPKEY_Device_DriverInfPath' -ErrorAction Stop
+    return ([string]$inf.Data).Trim().ToLowerInvariant()
+}
+
+function Get-VddProblem($Device) {
+    if ([string]$Device.ConfigManagerErrorCode -eq 'CM_PROB_NONE') { return 0 }
+    if ($null -ne $Device.ConfigManagerErrorCode -and $Device.ConfigManagerErrorCode -isnot [string]) {
+        return [int]$Device.ConfigManagerErrorCode
+    }
+    $p = Get-PnpDeviceProperty -InstanceId $Device.InstanceId -KeyName 'DEVPKEY_Device_ProblemCode' -ErrorAction Stop
+    if ($null -eq $p.Data) { throw '无法读取虚拟显示器状态，请在设备管理器中检查。' }
+    return [int]$p.Data
+}
+
+function Start-VddPnpUtil([string[]]$Arguments) {
+    $output = & "$env:SystemRoot\System32\pnputil.exe" @Arguments 2>&1
+    $rc = $LASTEXITCODE
+    foreach ($line in $output) { Write-Log "pnputil: $line" }
+    return $rc
+}
+
+function Invoke-VddPnpUtil([string[]]$Arguments) {
+    $rc = Start-VddPnpUtil -Arguments $Arguments
+    if ($rc -notin @(0,3010)) {
+        $hex = '0x{0:X8}' -f [int]$rc
+        # Let Windows enforce its driver trust policy. A valid Authenticode
+        # signature alone doesn't guarantee that Code Integrity accepts it.
+        if ($hex -in @('0xE0000243','0xE0000242','0x800B0109')) {
+            throw "Windows 未信任驱动发布者或证书链（$hex）。请使用符合系统签名策略的驱动。镜像和窗口共享无需驱动。"
+        }
+        throw "Windows 驱动操作 $($Arguments[0]) 失败（$hex）。请检查 setupapi.dev.log 中的 MttVDD 记录。"
+    }
+    return $rc
+}
+
+function Wait-VddReady([int]$Attempts = 20) {
+    for ($i = 0; $i -lt $Attempts; $i++) {
+        if (Test-VddInstalled) { return $true }
+        Start-Sleep -Milliseconds 500
+    }
+    return $false
+}
+
+function Repair-VddDevice($Device, $InfFile, [switch]$Repair) {
+    $problem = Get-VddProblem $Device
+    Write-Log "Existing MttVDD, PnP code $problem."
+    if ($problem -eq 14) { return 3010 }
+    if ($problem -eq 52) { throw 'Windows 无法验证虚拟显示器驱动签名（代码 52）。请使用系统认可的签名驱动。' }
+    if (Wait-VddReady -Attempts 4) { return 0 }
+    if (!$Repair) {
+        throw "已有虚拟显示器（设备代码 $problem）。请在 QuickScreen 扩展副屏中点击「安装或修复」。"
+    }
+    # Only the explicit in-app action repairs an existing device. Never take
+    # ownership of a pre-existing instance, delete it or force a driver downgrade.
+    $instance = $Device.InstanceId
+    if ($problem -eq 22) {
+        Write-Log 'Enabling the existing MttVDD instance.'
+        Enable-PnpDevice -InstanceId $instance -Confirm:$false -ErrorAction Stop
+    } elseif ($problem -in @(1,18,28,31,39) -or ($problem -eq 0 -and !(Get-VddBinding $Device))) {
+        Write-Log "Binding the driver to existing instance $instance."
+        if (!(Get-VddBinding $Device)) {
+            Ensure-VddSettingsAndRegistry -DriverFolder $InfFile.DirectoryName
+        }
+        $rc = Install-ExistingVdd -InfPath $InfFile.FullName -Instance $instance
+        if ($rc -eq 3010) { return 3010 }
+    } elseif ($problem -in @(0,10,37,43)) {
+        Write-Log 'Restarting the existing MttVDD instance.'
+        $rc = Invoke-VddPnpUtil -Arguments @('/restart-device', $instance)
+        if ($rc -eq 3010) { return 3010 }
+    } else {
+        throw "虚拟显示器异常（设备代码 $problem）。请在设备管理器中检查 Virtual Display Driver。"
+    }
+    if (Wait-VddReady) { return 0 }
+    $current = @(Get-MttDevices -PresentOnly | Where-Object { $_.InstanceId -eq $instance })
+    if ($current.Count -eq 1) {
+        $problem = Get-VddProblem $current[0]
+        if ($problem -eq 14) { return 3010 }
+        if (!(Get-VddBinding $current[0])) {
+            throw "Windows 仍未绑定虚拟显示器驱动（设备代码 $problem）。请检查 setupapi.dev.log 中的 MttVDD 记录。"
+        }
+    }
+    throw "驱动控制通道未就绪（设备代码 $problem）。请重启 Windows 后刷新状态，若仍失败请检查设备管理器。"
+}
+
+function Save-VddOwnership($Before, $InstalledPackages) {
+    $added = @(Get-MttDevices -PresentOnly | Where-Object {
+        $_.HardwareID -contains 'Root\MttVDD' -and $_.InstanceId -notin $Before.InstanceId
+    })
+    if ($added.Count -ne 1) { return }
+    $instance = $added[0].InstanceId
+    $inf = (Get-PnpDeviceProperty -InstanceId $instance -KeyName 'DEVPKEY_Device_DriverInfPath').Data
+    if ($inf -notmatch '^oem[0-9]+\.inf$') { return }
+    $key = 'HKLM:\Software\QuickScreenVddOwnership'
+    New-Item -Path $key -Force | Out-Null
+    Set-ItemProperty -Path $key -Name Instance -Value $instance
+    Set-ItemProperty -Path $key -Name Package -Value $inf
+    Set-ItemProperty -Path $key -Name AddedPackage -Value ([int]($inf -notin $InstalledPackages))
+    Set-ItemProperty -Path $key -Name OwnerPath -Value $script:ScriptDir
+}
+
+function Get-OwnedVddInstance {
+    $record = Get-ItemProperty -LiteralPath 'HKLM:\Software\QuickScreenVddOwnership' -ErrorAction SilentlyContinue
+    if ($record -and $record.OwnerPath -eq $script:ScriptDir) { return $record.Instance }
+}
+
+function Select-VddRepairTarget($Devices, [switch]$Repair) {
+    if ($Devices.Count -eq 1) { return $Devices[0] }
+    $codes = @($Devices | ForEach-Object { Get-VddProblem $_ })
+    $detail = "检测到多个 MttVDD 实例（设备代码 $($codes -join '、')）。"
+    Write-Log $detail
+    if (!$Repair) { throw "$detail 请在扩展副屏中点击「安装或修复」。" }
+
+    $owner = Get-OwnedVddInstance
+    if (14 -in $codes) {
+        return ($Devices | Where-Object { (Get-VddProblem $_) -eq 14 } | Select-Object -First 1)
+    }
+    $bound = @()
+    $packages = @()
+    $unbound = @()
+    foreach ($d in $Devices) {
+        if ($owner -and $d.InstanceId -eq $owner) { return $d }
+        $code = Get-VddProblem $d
+        if ($d.InstanceId -notmatch '^ROOT\\DISPLAY\\[0-9]+$') {
+            throw "$detail 实例来源不一致，未修改任何设备。"
+        }
+        if ($code -eq 0) {
+            $inf = Get-VddBinding $d
+            if ($inf) {
+                $bound += $d
+                $packages += $inf
+                continue
+            }
+        }
+        if ($code -in @(0,1,28)) { $unbound += $d }
+    }
+    # Duplicate roots pointing to the same package are equivalent for recovery.
+    # Restart at most one. Different packages must not be treated as duplicates.
+    if ($bound.Count -eq 1) { return $bound[0] }
+    if ($bound.Count -gt 1) {
+        if (@($packages | Sort-Object -Unique).Count -eq 1 -and $packages[0] -match '^oem[0-9]+\.inf$') {
+            return $bound[0]
+        }
+        throw "$detail 各实例使用的驱动包不同，未修改任何设备。"
+    }
+    # Repeated incomplete installs can leave multiple unconfigured root adapters.
+    # Bind one already-present instance. Never create, claim or remove a sibling.
+    if ($unbound.Count -gt 0 -and @($codes | Where-Object { $_ -notin @(0,1,22,28) }).Count -eq 0) {
+        return $unbound[0]
+    }
+    throw "$detail 无法确定修复目标，未修改任何设备。请提供这些设备代码。"
+}
+
+function Invoke-VddInstallation($InfFile, [string]$HostArch, [switch]$Repair) {
+    if (Test-VddInstalled) { return 0 }
+    $before = @(Get-MttDevices)
+    $present = @(Get-MttDevices -PresentOnly | Sort-Object -Property InstanceId -Unique)
+    if ($present.Count -gt 0) {
+        $target = Select-VddRepairTarget -Devices $present -Repair:$Repair
+        return Repair-VddDevice $target $InfFile -Repair:$Repair
     }
 
-    $hostArch = Get-HostOsArch
-    Write-Log "Detected Windows host OS architecture: $hostArch (scriptDir=$($script:ScriptDir))"
-
-    if (Test-VddInstalled) {
-        Write-Log "IddCx Virtual Display Driver is already installed and active."
-        exit 0
-    }
-
-    $infFile = Find-DriverInf -ExplicitDir $DriverDir -Arch $hostArch
-    if ($null -eq $infFile) {
-        Fail-Install "未找到内置的 $hostArch 架构 IddCx 虚拟副屏驱动包 (vdd\driver\$hostArch\MttVDD.inf)。" 2
-    }
-
-    $driverFolder = $infFile.DirectoryName
-    Write-Log "Found signed $hostArch driver package: $($infFile.FullName)"
-
-    Ensure-VddSettingsAndRegistry -DriverFolder $driverFolder
-    Import-CatalogCertificates -DriverFolder $driverFolder
-
-    $nefconExe = Find-NefconExe -DriverFolder $driverFolder -Arch $hostArch
-    $hwId = "Root\MttVDD"
-    $displayClassGuid = "4D36E968-E325-11CE-BFC1-08002BE10318"
-    # Never claim or remove pre-existing adapters, including disabled ones.
-    $before = @(Get-PnpDevice -Class Display -ErrorAction Stop)
-    if ($before | Where-Object { $_.HardwareID -contains $hwId }) {
-        Fail-Install "已有同型号设备，请先检查驱动状态。" 1
-    }
+    # Only absent devices may be created. Keep offline IDs in the ownership exclusion list.
     $installedPackages = @(Get-WindowsDriver -Online -ErrorAction Stop | ForEach-Object { $_.Driver })
+    $driverFolder = $InfFile.DirectoryName
+    Ensure-VddSettingsAndRegistry -DriverFolder $driverFolder
+    $nefconExe = Find-NefconExe -DriverFolder $driverFolder -Arch $HostArch
+    $hwId = 'Root\MttVDD'
     $installRc = -1
-
-    if ($null -ne $nefconExe -and $hostArch -eq "x64") {
-        Write-Log "Using nefcon at $nefconExe to install $hwId"
-
-        $proc = Start-Process -FilePath $nefconExe `
-            -ArgumentList "install", "`"$($infFile.FullName)`"", "`"$hwId`"" `
-            -Wait -PassThru -WindowStyle Hidden
+    if ($null -ne $nefconExe -and $HostArch -eq 'x64') {
+        $argsList = @('install', ('"{0}"' -f $InfFile.FullName), $hwId)
+        $proc = Start-Process -FilePath $nefconExe -ArgumentList $argsList -Wait -PassThru -WindowStyle Hidden
         $installRc = $proc.ExitCode
         Write-Log "nefcon install exited with code $installRc"
     }
-
-    if ($installRc -ne 0 -and $installRc -ne 3010) {
-        $installRc = Install-RootDeviceNative -InfPath $infFile.FullName -HardwareId $hwId -ClassGuidStr $displayClassGuid
-        Write-Log "Native SetupAPI install exited with code $installRc"
-    }
-
-    if ($installRc -ne 0 -and $installRc -ne 3010) {
-        Fail-Install "虚拟副屏驱动安装失败（架构 $hostArch，退出码 $installRc）。" 1
-    }
-
-    # Wait up to 8 seconds for Windows UMDF/IddCx to bring up the adapter and control pipe
-    for ($i = 0; $i -lt 16; $i++) {
-        if (Test-VddInstalled) {
-            $added = @(Get-PnpDevice -Class Display -ErrorAction Stop | Where-Object {
-                $_.HardwareID -contains $hwId -and $_.InstanceId -notin $before.InstanceId
-            })
-            if ($added.Count -ne 1) { Start-Sleep -Milliseconds 500; continue }
-            $instance = $added[0].InstanceId
-            $inf = (Get-PnpDeviceProperty -InstanceId $instance -KeyName 'DEVPKEY_Device_DriverInfPath').Data
-            if ($inf -notmatch '^oem[0-9]+\.inf$') { continue }
-            $key = 'HKLM:\Software\QuickScreenVddOwnership'
-            New-Item -Path $key -Force | Out-Null
-            Set-ItemProperty -Path $key -Name Instance -Value $instance
-            Set-ItemProperty -Path $key -Name Package -Value $inf
-            Set-ItemProperty -Path $key -Name AddedPackage -Value ([int]($inf -notin $installedPackages))
-            Set-ItemProperty -Path $key -Name OwnerPath -Value $script:ScriptDir
-            Write-Log "IddCx Virtual Display Driver installed and verified successfully."
-            exit $installRc
+    if ($installRc -notin @(0,3010)) {
+        # nefcon can register a device and then fail to bind the driver.
+        $partial = @(Get-MttDevices -PresentOnly)
+        if ($partial.Count -gt 1) { throw '检测到多个虚拟显示器，已停止重复安装。' }
+        if ($partial.Count -eq 1) {
+            $installRc = Repair-VddDevice $partial[0] $InfFile -Repair
+        } else {
+            $installRc = Install-RootDeviceNative -InfPath $InfFile.FullName -HardwareId $hwId -ClassGuidStr '4D36E968-E325-11CE-BFC1-08002BE10318'
         }
-        Start-Sleep -Milliseconds 500
     }
+    if ($installRc -notin @(0,3010)) { throw "驱动安装失败（架构 $HostArch，退出码 $installRc）。" }
+    if ($installRc -ne 3010 -and !(Wait-VddReady)) {
+        $added = @(Get-MttDevices -PresentOnly)
+        if ($added.Count -ne 1) { throw '安装后没有找到唯一的虚拟显示器，请检查设备管理器。' }
+        $installRc = Repair-VddDevice $added[0] $InfFile -Repair
+    }
+    Save-VddOwnership $before $installedPackages
+    return $installRc
+}
 
-    Write-Log "Driver registered (exit code $installRc); awaiting device activation."
-    exit $installRc
+try {
+    if (!(Test-IsAdministrator)) { throw '安装虚拟副屏驱动需要管理员权限 (UAC)。' }
+    $hostArch = Get-HostOsArch
+    Write-Log "Windows host architecture: $hostArch"
+    $infFile = Find-DriverInf -ExplicitDir $DriverDir -Arch $hostArch
+    if ($null -eq $infFile) {
+        Fail-Install "未找到内置的 $hostArch 驱动包 (vdd\driver\$hostArch\MttVDD.inf)。" 2
+    }
+    $guard = [System.Threading.Mutex]::new($false, 'Global\QuickScreenVddInstallation')
+    try {
+        try { $acquired = $guard.WaitOne(0) }
+        catch [System.Threading.AbandonedMutexException] { $acquired = $true }
+        if (!$acquired) { throw '虚拟显示器驱动正在安装，请等待完成后刷新状态。' }
+        $rc = Invoke-VddInstallation -InfFile $infFile -HostArch $hostArch -Repair:$Repair
+    } finally {
+        if ($acquired) { $guard.ReleaseMutex() }
+        $guard.Dispose()
+    }
+    if ($rc -eq 3010) { Write-Log '驱动需要重启 Windows 后才能使用。' }
+    else { Write-Log 'Driver control pipe is ready.' }
+    exit $rc
 } catch {
-    Fail-Install "安装过程发生异常：$($_.Exception.Message)" 1
+    Fail-Install $_.Exception.Message 1
 }

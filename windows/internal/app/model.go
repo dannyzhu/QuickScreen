@@ -169,6 +169,10 @@ type VddStatus struct {
 	Message string `json:"message,omitempty"`
 }
 
+func (status VddStatus) canExtend() bool {
+	return status.Kind == "installed" || status.Kind == "vmware_tools"
+}
+
 // Snapshot mirrors quickscreen_win_kit::UiAppStateSnapshot.
 type Snapshot struct {
 	Devices                        []DiscoveredDevice       `json:"devices"`
@@ -203,6 +207,8 @@ type Snapshot struct {
 	PendingCertVerification        *PendingCertVerification `json:"pendingCertVerification"`
 	LastError                      *string                  `json:"lastError"`
 	TrayOnlyMode                   bool                     `json:"trayOnlyMode"`
+	FixedFPS                       uint32                   `json:"fixedFps"`
+	AutoReduceResolution           bool                     `json:"autoReduceResolution"`
 	AppVersion                     string                   `json:"appVersion"`
 }
 

@@ -817,10 +817,19 @@ impl DiscoveredDevice {
     }
 
     pub fn preferred_codecs(&self, width: u32, height: u32) -> Vec<VideoCodec> {
+        self.sender_codecs(width, height, true)
+    }
+
+    pub fn sender_codecs(&self, width: u32, height: u32, hardware_hevc: bool) -> Vec<VideoCodec> {
         let req_w = width.max(height);
         let req_h = width.min(height);
         let supported = self.effective_supported_codecs();
-        let canonical: Vec<VideoCodec> = [VideoCodec::H265, VideoCodec::H264]
+        let order = if hardware_hevc {
+            VideoCodec::ALL
+        } else {
+            [VideoCodec::H264, VideoCodec::H265]
+        };
+        let canonical: Vec<VideoCodec> = order
             .into_iter()
             .filter(|c| supported.contains(c))
             .collect();
@@ -1185,8 +1194,17 @@ impl Default for AudioShareStatus {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum VddDriverStatus {
     Installed { version: String },
+    /// VMware SVGA can expose a second desktop without installing IddCx.
+    #[serde(rename = "vmware_tools")]
+    VmwareTools,
     NotInstalled,
     Error { message: String },
+}
+
+impl VddDriverStatus {
+    pub fn can_extend(&self) -> bool {
+        matches!(self, Self::Installed { .. } | Self::VmwareTools)
+    }
 }
 
 impl Default for VddDriverStatus {
@@ -1369,5 +1387,9 @@ pub struct UiAppStateSnapshot {
     pub pending_cert_verification: Option<PendingCertVerification>,
     pub last_error: Option<String>,
     pub tray_only_mode: bool,
+    #[serde(default)]
+    pub fixed_fps: u32,
+    #[serde(default)]
+    pub auto_reduce_resolution: bool,
     pub app_version: String,
 }

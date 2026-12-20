@@ -14,19 +14,51 @@ public struct VirtualDisplayHandle: Sendable, Equatable {
     }
 }
 
+/// Raw values match qs_sender_send_video_with_encoder in quickscreen_core.h.
+public enum VideoEncoderKind: UInt8, Sendable {
+    case unknown = 0
+    case hardware = 1
+    case software = 2
+}
+
+public struct VideoFrameTiming: Sendable, Equatable {
+    public var width, height, fps: UInt32
+    public var captureUs: UInt64 = 0, scaleUs: UInt64 = 0, pipelineWaitUs: UInt64 = 0, pipelineSkips: UInt64 = 0
+    public var targetKbps: UInt32 = 0, burstBytes: UInt32 = 0
+    public var gopFrames: UInt32 = 0, minQP: UInt32 = 0
+    public var fixedFPS: UInt32 = 0
+    public var schedulerLateUs: UInt64 = 0, replacedInputs: UInt64 = 0
+    public var refreshRequest: UInt32 = 0
+    public var controlsRequested: UInt32 = 0, controlsAccepted: UInt32 = 0, controlsVerified: UInt32 = 0
+    public var prepareUs, encodeUs, encodedNs, queueDrops: UInt64
+
+    public init() {
+        width = 0
+        height = 0
+        fps = 0
+        prepareUs = 0
+        encodeUs = 0
+        encodedNs = 0
+        queueDrops = 0
+    }
+}
+
 public struct EncodedVideoFrame: Sendable, Equatable {
     public let frameID: UInt32
     public let ptsMs: UInt32
     public let isKeyFrame: Bool
     public let isCodecConfig: Bool
+    public let encoder: VideoEncoderKind
     public let codec: VideoCodec
     public let annexBData: Data
+    public var timing = VideoFrameTiming()
 
     public init(
         frameID: UInt32,
         ptsMs: UInt32,
         isKeyFrame: Bool,
         isCodecConfig: Bool = false,
+        encoder: VideoEncoderKind = .unknown,
         codec: VideoCodec,
         annexBData: Data
     ) {
@@ -34,6 +66,7 @@ public struct EncodedVideoFrame: Sendable, Equatable {
         self.ptsMs = ptsMs
         self.isKeyFrame = isKeyFrame
         self.isCodecConfig = isCodecConfig
+        self.encoder = encoder
         self.codec = codec
         self.annexBData = annexBData
     }
@@ -199,6 +232,8 @@ public enum CaptureTarget: Sendable {
 }
 
 public protocol ScreenCapturing: Sendable {
+    func bindSendQueue(_ queue: MediaSendQueue)
+    func supportsHardwareHEVC(width: Int, height: Int, fps: Int) -> Bool
     func startCapture(
         target: CaptureTarget,
         width: Int,
@@ -224,6 +259,9 @@ public protocol ScreenCapturing: Sendable {
 }
 
 public extension ScreenCapturing {
+    func bindSendQueue(_ queue: MediaSendQueue) {}
+    func supportsHardwareHEVC(width: Int, height: Int, fps: Int) -> Bool { true }
+
     func startCapture(
         target: CaptureTarget,
         width: Int,

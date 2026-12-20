@@ -333,3 +333,30 @@ fn authenticates_and_rejects_udp_probe_packets_with_hmac_tag() {
         "tok_secret_value"
     ));
 }
+
+#[test]
+fn encoder_flags_survive_fragmentation_and_leave_payload_and_legacy_frames_intact() {
+    use quickscreen_core::media::EncoderKind::*;
+    let payload = vec![7; 2100];
+    let mut tx = MediaPacketizer::new();
+    let mut rx = FrameAssembler::new();
+    for (id, kind, flag) in [(1, Hardware, 8), (2, Software, 16), (3, Unknown, 0)] {
+        let packets = tx
+            .packetize_video_with_encoder(id, 0, true, false, kind, &payload)
+            .unwrap();
+        assert_eq!(packets[0][2], flag | 1);
+        assert_eq!(packets[1][2], flag | 3);
+        assert!(rx.push_packet(&packets[1]).unwrap().frame.is_none());
+        let frame = rx.push_packet(&packets[0]).unwrap().frame.unwrap();
+        assert_eq!(frame.encoder, kind);
+        assert_eq!(frame.data, payload);
+    }
+    let mut mixed = tx.packetize_video(4, 0, true, false, &payload).unwrap();
+    mixed[0][2] |= 8;
+    mixed[1][2] |= 16;
+    rx.push_packet(&mixed[0]).unwrap();
+    assert_eq!(
+        rx.push_packet(&mixed[1]).unwrap().frame.unwrap().encoder,
+        Unknown
+    );
+}
