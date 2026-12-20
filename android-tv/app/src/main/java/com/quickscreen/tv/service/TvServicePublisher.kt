@@ -3,10 +3,12 @@ package com.quickscreen.tv.service
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdManager.RegistrationListener
 import android.net.nsd.NsdServiceInfo
+import android.os.SystemClock
 import android.util.Log
 import java.io.ByteArrayOutputStream
 import java.net.InetAddress
 import java.net.Inet6Address
+import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -56,6 +58,23 @@ internal fun addLocalIpv6(packet: DNSOutgoing, host: String, addresses: List<Ine
 }
 
 private class TvLanResponder(address: InetAddress, host: String) : JmDNSImpl(address, host) {
+    val reception = MulticastReception()
+    private val membership = MulticastMembership()
+
+    fun refreshMembership(refresh: Boolean) {
+        if (!refresh && !membership.pending) return
+        val link = NetworkInterface.getByInetAddress(inetAddress) ?: return
+        val target = InetSocketAddress(group, DNSConstants.MDNS_PORT)
+        val current = socket ?: return
+        if (current.isClosed) return
+        try {
+            membership.renew(current, target, link)
+            Log.i("QuickScreenDiscovery", "Wi-Fi mDNS membership renewed, awaiting external response")
+        } catch (e: Exception) {
+            if (refresh) Log.w("QuickScreenDiscovery", "mDNS rejoin failed: ${e.javaClass.simpleName}")
+        }
+    }
+
     override fun send(out: DNSOutgoing) {
         if (out.isResponse) {
             try {
@@ -79,6 +98,8 @@ class TvServicePublisher internal constructor(
     private val platform: NsdManager?,
     private val isWifi: (String) -> Boolean,
     private val address: () -> String,
+    private val idle: () -> Boolean,
+    private val refreshLock: () -> Unit,
 ) : AutoCloseable {
     private val worker = Executors.newSingleThreadScheduledExecutor()
     @Volatile internal var path: DiscoveryPath? = null
@@ -96,7 +117,7 @@ class TvServicePublisher internal constructor(
             } catch (e: Exception) {
                 Log.w("QuickScreenDiscovery", "Announcement failed: ${e.javaClass.simpleName}")
             }
-        }, 4, 4, TimeUnit.SECONDS)
+        }, 2, 2, TimeUnit.SECONDS)
     }
 
     // A local PTR reply can succeed even when the AP stops forwarding multicast to the TV.
@@ -104,13 +125,33 @@ class TvServicePublisher internal constructor(
     // can resolve the receiver without a second round trip. Use the same socket and names
     // as regular answers. No additional listeners or changes to the casting session.
     private fun announceIfIsolated() {
-        val dns = responder as? JmDNSImpl ?: return
+        val dns = responder as? TvLanResponder ?: return
         if (!dns.isAnnounced || registrations.isEmpty()) return
-        val cutoff = System.currentTimeMillis() - 15_000
+        val bound = dns.inetAddress.hostAddress ?: return
+        val active = address()
+        if (bound != active) return
+        val now = System.currentTimeMillis()
         val recent = dns.cache.allValues().mapNotNull {
-            (it as? DNSRecord)?.takeIf { record -> record.created >= cutoff }?.recordSource?.hostAddress
+            (it as? DNSRecord)?.takeIf { record -> now - record.created in 0L..15_000L }?.recordSource?.hostAddress
         }
-        if (!needsDiscoveryAnnouncement(dns.inetAddress.hostAddress ?: return, address(), recent)) return
+        val peer = !needsDiscoveryAnnouncement(bound, active, recent)
+        val wifiIdle = idle() && isWifi(bound)
+        if (peer && !dns.reception.observed) Log.i("QuickScreenDiscovery", "External mDNS reception confirmed")
+        val action = dns.reception.tick(SystemClock.elapsedRealtime(), peer, wifiIdle)
+        if (action.recovered) Log.i("QuickScreenDiscovery", "External mDNS reception resumed")
+        if (wifiIdle && idle()) {
+            if (action.rejoin) {
+                Log.w("QuickScreenDiscovery", "No external mDNS responses after three probes, renewing Wi-Fi multicast")
+                refreshLock()
+            }
+            dns.refreshMembership(action.rejoin)
+            if (action.query) {
+                runCatching { dns.send(airPlayDiscoveryQuestion()) }.onFailure {
+                    Log.w("QuickScreenDiscovery", "External probe failed: ${it.javaClass.simpleName}")
+                }
+            }
+        }
+        if (!action.announce) return
         val host = dns.localHost
         for (service in registrations.values.filterIsInstance<ServiceInfoImpl>()) {
             if (!service.isAnnounced) continue

@@ -260,6 +260,8 @@ class QuickScreenForegroundService : Service() {
             getSystemService(Context.NSD_SERVICE) as? NsdManager,
             isWifi = { isDiscoveryWifi(findInterfaceNameForIp(it)) },
             address = { detectLanIpv4() },
+            idle = { ::coordinator.isInitialized && discoveryIdle() },
+            refreshLock = ::renewMulticastLock,
         )
 
         renewMulticastLock()
@@ -521,7 +523,9 @@ class QuickScreenForegroundService : Service() {
         }
     }
 
+    @Synchronized
     private fun renewMulticastLock() {
+        if (destroyed) return
         val manager = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager ?: return
         val fresh = runCatching {
             manager.createMulticastLock("quickscreen_multicast").apply {
@@ -753,9 +757,9 @@ class QuickScreenForegroundService : Service() {
         runCatching { uxPlayBridge.stop() }
         nsdManager?.close()
         runCatching { coreBridge.stopReceiver() }
-        runCatching {
+        synchronized(this) {
             multicastLock?.let { lock ->
-                if (lock.isHeld) lock.release()
+                runCatching { if (lock.isHeld) lock.release() }
             }
             multicastLock = null
         }
