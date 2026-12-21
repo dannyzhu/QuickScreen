@@ -59,13 +59,14 @@ use crate::load_control::{SoftwareLoad, LatestInput};
 use crate::nal_annexb::{bgra_to_nv12_into, fit_macroblock_dimensions, scale_bgra_bilinear_into};
 use crate::win::display_enum::WinDisplayEnumerator;
 use crate::win::mf_encoder::MfVideoEncoder;
-use quickscreen_win_kit::MediaSendQueue;
+use quickscreen_win_kit::{MediaSendQueue, VideoRateReadback};
 
 /// `PW_RENDERFULLCONTENT` (Windows 8.1+) captures DWM/DirectComposition window contents cleanly.
 const PW_RENDERFULLCONTENT: PRINT_WINDOW_FLAGS = PRINT_WINDOW_FLAGS(2);
 
 /// Native Windows WGC (+ automatic GDI fallback) + Media Foundation `ScreenCaptureBackend`.
 pub struct WinScreenCaptureBackend {
+    video_rate: Arc<Mutex<Option<VideoRateReadback>>>,
     clock: SessionMediaClock,
     running: Arc<AtomicBool>,
     force_keyframe: Arc<AtomicBool>,
@@ -80,6 +81,7 @@ pub struct WinScreenCaptureBackend {
 impl WinScreenCaptureBackend {
     pub fn new(clock: SessionMediaClock) -> Self {
         Self {
+            video_rate: Arc::default(),
             clock,
             running: Arc::new(AtomicBool::new(false)),
             force_keyframe: Arc::new(AtomicBool::new(true)),
@@ -95,6 +97,10 @@ impl WinScreenCaptureBackend {
 
 #[async_trait]
 impl ScreenCaptureBackend for WinScreenCaptureBackend {
+    fn video_rate_readback(&self) -> Option<VideoRateReadback> {
+        *self.video_rate.lock().unwrap()
+    }
+
     fn set_fixed_fps(&self, fps: u32) {
         self.fixed_fps.store(fps, Ordering::Relaxed);
     }
@@ -172,6 +178,8 @@ impl ScreenCaptureBackend for WinScreenCaptureBackend {
         let running = self.running.clone();
         let force_keyframe = self.force_keyframe.clone();
         let target_bitrate_kbps = self.target_bitrate_kbps.clone();
+        let video_rate = self.video_rate.clone();
+        *video_rate.lock().unwrap() = None;
         let bitrate_dirty = self.bitrate_dirty.clone();
         let fixed_fps = self.fixed_fps.clone();
         let auto_reduce_resolution = self.auto_reduce_resolution.clone();
@@ -193,6 +201,7 @@ impl ScreenCaptureBackend for WinScreenCaptureBackend {
                         running,
                         force_keyframe,
                         target_bitrate_kbps,
+                        video_rate,
                         bitrate_dirty,
                         fixed_fps,
                         auto_reduce_resolution,
@@ -307,6 +316,7 @@ fn run_capture_worker(
     running: Arc<AtomicBool>,
     force_keyframe: Arc<AtomicBool>,
     target_bitrate_kbps: Arc<AtomicU32>,
+    video_rate: Arc<Mutex<Option<VideoRateReadback>>>,
     bitrate_dirty: Arc<AtomicBool>,
     fixed_fps: Arc<AtomicU32>,
     auto_reduce_resolution: Arc<AtomicBool>,
@@ -396,7 +406,7 @@ fn run_capture_worker(
         if ready.send(Ok(!encoder.is_hardware())).is_err() {
             return;
         }
-        encode_jobs(encoder, receiver, feedback, active, idr, on_frame);
+        encode_jobs(encoder, receiver, feedback, active, idr, on_frame, video_rate);
     });
     let init = wait.recv().unwrap_or_else(|_| {
         Err(CaptureBackendError::InitializationFailed(
@@ -643,7 +653,9 @@ fn encode_jobs(
     active: Arc<AtomicBool>,
     idr: Arc<AtomicBool>,
     on_frame: VideoFrameCallback,
+    video_rate: Arc<Mutex<Option<VideoRateReadback>>>,
 ) {
+    let mut last_controls = None;
     let mut last = Vec::new();
     let mut pending = std::collections::VecDeque::new();
     let mut distance = 0u32;
@@ -703,6 +715,13 @@ fn encode_jobs(
             if !encoder.is_hardware() {
                 job.timing.burst_bytes = quickscreen_win_kit::burst_budget(rate);
                 encoder.apply_software_controls(&mut job.timing);
+            }
+            // Query COM only on the encoder's MTA and only on actual control changes.
+            let controls = (encoder.dimensions(), rate, job.timing.gop_frames, job.timing.min_qp);
+            if last_controls != Some(controls) {
+                let observed = encoder.video_rate_readback();
+                *video_rate.lock().unwrap() = observed;
+                last_controls = Some(controls);
             }
             key_bytes = encode_and_emit_frame(
                 &mut encoder,
@@ -1594,6 +1613,7 @@ mod tests {
                 Arc::new(move |f| {
                     out.send(f).unwrap();
                 }),
+                Arc::default(),
             );
         });
         let mut buffer = Vec::new();

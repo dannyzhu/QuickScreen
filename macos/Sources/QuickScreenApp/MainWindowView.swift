@@ -226,6 +226,20 @@ struct MainWindowView: View {
                                         onToggleFavorite: { discovery.toggleFavorite(deviceID: device.id) }
                                     )
                                     .contextMenu {
+                                        Button("复制地址") {
+                                            NSPasteboard.general.clearContents()
+                                            NSPasteboard.general.setString("\(device.host):\(device.port)", forType: .string)
+                                        }
+                                        if let code = device.quickConnectCode {
+                                            Button("复制快连码") {
+                                                NSPasteboard.general.clearContents()
+                                                NSPasteboard.general.setString(code, forType: .string)
+                                            }
+                                        }
+                                        Button("打开设备管理页面") {
+                                            Task { await container.openManagement(device) }
+                                        }.disabled(device.webPort == nil)
+                                        Divider()
                                         Button("检测与设备偏好") {
                                             container.selectedDeviceID = device.id
                                             container.sender.showDetails = true
@@ -474,6 +488,7 @@ struct MainWindowView: View {
                         .font(.caption)
                         .foregroundStyle(audioRoutingForegroundStyle)
                     if castController.audioToTVEnabled {
+                        DirectAudioQualityPicker(controller: castController)
                         Toggle("电脑与电视同时发声（高级）", isOn: dualAudioBinding)
                             .font(.caption)
                     }
@@ -959,7 +974,40 @@ struct MainWindowView: View {
     }
 }
 
-private struct DeviceCardRow: View {
+struct DirectAudioQualityPicker: View {
+    @Binding var selection: DirectAudioQuality
+
+    init(selection: Binding<DirectAudioQuality>) {
+        _selection = selection
+    }
+
+    init(controller: CastController) {
+        self.init(selection: Binding(
+            get: { controller.audioQuality },
+            set: { quality in Task { await controller.updateAudioQuality(to: quality) } }
+        ))
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Picker("音质（双声道）", selection: $selection) {
+                ForEach(DirectAudioQuality.allCases, id: \.self) { tier in
+                    Text(tier.displayTitle + (tier == .khz24 ? "（默认）" : "")).tag(tier)
+                }
+            }
+            .pickerStyle(.menu)
+            .controlSize(.small)
+            if selection == .khz32 {
+                Text("32 kHz 等效采用 48 kHz 编码，音频带宽限制为 16 kHz。")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+}
+
+struct DeviceCardRow: View {
     let device: DiscoveredDevice
     let isSelected: Bool
     let isFavorite: Bool
@@ -979,6 +1027,7 @@ private struct DeviceCardRow: View {
                     Text(device.roomName)
                         .font(.subheadline.weight(.semibold))
                         .lineLimit(1)
+                        .help(device.roomName)
                     if device.requiresPin {
                         Image(systemName: "lock.fill")
                             .font(.caption2)
@@ -1012,8 +1061,7 @@ private struct DeviceCardRow: View {
                         .lineLimit(1)
                 }
             }
-
-            Spacer()
+            .frame(maxWidth: .infinity, alignment: .leading)
 
             VStack(alignment: .trailing, spacing: 4) {
                 Button(action: onToggleFavorite) {
@@ -1036,6 +1084,7 @@ private struct DeviceCardRow: View {
                         .foregroundStyle(.secondary)
                 }
             }
+            .fixedSize()
         }
         .padding(10)
         .background(
@@ -1094,13 +1143,13 @@ private struct OfflineFavoriteRow: View {
                     .font(.subheadline.weight(.medium))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+                    .help(record.roomName)
                 Text("\(record.resolutionSpec.compactLabel) · \(record.host):\(String(record.port)) · 上次可用，点击重试")
                     .font(.caption2)
                     .foregroundStyle(.tertiary)
                     .lineLimit(1)
             }
-
-            Spacer()
+            .frame(maxWidth: .infinity, alignment: .leading)
 
             Button(action: onUnfavorite) {
                 Image(systemName: "star.fill")

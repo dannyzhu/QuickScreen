@@ -26,9 +26,9 @@ use crate::models::{
 use crate::send_queue::{ActiveCaptureToken, ActiveCaptureTokenBox, MediaSendQueue};
 use crate::traits::{
     AudioCaptureBackend, CaptureTarget, CastHandshakeRequest, CastTransport, DisconnectReason,
-    DisplayEnumeratorBackend, HandshakeOutcome, ScreenCaptureBackend, SessionResumeOk,
+    DirectVideoProfile, DisplayEnumeratorBackend, FrameTiming, HandshakeOutcome, ScreenCaptureBackend, SessionResumeOk,
     SessionWelcome, SystemPowerEvent, SystemPowerMonitor, TransportError, TransportEvent,
-    VideoCaptureConfig, VirtualDisplayBackend, VirtualDisplayError, VirtualDisplayHandle,
+    VideoCaptureConfig, VideoRateReadback, VirtualDisplayBackend, VirtualDisplayError, VirtualDisplayHandle,
     WindowEnumeratorBackend,
 };
 
@@ -94,7 +94,9 @@ struct ControllerState {
     mirror_resolution_preset: MirrorResolutionPreset,
     window_resolution_preset: MirrorResolutionPreset,
     quality_tier: StreamQualityTier,
+    video_profile: Option<tokio::sync::watch::Sender<DirectVideoProfile>>,
     audio_to_tv_enabled: bool,
+    audio_quality_hz: u32,
     dual_audio_enabled: bool,
 
     active_session: Option<ActiveCastSession>,
@@ -109,6 +111,34 @@ struct ControllerState {
     pending_connect_device_awaiting_window: Option<DiscoveredDevice>,
     frame_counter: u64,
     last_fps_sample: Instant,
+}
+
+impl ControllerState {
+    fn report_video_target(&self, kbps: u32, timing: Option<(&FrameTiming, VideoRateReadback)>) {
+        let Some(tx) = &self.video_profile else { return };
+        tx.send_if_modified(|current| {
+            let before = *current;
+            current.tier = self.quality_tier;
+            current.target_kbps = kbps.max(500);
+            if let Some((t, actual)) = timing {
+                current.fps = t.fps;
+                if let Some(kbps) = actual.target_kbps { current.target_kbps = kbps; }
+                // MF_MT_AVG_BITRATE is the default. Only report CBR when the
+                // MFT confirmed the rate-control property, not just a request.
+                current.bitrate_mode = if let Some(mode) = actual.bitrate_mode {
+                    mode
+                } else if t.controls_verified & 64 != 0 {
+                    "cbr"
+                } else if t.controls_requested & 1 != 0
+                    && (t.controls_accepted | t.controls_verified) & 1 == 0 {
+                    "unknown"
+                } else {
+                    "abr"
+                };
+            }
+            before != *current
+        });
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -132,6 +162,7 @@ pub struct CastControllerSnapshot {
     pub window_resolution_preset: MirrorResolutionPreset,
     pub quality_tier: StreamQualityTier,
     pub audio_to_tv_enabled: bool,
+    pub audio_quality_hz: u32,
     pub dual_audio_enabled: bool,
 }
 
@@ -218,7 +249,9 @@ impl CastController {
                 mirror_resolution_preset: MirrorResolutionPreset::Hd1080p,
                 window_resolution_preset: MirrorResolutionPreset::Hd1080p,
                 quality_tier: StreamQualityTier::High,
+                video_profile: None,
                 audio_to_tv_enabled: false,
+                audio_quality_hz: 24_000,
                 dual_audio_enabled: false,
                 active_session: None,
                 active_audio_scope: None,
@@ -310,6 +343,7 @@ impl CastController {
             window_resolution_preset: g.window_resolution_preset,
             quality_tier: g.quality_tier,
             audio_to_tv_enabled: g.audio_to_tv_enabled,
+            audio_quality_hz: g.audio_quality_hz,
             dual_audio_enabled: g.dual_audio_enabled,
         }
     }
@@ -1474,6 +1508,7 @@ impl CastController {
             });
             if let Some((target_kbps, _)) = computed {
                 g.telemetry.bitrate_kbps = target_kbps;
+                g.report_video_target(target_kbps, None);
             }
             computed
         };
@@ -1482,6 +1517,40 @@ impl CastController {
             self.screen_capturer.request_key_frame();
         }
         self.notify_change();
+    }
+
+    pub async fn set_audio_quality(&self, hz: u32) {
+        if !matches!(hz, 16_000 | 24_000 | 32_000 | 48_000) {
+            return;
+        }
+        {
+            let mut g = self.inner.lock().unwrap();
+            if g.audio_quality_hz == hz {
+                return;
+            }
+            g.audio_quality_hz = hz;
+        }
+        self.notify_change();
+        self.sync_audio_quality().await;
+    }
+
+    async fn sync_audio_quality(&self) {
+        // A quality change can race a handshake or another change while
+        // waiting for Opus. Apply the latest preference to this session only.
+        loop {
+            let (session_id, hz) = {
+                let g = self.inner.lock().unwrap();
+                let Some(session) = &g.active_session else { return };
+                (session.session_id.clone(), g.audio_quality_hz)
+            };
+            self.transport.set_audio_quality(&session_id, hz).await;
+            let g = self.inner.lock().unwrap();
+            if g.audio_quality_hz == hz
+                || !g.active_session.as_ref().is_some_and(|s| s.session_id == session_id)
+            {
+                return;
+            }
+        }
     }
 
     pub async fn set_audio_to_tv(&self, enabled: bool) {
@@ -1995,6 +2064,10 @@ impl CastController {
             );
         }
 
+        self.sync_audio_quality().await;
+        if !self.check_epoch_and_plan(op_id, generation, &plan) {
+            return Ok(());
+        }
         self.session_clock.reset();
         self.send_queue.reset(true);
 
@@ -2196,13 +2269,14 @@ impl CastController {
         let queue_ref = Arc::clone(&self.send_queue);
         let ctrl_weak = Arc::downgrade(self);
 
-        let on_frame = Arc::new(move |frame| {
+        let on_frame = Arc::new(move |frame: crate::traits::EncodedVideoFrame| {
             if !token_box.matches(token) {
                 return;
             }
+            let timing = frame.timing;
             queue_ref.enqueue_video(frame, Some(token));
             if let Some(ctrl) = ctrl_weak.upgrade() {
-                ctrl.record_encoded_frame(token);
+                ctrl.record_encoded_frame(token, timing);
             }
         });
 
@@ -2220,6 +2294,30 @@ impl CastController {
             ),
         };
 
+        // A single-slot channel coalesces updates from the WGC thread. The
+        // control writer never runs in either media drain.
+        let (tx, mut rx) = tokio::sync::watch::channel(DirectVideoProfile {
+            tier: quality_tier, bitrate_mode: "abr", target_kbps: config.bitrate_kbps, fps,
+        });
+        let session_id = {
+            let mut g = self.inner.lock().unwrap();
+            if g.connect_operation_id != op_id || g.capture_generation != generation {
+                return Err("已取消".into());
+            }
+            let id = g.active_session.as_ref().ok_or("已取消")?.session_id.clone();
+            g.video_profile = Some(tx);
+            id
+        };
+        let tokens = self.active_capture_token.clone();
+        let transport = self.transport.clone();
+        rx.mark_changed();
+        self.spawn_on_runtime(async move {
+            while rx.changed().await.is_ok() && tokens.matches(token) {
+                let profile = *rx.borrow_and_update();
+                transport.send_video_profile(&session_id, profile).await;
+            }
+        });
+
         if let Err(err) = self
             .screen_capturer
             .start_capture(target, config, on_frame)
@@ -2234,15 +2332,22 @@ impl CastController {
         Ok(())
     }
 
-    fn record_encoded_frame(&self, token: ActiveCaptureToken) {
+    fn record_encoded_frame(&self, token: ActiveCaptureToken, timing: FrameTiming) {
         if !self.active_capture_token.matches(token) {
             return;
         }
         let stats = self.send_queue.stats();
         let is_primary_active = self.audio_capturer.is_primary_tap_active();
+        let actual = self.screen_capturer.video_rate_readback().unwrap_or_default();
         let mut should_notify = false;
         {
             let mut g = self.inner.lock().unwrap();
+            if g.connect_operation_id != token.op_id || g.capture_generation != token.generation {
+                return;
+            }
+            if timing.fps > 0 && timing.target_kbps > 0 {
+                g.report_video_target(timing.target_kbps, Some((&timing, actual)));
+            }
             g.frame_counter += 1;
             if let AudioShareStatus::WaitingForAppAudio { ref app_name } = g.audio_share_status {
                 if g.audio_to_tv_enabled && is_primary_active {
@@ -2330,6 +2435,7 @@ impl CastController {
                     let mut g = self.inner.lock().unwrap();
                     if target_kbps == 0 || g.active_session.is_none() { return; }
                     g.telemetry.bitrate_kbps = target_kbps;
+                    g.report_video_target(target_kbps, None);
                     g.quality_tier.encoder_quality()
                 };
                 self.screen_capturer.update_encoding_quality(target_kbps, quality);
@@ -2366,6 +2472,7 @@ impl CastController {
             g.pending_connect_device_awaiting_window = None;
             g.capture_generation = g.capture_generation.wrapping_add(1);
             g.active_session = None;
+            g.video_profile = None;
             g.active_audio_scope = None;
             g.audio_share_status = AudioShareStatus::Off;
             g.telemetry = TelemetrySnapshot::default();
@@ -2486,6 +2593,10 @@ impl CastController {
                 }
 
                 if resume_res.is_ok() {
+                    ctrl.sync_audio_quality().await;
+                    if ctrl.current_connect_operation_id() != op_id {
+                        return;
+                    }
                     if let Some(fatal_err) = ctrl.validate_preserved_reconnect_target(&session) {
                         *ctrl.grace_task.lock().unwrap() = None;
                         ctrl.teardown_pipeline_and_transport(
@@ -2786,6 +2897,7 @@ impl CastController {
             let d_owner = expected_display_op_id.or(g.virtual_display_owner_op_id);
             g.capture_generation = g.capture_generation.wrapping_add(1);
             g.active_session = None;
+            g.video_profile = None;
             g.active_audio_scope = None;
             g.audio_share_status = AudioShareStatus::Off;
             (epoch, t_owner, d_owner)
@@ -3342,6 +3454,7 @@ impl AppCoordinator {
             quality_tier: ctrl.quality_tier,
             quality_detail_description,
             audio_to_tv_enabled: ctrl.audio_to_tv_enabled,
+            audio_quality_hz: ctrl.audio_quality_hz,
             dual_audio_enabled: ctrl.dual_audio_enabled,
             audio_share_status: ctrl.audio_share_status,
             vdd_status: ctrl.vdd_status,

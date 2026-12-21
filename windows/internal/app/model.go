@@ -199,6 +199,7 @@ type Snapshot struct {
 	QualityTier                    string                   `json:"qualityTier"`
 	QualityDetailDescription       string                   `json:"qualityDetailDescription"`
 	AudioToTvEnabled               bool                     `json:"audioToTvEnabled"`
+	AudioQualityHz                 uint32                   `json:"audioQualityHz"`
 	DualAudioEnabled               bool                     `json:"dualAudioEnabled"`
 	AudioShareStatus               AudioShareStatus         `json:"audioShareStatus"`
 	VddStatus                      VddStatus                `json:"vddStatus"`

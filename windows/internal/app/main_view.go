@@ -845,6 +845,54 @@ func (a *App) appWindowModeControls(c *ui.Context, p *Palette) {
 	}
 }
 
+var audioTiers = [...]struct {
+	hz    uint32
+	label string
+}{
+	{16000, "16 kHz · 48 kbps"},
+	{24000, "24 kHz · 80 kbps（默认）"},
+	{32000, "32 kHz 等效 · 112 kbps"},
+	{48000, "48 kHz · 160 kbps"},
+}
+
+func audioQualityLabel(hz uint32) string {
+	for _, tier := range audioTiers {
+		if tier.hz == hz {
+			return tier.label
+		}
+	}
+	return audioTiers[1].label
+}
+
+func (a *App) selectAudioQuality(label string) {
+	for _, tier := range audioTiers {
+		if tier.label != label || a.Snap.AudioQualityHz == tier.hz {
+			continue
+		}
+		a.Snap.AudioQualityHz = tier.hz
+		a.audioQualityChoice = tier.label
+		if a.Be != nil {
+			a.Be.SetAudioQuality(tier.hz)
+		}
+		return
+	}
+}
+
+func (a *App) audioQualityPicker(c *ui.Context, p *Palette, key string) {
+	labels := make([]string, len(audioTiers))
+	for i, tier := range audioTiers {
+		labels[i] = tier.label
+	}
+	ui.Text(c, "音质（双声道）").FontSize(fsCaption).FontWeight(600).TextColor(p.Text2)
+	c.Key(key)
+	if ui.Select(c, &a.audioQualityChoice, labels).FillWidth().Changed() {
+		a.selectAudioQuality(a.audioQualityChoice)
+	}
+	if a.Snap.AudioQualityHz == 32000 {
+		ui.Text(c, "32 kHz 等效采用 48 kHz 编码，音频带宽限制为 16 kHz。").FontSize(fsCaption).TextColor(p.Text2)
+	}
+}
+
 func (a *App) audioRoutingCard(c *ui.Context, p *Palette) {
 	ui.Column(c).Gap(6).Children(func() {
 		ui.Text(c, "音频路由").FontSize(fsSmall).FontWeight(600).TextColor(p.Text2)
@@ -860,7 +908,10 @@ func (a *App) audioRoutingCard(c *ui.Context, p *Palette) {
 
 			if !a.Snap.AudioToTvEnabled {
 				ui.Text(c, "仅共享画面，声音留在电脑本机输出。").FontSize(fsCaption).TextColor(p.Text2)
-			} else if a.Snap.SelectedMode == "app_window" {
+				return
+			}
+			a.audioQualityPicker(c, p, "sel-audio-quality")
+			if a.Snap.SelectedMode == "app_window" {
 				ui.Text(c, "仅采集所选应用进程树声音（隐私保护：绝不采集其他应用或系统通知音）。").
 					FontSize(fsCaption).TextColor(p.Text2)
 				if a.Snap.AudioShareStatus.Kind == "video_only_silent" && a.Snap.AudioShareStatus.Reason != "" {

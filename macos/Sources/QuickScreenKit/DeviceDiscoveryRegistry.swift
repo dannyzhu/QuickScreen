@@ -64,23 +64,46 @@ public final class DeviceDiscoveryRegistry {
         return nil
     }
 
+    private var own: DiscoveredDevice?
+
+    public func isSelf(host: String, port: UInt16) -> Bool {
+        guard let own, own.port == port else { return false }
+        return host == own.host || ["127.0.0.1", "::1", "localhost"].contains(host)
+    }
+
+    public func excludeReceiver(_ endpoint: DiscoveredDevice?) {
+        own = endpoint
+        if let endpoint {
+            deviceMap = deviceMap.filter { $0.key != endpoint.id && !isSelf(host: $0.value.host, port: $0.value.port) }
+        }
+        rebuildSortedList()
+    }
+
+    public func accepts(_ device: DiscoveredDevice) -> Bool {
+        device.id != own?.id && !isSelf(host: device.host, port: device.port)
+    }
+
     public func upsert(_ device: DiscoveredDevice) {
+        guard accepts(device) else { return }
         deviceMap[device.id] = device
         favorites.updateMetadata(for: device)
         rebuildSortedList()
     }
 
     public func upsertManualDevice(_ device: DiscoveredDevice) {
+        guard accepts(device) else { return }
         favorites.upsertManualDevice(device)
         upsert(device)
     }
 
     public func upsertBonjourDevice(_ device: DiscoveredDevice, serviceKey: String) {
+        guard accepts(device) else { return }
         serviceKeyToDeviceID[serviceKey] = device.id
         upsert(device)
     }
 
     public func upsertUnicastProbedDevice(_ device: DiscoveredDevice) {
+        guard accepts(device) else { return }
         unicastProbedDeviceIDs.insert(device.id)
         upsert(device)
     }
@@ -278,6 +301,6 @@ public final class DeviceDiscoveryRegistry {
             }
             return lhs.roomName.localizedStandardCompare(rhs.roomName) == .orderedAscending
         }
-        offlineFavorites = favorites.favoriteRecords.filter { deviceMap[$0.id] == nil }
+        offlineFavorites = favorites.favoriteRecords.filter { deviceMap[$0.id] == nil && accepts($0.toDiscoveredDevice()) }
     }
 }

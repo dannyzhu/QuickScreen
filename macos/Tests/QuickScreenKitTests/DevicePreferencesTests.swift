@@ -13,6 +13,32 @@ final class DevicePreferencesTests: XCTestCase {
         DiscoveredDevice(id: id, roomName: "Common room", host: host)
     }
 
+    func testAudioQualityTiersPersistWithAudioAndMigrateOldProfiles() throws {
+        XCTAssertEqual(DirectAudioQuality.allCases.map(\.rawValue), [16000, 24000, 32000, 48000])
+        XCTAssertEqual(DirectAudioQuality.allCases.map(\.targetKbps), [48, 80, 112, 160])
+        XCTAssertTrue(DirectAudioQuality.khz32.displayTitle.contains("等效"))
+        let url = storage()
+        let store = DevicePreferences(url: url)
+        let key = try XCTUnwrap(DevicePreferenceIdentity(makeDevice("a"), verifiedFingerprint: "aa"))
+        var profile = CastPreferences()
+        XCTAssertEqual(profile.audioQuality, .khz24)
+        profile.audio = true
+        profile.audioQuality = .khz32
+        try store.save(profile, fields: [.audio], for: key)
+        var defaults = CastPreferences()
+        defaults.audioQuality = .khz16
+        try store.saveDefaults(defaults)
+        let loaded = DevicePreferences(url: url)
+        XCTAssertEqual(loaded.defaults?.audioQuality, .khz16)
+        XCTAssertEqual(loaded.record(for: key)?.resolved(over: defaults).audioQuality, .khz32)
+        XCTAssertEqual(defaults.overriding([.quality], with: profile).audioQuality, .khz16)
+        var old = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(profile)) as? [String: Any])
+        old.removeValue(forKey: "audioQualityHz")
+        let legacy = try JSONDecoder().decode(CastPreferences.self, from: JSONSerialization.data(withJSONObject: old))
+        XCTAssertEqual(legacy.audioQuality, .khz24)
+        XCTAssertTrue(legacy.audio)
+    }
+
     func testSeparateProfilesRequireMatchingStableIdentityAndCertificateAfterRestart() async throws {
         let url = storage()
         let store = DevicePreferences(url: url)

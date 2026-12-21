@@ -18,6 +18,7 @@ import java.io.File
 import java.nio.ByteBuffer
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.locks.LockSupport
 
 /**
  * Bidirectional JNI bridge for Engine B (Rust `quickscreen-core` receiver linked via `quickscreen_core.h`).
@@ -60,7 +61,7 @@ class QuickScreenCoreBridge(
     private var cachedSupportedCodecs: List<String> = listOf("h265", "h264")
     private var eventThread: Thread? = null
     private var videoThread: Thread? = null
-    private var audioThread: Thread? = null
+    @Volatile private var audioThread: Thread? = null
     private var diagnosticWorker: DiagnosticDecodeWorker? = null
 
     @Volatile
@@ -78,6 +79,7 @@ class QuickScreenCoreBridge(
     }
 
     init {
+        videoDecoder.directAudioPositionMs = audioSink::directPositionMs
         nativeLoaded = runCatching {
             System.loadLibrary("quickscreen_jni")
             true
@@ -208,20 +210,37 @@ class QuickScreenCoreBridge(
         }
 
         audioThread = Thread({
+            runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO) }
             val pts = LongArray(1)
             while (polling.get() && !Thread.currentThread().isInterrupted) {
                 val activePtr = synchronized(handleLock) { handlePtr }
                 if (activePtr == 0L) break
-                val audio = nativePollAudioFrame(activePtr, 50, pts) ?: continue
-                if (coordinator.state.value.state != CastState.CASTING_QSD) {
+                // Capture the output before polling. Never route an in-flight
+                // packet to a replacement stream, even with a reused session ID.
+                val stream = audioSink.direct
+                if (stream == null) {
+                    // Do not spin at audio priority while idle or consume the
+                    // first packets before session_started has opened the sink.
+                    LockSupport.park()
                     continue
                 }
-                audioSink.writePcm(audio, pts[0])
+                val audio = nativePollAudioFrame(activePtr, 50, pts) ?: continue
+                val state = coordinator.state.value
+                if (!polling.get() || state.state != CastState.CASTING_QSD || !state.audioEnabled ||
+                    state.sessionId != stream.session || stream !== audioSink.direct) continue
+                try {
+                    stream.enqueue(audio, pts[0])
+                } catch (_: InterruptedException) {
+                    break
+                } catch (_: IllegalStateException) {
+                    // stop() can interrupt an AudioTrack write during handoff.
+                    if (!stream.closed) Log.w(TAG, "Direct audio output unavailable")
+                }
             }
         }, "qs-core-audio-poll").apply {
             isDaemon = true
-            start()
         }
+        audioThread?.start()
 
         Log.i(TAG, "QuickScreen Direct started on TCP=$boundTcpPort UDP=$boundUdpPort cert=${certSha256?.take(12)}")
         return true
@@ -308,6 +327,7 @@ class QuickScreenCoreBridge(
     fun stopReceiver() {
         polling.set(false)
         isListening = false
+        audioSink.stopDirect()
 
         val ptrToStop: Long
         val eThread: Thread?
@@ -339,6 +359,23 @@ class QuickScreenCoreBridge(
             if (thread !== current) {
                 runCatching { thread.join(1_500L) }
             }
+        }
+        audioSink.stopDirect()
+    }
+
+    private fun syncAudio() {
+        val state = coordinator.state.value
+        val session = state.sessionId
+        if (state.state != CastState.CASTING_QSD || session == null || !state.audioEnabled) {
+            audioSink.stopDirect()
+            return
+        }
+        try {
+            audioSink.startDirect(session)
+            LockSupport.unpark(audioThread)
+        } catch (_: RuntimeException) {
+            // A missing output device must not kill the event thread.
+            Log.w(TAG, "Could not open Direct audio")
         }
     }
 
@@ -373,12 +410,8 @@ class QuickScreenCoreBridge(
                     return
                 }
 
+                syncAudio()
                 videoDecoder.clearCachedCsd()
-                if (audioEnabled) {
-                    audioSink.start(48_000)
-                } else {
-                    audioSink.stop()
-                }
                 val mime = if (codec.equals("h264", ignoreCase = true) || codec.equals("avc", ignoreCase = true)) {
                     MediaFormat.MIMETYPE_VIDEO_AVC
                 } else {
@@ -410,19 +443,20 @@ class QuickScreenCoreBridge(
                 val sessionId = obj["session_id"]?.jsonPrimitive?.content ?: return
                 val enabled = obj["enabled"]?.jsonPrimitive?.booleanOrNull ?: return
                 if (coordinator.onExternalQsdAudioChanged(sessionId, enabled)) {
-                    if (enabled) audioSink.start(48_000) else audioSink.stop()
+                    syncAudio()
                 }
             }
 
             "grace_started" -> {
                 val sessionId = obj["session_id"]?.jsonPrimitive?.content ?: return
                 val remaining = obj["grace_period_sec"]?.jsonPrimitive?.intOrNull ?: 15
-                coordinator.onExternalQsdGraceStarted(sessionId, remaining)
+                if (coordinator.onExternalQsdGraceStarted(sessionId, remaining)) syncAudio()
             }
 
             "session_resumed" -> {
                 val sessionId = obj["session_id"]?.jsonPrimitive?.content ?: return
                 if (coordinator.onExternalQsdResumed(sessionId)) {
+                    syncAudio()
                     requestKeyframe()
                 }
             }
@@ -431,8 +465,8 @@ class QuickScreenCoreBridge(
                 val sessionId = obj["session_id"]?.jsonPrimitive?.content ?: return
                 val reason = obj["reason"]?.jsonPrimitive?.content ?: "client_bye"
                 if (coordinator.onExternalQsdEnded(sessionId, reason)) {
+                    audioSink.stopDirect()
                     videoDecoder.stopDecodingPreservingSurface(clearCsd = true)
-                    audioSink.stop()
                 }
             }
         }

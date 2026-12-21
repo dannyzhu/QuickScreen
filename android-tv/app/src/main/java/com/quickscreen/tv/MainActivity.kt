@@ -30,6 +30,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
@@ -56,6 +57,9 @@ import com.quickscreen.tv.ui.DiagnosticsHudOverlay
 import com.quickscreen.tv.ui.ManagedPairingApprovalOverlay
 import com.quickscreen.tv.ui.QuickScreenUiState
 import com.quickscreen.tv.ui.RemoteAdminDrawer
+import com.quickscreen.tv.config.WallpaperItem
+import com.quickscreen.tv.ui.prepareStandbyPhotos
+import com.quickscreen.tv.ui.standbySlides
 import com.quickscreen.tv.ui.StandbyDisplay
 import com.quickscreen.tv.ui.StandbyScreen
 import com.quickscreen.tv.ui.TransientOsdToast
@@ -142,10 +146,29 @@ class MainActivity : ComponentActivity() {
                 var activeDisplaySpec by remember(svc) {
                     mutableStateOf(detectActiveDisplaySpec(svc))
                 }
-                var activeWallpaperFile by remember { mutableStateOf<String?>(cfg.wallpapers.items.firstOrNull()?.file) }
+                val mediaDir = remember { File(filesDir, "media") }
+                val photoDir = remember { File(cacheDir, "standby-v1") }
+                val usePhotos = cfg.display.layout == "immersive" &&
+                    cfg.wallpapers.items.all { it.file.startsWith("builtin://") }
+                val photos by produceState<List<WallpaperItem>>(emptyList(), usePhotos) {
+                    if (usePhotos) value = withContext(Dispatchers.IO) {
+                        prepareStandbyPhotos(photoDir) { assets.open(it) }
+                    }
+                }
+                val wallpaperDir = if (usePhotos) photoDir else mediaDir
+                val displayConfig = remember(cfg, photos) {
+                    val slides = standbySlides(cfg.display.layout, cfg.wallpapers.items, photos)
+                    cfg.copy(wallpapers = cfg.wallpapers.copy(items = slides))
+                }
+                var activeWallpaperFile by remember { mutableStateOf<String?>(null) }
                 var sampledLuminance by remember { mutableStateOf(0.2f) }
-                val diagnosticsCollector = remember { TvDiagnosticsCollector(applicationContext) }
-                var diagnosticsSnapshot by remember { mutableStateOf<TvDiagnosticsSnapshot?>(null) }
+                // Discard the previous sample synchronously on a handoff, including a
+                // reconnect that keeps the session ID but negotiates different ports.
+                val diagnosticsCollector = remember(
+                    svc, cfg.system.showDiagnosticsHud, session.state, session.sessionId,
+                    session.mediaGeneration, session.audioEnabled,
+                ) { TvDiagnosticsCollector(applicationContext) }
+                var diagnosticsSnapshot by remember(diagnosticsCollector) { mutableStateOf<TvDiagnosticsSnapshot?>(null) }
                 var latestExoDiagnostics by remember { mutableStateOf<ExoVideoDiagnostics?>(null) }
 
                 // Auto-hide temporary QR after 60 seconds
@@ -205,11 +228,11 @@ class MainActivity : ComponentActivity() {
                 }
 
                 // Re-sample wallpaper right-region luminance whenever the active slideshow image changes
-                LaunchedEffect(activeWallpaperFile, cfg.display.cardTheme) {
+                LaunchedEffect(activeWallpaperFile, wallpaperDir, cfg.display.cardTheme) {
                     if (cfg.display.cardTheme == "auto") {
                         val file = activeWallpaperFile
                             ?.takeUnless { it.startsWith("builtin://") }
-                            ?.let { File(File(filesDir, "media"), it.removePrefix("media/")) }
+                            ?.let { File(wallpaperDir, it.removePrefix("media/")) }
                             ?.takeIf { it.isFile }
                         sampledLuminance = if (file != null) {
                             withContext(Dispatchers.IO) {
@@ -363,7 +386,7 @@ class MainActivity : ComponentActivity() {
                         }
                     },
                     decodedWallpaper = decodedWallpaper,
-                    config = cfg,
+                    config = displayConfig,
                     preview = preview,
                     activePin = session.activePin,
                     isBusy = session.isBusy,
@@ -398,7 +421,7 @@ class MainActivity : ComponentActivity() {
                 }
 
                 // Zero-overhead diagnostics polling: only runs while show_diagnostics_hud is ON
-                LaunchedEffect(svc, cfg.system.showDiagnosticsHud) {
+                LaunchedEffect(diagnosticsCollector) {
                     if (!cfg.system.showDiagnosticsHud) {
                         diagnosticsSnapshot = null
                         return@LaunchedEffect
@@ -598,7 +621,8 @@ class MainActivity : ComponentActivity() {
                                 { wallpaperHdrOutput = it }) { uhd ->
                                 StandbyScreen(
                                     uiState = uiState,
-                                    mediaDir = File(filesDir, "media"),
+                                    mediaDir = mediaDir,
+                                    wallpaperDir = wallpaperDir,
                                     uhd = uhd,
                                     onWallpaperDecoded = { decodedWallpaper = it },
                                     onActiveWallpaperChanged = { activeWallpaperFile = it },
@@ -609,6 +633,7 @@ class MainActivity : ComponentActivity() {
 
                     DiagnosticsHudOverlay(
                         snapshot = diagnosticsSnapshot,
+                        session = session,
                         visible = cfg.system.showDiagnosticsHud,
                         modifier = Modifier.align(Alignment.TopStart),
                     )

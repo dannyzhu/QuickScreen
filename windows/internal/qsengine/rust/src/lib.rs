@@ -593,6 +593,12 @@ impl Engine for NativeEngine {
         Ok(self.snapshot_json(&coord))
     }
 
+    fn set_audio_quality(&self, _ctx: &Context, hz: u32) -> Result<String, Error> {
+        let coord = self.coord()?;
+        self.rt.block_on(coord.controller.set_audio_quality(hz));
+        Ok(self.snapshot_json(&coord))
+    }
+
     fn set_dual_audio(&self, enabled: bool) -> Result<String, Error> {
         let coord = self.coord()?;
         coord.controller.set_dual_audio(enabled);

@@ -105,8 +105,10 @@ public enum QuickScreenCoreFFI {
     }
 }
 
-/// Thread-safe Swift wrapper around Rust `QsReceiverHandle` for loopback & E2E testing.
-public final class RustCoreLoopbackReceiver: @unchecked Sendable {
+public typealias RustCoreLoopbackReceiver = RustDirectReceiver
+
+/// A live receiver owns one TLS identity, listener and event stream.
+public final class RustDirectReceiver: @unchecked Sendable {
     private let lock = NSLock()
     private var handle: OpaquePointer?
     public let tcpPort: UInt16
@@ -117,7 +119,8 @@ public final class RustCoreLoopbackReceiver: @unchecked Sendable {
         tcpPort: UInt16 = 0,
         udpPort: UInt16 = 0,
         pin: String? = nil,
-        preemptionPolicy: PreemptionPolicy = .lastWins
+        preemptionPolicy: PreemptionPolicy = .lastWins,
+        identityDirectory: URL? = nil
     ) throws {
         var boundTcp: UInt16 = 0
         var boundUdp: UInt16 = 0
@@ -125,16 +128,15 @@ public final class RustCoreLoopbackReceiver: @unchecked Sendable {
             ? UInt8(QS_PREEMPT_FIRST_LOCKED)
             : UInt8(QS_PREEMPT_LAST_WINS)
 
-        let rawHandle: OpaquePointer? = bindIP.withCString { cBind in
-            if let pin {
-                return pin.withCString { cPin in
-                    qs_receiver_start(cBind, tcpPort, udpPort, cPin, policyByte, &boundTcp, &boundUdp)
-                }
-            } else {
-                return qs_receiver_start(cBind, tcpPort, udpPort, nil, policyByte, &boundTcp, &boundUdp)
-            }
+        if let directory = identityDirectory {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
+                                                     attributes: [.posixPermissions: 0o700])
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
         }
-
+        let cert = identityDirectory?.appendingPathComponent("cert.pem").path
+        let key = identityDirectory?.appendingPathComponent("key.pem").path
+        let rawHandle = qs_receiver_start_with_tls(bindIP, tcpPort, udpPort, pin, policyByte,
+                                                    cert, key, &boundTcp, &boundUdp)
         guard let rawHandle else {
             throw CoreFFIError.receiverStartFailed
         }
@@ -150,6 +152,58 @@ public final class RustCoreLoopbackReceiver: @unchecked Sendable {
         guard status == QS_OK else { return nil }
         let value = QuickScreenCoreFFI.stringFromCBuffer(buf)
         return value.isEmpty ? nil : value
+    }
+
+    public func attachDiagnosticDecoder() {
+        guard let h = lock.withLock({ handle }) else { return }
+        _ = qs_receiver_attach_diagnostic_decoder(h)
+    }
+
+    public func pollDiagnosticFrame() -> (Int, UInt64, Data) {
+        guard let h = lock.withLock({ handle }) else { return (-1, 0, Data()) }
+        var run: UInt64 = 0
+        var bytes = Data(count: 1 << 20)
+        let n = bytes.withUnsafeMutableBytes { buffer in
+            qs_receiver_poll_diagnostic_frame(h, &run, buffer.bindMemory(to: UInt8.self).baseAddress, buffer.count)
+        }
+        return (Int(n), run, n > 0 ? bytes.prefix(Int(n)) : Data())
+    }
+
+    public func reportDiagnosticDecode(id: UInt64, frames: UInt32, us: UInt64, hardware: Bool?) {
+        guard let h = lock.withLock({ handle }) else { return }
+        _ = qs_receiver_report_diagnostic_decode(h, id, frames, us, hardware.map { $0 ? 1 : 0 } ?? -1)
+    }
+
+    public func setDiagnostics(id: String, allowed: Bool) {
+        guard let h = lock.withLock({ handle }) else { return }
+        _ = qs_receiver_set_diagnostic_id(h, id)
+        _ = qs_receiver_enable_diagnostics(h, allowed ? 1 : 0)
+    }
+
+    /// Media sockets are restricted to the live Direct debug overlay. Do not
+    /// decode client names, session IDs or control-plane addresses here.
+    public struct LinkStats: Decodable {
+        public let transport, encoder: String
+        public let rtt_ms, rtt_jitter_ms: Double?
+        public let nack_sent_packets, force_idr_count, rx_packets: UInt64
+        public let video_sender, video_receiver, audio_sender, audio_receiver: String?
+        public let video_quality, video_bitrate_mode: String?
+        public let video_target_kbps, video_limit_kbps, video_fps: UInt32?
+        public let rx_video_bytes: UInt64?
+        public let audio_transport, audio_codec: String?
+        public let audio_sample_rate, audio_target_kbps: UInt32?
+        public let rx_audio_wire_bytes, rx_audio_wire_frames: UInt64?
+        public let audio_decode_errors, audio_decode_us, audio_gaps: UInt64?
+        public let rx_audio_late, rx_audio_reordered, rx_audio_plc: UInt64?
+        public let audio_jitter_us, audio_jitter_buffer_ms: UInt64?
+    }
+
+    public func linkStats() -> LinkStats? {
+        guard let h = lock.withLock({ handle }) else { return nil }
+        var buf = [CChar](repeating: 0, count: 8192)
+        guard qs_receiver_get_stats_json(h, &buf, buf.count) == 1 else { return nil }
+        let data = buf.withUnsafeBytes { Data($0.prefix { $0 != 0 }) }
+        return try? JSONDecoder().decode(LinkStats.self, from: data)
     }
 
     public func pollEventJSON(timeoutMs: UInt32 = 1000) -> String? {
@@ -449,6 +503,25 @@ public final class RustCoreCastTransport: CastTransporting, @unchecked Sendable 
         }
     }
 
+    public func sendVideoProfile(_ profile: DirectVideoProfile) async {
+        // Optional diagnostics. An unsupported or failed report never changes
+        // the casting state, and a cancelled capture cannot report to a new peer.
+        _ = withActiveHandle { handle in
+            guard !Task.isCancelled else { return Int32(QS_OK) }
+            return qs_sender_set_video_profile(handle, profile.quality, profile.bitrateMode,
+                                               profile.targetKbps, profile.fps)
+        }
+    }
+
+    public func sendAudioQuality(_ quality: DirectAudioQuality) async throws {
+        guard let status = withActiveHandle({ handle in
+            qs_sender_set_audio_quality(handle, quality.rawValue)
+        }) else {
+            throw TransportError.connectionLost
+        }
+        guard status == QS_OK else { throw CoreFFIError.status(status) }
+    }
+
     public func sendSetAudio(enabled: Bool) async throws {
         guard let status = withActiveHandle({ h in
             qs_sender_set_audio(h, enabled ? 1 : 0)
@@ -463,7 +536,8 @@ public final class RustCoreCastTransport: CastTransporting, @unchecked Sendable 
 
     public func sendVideoFrame(_ frame: EncodedVideoFrame) async {
         guard let status = withActiveHandle({ h in
-            frame.annexBData.withUnsafeBytes { raw in
+            guard !Task.isCancelled else { return Int32(QS_OK) }
+            return frame.annexBData.withUnsafeBytes { raw in
                 guard let ptr = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
                     return Int32(QS_OK)
                 }
@@ -516,7 +590,8 @@ public final class RustCoreCastTransport: CastTransporting, @unchecked Sendable 
         }
 
         guard let status = withActiveHandle({ h in
-            packet.payload.withUnsafeBytes { raw in
+            guard !Task.isCancelled else { return Int32(QS_OK) }
+            return packet.payload.withUnsafeBytes { raw in
                 guard let ptr = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
                     return Int32(QS_OK)
                 }

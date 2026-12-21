@@ -624,7 +624,7 @@ class WebAdminServerTest {
                 assertEquals(24, legacyJson["panel_margin_left_dp"]!!.jsonPrimitive.int)
                 assertEquals(32, legacyJson["panel_margin_right_dp"]!!.jsonPrimitive.int)
                 assertEquals(78, legacyJson["panel_bg_opacity_pct"]!!.jsonPrimitive.int)
-                assertEquals(84, legacyJson["qr_size_dp"]!!.jsonPrimitive.int)
+                assertEquals(30, legacyJson["qr_size_dp"]!!.jsonPrimitive.int)
                 assertTrue(legacyJson["qr_show_text"]!!.jsonPrimitive.boolean)
             }
         }

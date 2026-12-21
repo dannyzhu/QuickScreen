@@ -2,6 +2,20 @@ import Foundation
 import Observation
 
 public struct BootstrapProbeMetadata: Sendable, Equatable, Decodable {
+    public private(set) var auth_required: Bool?
+    public private(set) var control_port: UInt16?
+
+    /// Desktop bootstrap-only listeners intentionally omit the TV admin capability.
+    public func managementURL(for device: DiscoveredDevice) -> URL? {
+        guard let port = device.webPort, port > 0, web_port == port,
+              device.id == device_id, auth_required != nil, diagnostics_only != true,
+              control_port == nil || control_port == device.port,
+              let (a, b, _, _) = QuickConnectResolver.parseIPv4Octets(device.host),
+              a == 10 || a == 192 && b == 168 || a == 172 && (16...31).contains(b)
+        else { return nil }
+        return URL(string: "http://\(device.host):\(port)/")
+    }
+
     public let web_port: UInt16?
     public let diagnostics_only: Bool?
     public let device_id: String?
@@ -218,6 +232,7 @@ public final class ConnectIntentCoordinator {
         onDiagnosticsOnly: ((DiscoveredDevice) -> Void)? = nil
     ) async throws -> DiscoveredDevice? {
         let endpoint = try QuickConnectResolver.resolve(input)
+        guard !discovery.isSelf(host: endpoint.host, port: endpoint.port) else { throw URLError(.cannotConnectToHost) }
         let myIntent = advanceIntent()
         let controllerOp = castController.currentConnectOperationID
 
@@ -250,6 +265,7 @@ public final class ConnectIntentCoordinator {
             return nil
         }
 
+        guard discovery.accepts(device) else { throw URLError(.cannotConnectToHost) }
         if diagnosticsOnly {
             onDiagnosticsOnly?(device)
             return nil

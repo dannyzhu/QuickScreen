@@ -477,6 +477,7 @@ internal fun wallpaperRequest(
 fun StandbyScreen(
     uiState: QuickScreenUiState,
     mediaDir: File,
+    wallpaperDir: File = mediaDir,
     modifier: Modifier = Modifier,
     uhd: Boolean = false,
     onWallpaperDecoded: (Pair<Int, Int>?) -> Unit = {},
@@ -508,10 +509,10 @@ fun StandbyScreen(
     }
 
     val currentWallpaper = if (safeIndex >= 0) cfg.wallpapers.items[safeIndex] else null
-    val hasCustomPoster = remember(cfg.wallpapers.items, mediaDir) {
+    val hasCustomPoster = remember(cfg.wallpapers.items, wallpaperDir) {
         cfg.wallpapers.items.any { item ->
             !item.file.startsWith("builtin://") &&
-                File(mediaDir, item.file.removePrefix("media/")).isFile
+                File(wallpaperDir, item.file.removePrefix("media/")).isFile
         }
     }
 
@@ -521,14 +522,14 @@ fun StandbyScreen(
 
     // Preload the next scheduled wallpaper into Coil memory cache so slideshow crossfades start instantly.
     val preloadContext = LocalContext.current
-    LaunchedEffect(safeIndex, cfg.wallpapers.items, interval, mediaDir, uhd, cfg.display.layout, wallpaperGl) {
+    LaunchedEffect(safeIndex, cfg.wallpapers.items, interval, wallpaperDir, uhd, cfg.display.layout, wallpaperGl) {
         if (wallpaperGl != null) return@LaunchedEffect
         val items = cfg.wallpapers.items
         // A third UHD bitmap during a crossfade can exhaust the pre-O Java heap.
         if (uhd && Build.VERSION.SDK_INT < 26) return@LaunchedEffect
         if (interval > 0 && items.size > 1 && safeIndex >= 0 && cfg.display.layout != "guide") {
             val nextFile = items[(safeIndex + 1) % items.size].file
-            val nextSpec = resolveWallpaperSlideSpec(nextFile, mediaDir)
+            val nextSpec = resolveWallpaperSlideSpec(nextFile, wallpaperDir)
             if (nextSpec.localFile != null) {
                 val preloadReq = wallpaperRequest(preloadContext, nextSpec.localFile, nextSpec.slideKey, uhd)
                 Coil.imageLoader(preloadContext).execute(preloadReq)
@@ -550,12 +551,12 @@ fun StandbyScreen(
             "immersive" -> {
                 val bgAlpha = style.panelBgOpacityPct.coerceIn(0, 100) / 100f
                 if (wallpaperGl != null) {
-                    wallpaperGl.Load(resolveWallpaperSlideSpec(currentWallpaper?.file, mediaDir),
+                    wallpaperGl.Load(resolveWallpaperSlideSpec(currentWallpaper?.file, wallpaperDir),
                         currentWallpaper?.hdrHeadroom ?: 1f, onWallpaperDecoded)
                 } else WallpaperSurface(
                     wallpaperFile = currentWallpaper?.file,
                     fitMode = cfg.wallpapers.fitMode,
-                    mediaDir = mediaDir,
+                    mediaDir = wallpaperDir,
                     uhd = uhd,
                     onWallpaperDecoded = onWallpaperDecoded,
                     dynamicMotion = cfg.wallpapers.dynamicMotion,
@@ -662,7 +663,7 @@ fun StandbyScreen(
                         WallpaperSurface(
                             wallpaperFile = currentWallpaper?.file,
                             fitMode = cfg.wallpapers.fitMode,
-                            mediaDir = mediaDir,
+                            mediaDir = wallpaperDir,
                             uhd = uhd,
                             onWallpaperDecoded = onWallpaperDecoded,
                             dynamicMotion = cfg.wallpapers.dynamicMotion,

@@ -302,6 +302,17 @@ class LowLatencySurfaceDecoder(
     @Volatile
     internal var decoderCodecFactoryForTest: ((String) -> DecoderCodec?)? = null
 
+    @Volatile
+    internal var directAudioPositionMs: (() -> Long?)? = null
+
+    private data class SyncSample(val audioAheadMs: Long, val sampledNs: Long)
+    @Volatile private var directSync: SyncSample? = null
+
+    // Compare on the same instant, including the requested surface delay.
+    // A static desktop is not an ever-growing A/V desynchronization.
+    internal fun directAudioAheadMs(nowNs: Long = System.nanoTime()): Long? =
+        directSync?.takeIf { nowNs - it.sampledNs in 0L..500_000_000L }?.audioAheadMs
+
     private val lock = Any()
     private val running = AtomicBoolean(false)
     private val firstFrameFlag = AtomicBoolean(false)
@@ -1020,6 +1031,7 @@ class LowLatencySurfaceDecoder(
     }
 
     private fun updateFirstFrameLocked(rendered: Boolean): Boolean {
+        if (!rendered) directSync = null
         val changed = firstFrameFlag.getAndSet(rendered) != rendered
         _hasRenderedFirstFrame.value = rendered
         return changed
@@ -1097,15 +1109,25 @@ class LowLatencySurfaceDecoder(
                 when {
                     outIndex >= 0 -> {
                         consecutiveInputTimeouts.set(0)
+                        val frameMs = info.presentationTimeUs / 1_000L
+                        val audioMs = directAudioPositionMs?.invoke()?.takeIf { frameMs - it in -1_999L..499L }
+                        // Only skip decoded pictures with a newer, due replacement.
+                        // Never drop encoded references or the final static desktop.
+                        val skipLimit = when {
+                            audioMs == null -> 3 // unchanged for AirPlay, muted and audio-free sessions
+                            frameMs < audioMs - 40L -> 8
+                            else -> 0
+                        }
                         // Never wait for a future frame. A zero-time poll can also consume a
                         // format change, which must be processed on the following iteration.
-                        if (hasRenderedFirstFrame && skipped < 3 && info.flags == 0) {
+                        if (hasRenderedFirstFrame && skipped < skipLimit && info.flags == 0) {
                             val next = decoder.dequeueOutputBuffer(spare, 0)
                             if (next != MediaCodec.INFO_TRY_AGAIN_LATER) pending = next
                         }
                         val superseded = (pending ?: -1) >= 0 &&
                             spare.flags and (MediaCodec.BUFFER_FLAG_END_OF_STREAM or MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 &&
-                            spare.presentationTimeUs > info.presentationTimeUs
+                            spare.presentationTimeUs > info.presentationTimeUs &&
+                            (audioMs == null || spare.presentationTimeUs / 1_000L <= audioMs + 16L)
                         if (superseded) {
                             decoder.releaseOutputBuffer(outIndex, false)
                             timing?.skip(info.presentationTimeUs)
@@ -1118,11 +1140,15 @@ class LowLatencySurfaceDecoder(
                         skipped = 0
                         renderedFramesCounter.incrementAndGet()
                         latencyTracker.recordDequeue(info.presentationTimeUs)
-                        lastRenderedVideoPtsMs = info.presentationTimeUs / 1_000L
+                        lastRenderedVideoPtsMs = frameMs
                         val becameReady = updateFirstFrameLocked(true)
                         val releaseNs = System.nanoTime()
                         timing?.release(info.presentationTimeUs, releaseNs)
-                        decoder.releaseOutputBufferAtTime(outIndex, releaseNs)
+                        // Let the surface schedule slightly early video. Cap the
+                        // horizon so an audio stall cannot pin the decoder queue.
+                        val leadMs = if (audioMs == null) 0L else (frameMs - audioMs).coerceIn(0L, 40L)
+                        directSync = audioMs?.let { SyncSample(it + leadMs - frameMs, releaseNs) }
+                        decoder.releaseOutputBufferAtTime(outIndex, releaseNs + leadMs * 1_000_000L)
                         if ((pending ?: -1) >= 0) {
                             val old = info
                             info = spare

@@ -117,7 +117,7 @@ Java_com_quickscreen_tv_airplay_QuickScreenCoreBridge_nativeGetStatsJson(
 #ifdef HAVE_QUICKSCREEN_CORE
     auto *handle = reinterpret_cast<QsReceiverHandle *>(handlePtr);
     if (!handle) return nullptr;
-    char buf[2048] = {0};
+    char buf[8192] = {0};
     int32_t rc = qs_receiver_get_stats_json(handle, buf, sizeof(buf));
     if (rc == 1) {
         return env->NewStringUTF(buf);

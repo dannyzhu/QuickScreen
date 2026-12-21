@@ -126,6 +126,10 @@ private final class AtomicBoolBox: @unchecked Sendable {
     func set(_ newValue: Bool) {
         lock.withLock { value = newValue }
     }
+
+    func ifEnabled(_ action: () -> Void) {
+        lock.withLock { if value { action() } }
+    }
 }
 
 @MainActor
@@ -165,6 +169,7 @@ public final class CastController {
     public var qualityTier: StreamQualityTier = .high
     public var audioToTVEnabled: Bool = false
     public var dualAudioEnabled: Bool = false
+    public internal(set) var audioQuality: DirectAudioQuality = .khz24
 
     public let clientID: String
     public let clientName: String
@@ -181,6 +186,8 @@ public final class CastController {
     private let graceDurationOverride: Duration?
     private let resumeAttemptTimeout: Duration
     private let sendQueue: MediaSendQueue
+    @ObservationIgnored private var videoProfile: DirectVideoProfile?
+    @ObservationIgnored private var profileTask: Task<Void, Never>?
 
     private var graceTask: Task<Void, Never>?
     private var activeSession: ActiveCastSession?
@@ -196,7 +203,7 @@ public final class CastController {
     private let activeCaptureToken = ActiveCaptureTokenBox(nil)
     private var isAutoSeedingMirrorDisplay: Bool = false
     private var hasExplicitMirrorSelection: Bool = false
-    private let primaryAudioGate = AtomicBoolBox(false)
+    @ObservationIgnored private var primaryAudioGate = AtomicBoolBox(false)
     private let fallbackAudioGate = AtomicBoolBox(false)
     private var frameCounter: Int = 0
     private var lastFpsSampleDate: Date = Date()
@@ -649,7 +656,7 @@ public final class CastController {
         defer {
             if switchingGeneration == generation { switchingGeneration = nil }
         }
-        activeCaptureToken.set(nil)
+        setCaptureToken(nil)
         primaryAudioGate.set(false)
         fallbackAudioGate.set(false)
         sendQueue.reset()
@@ -756,7 +763,7 @@ public final class CastController {
             }
 
             let dims = desiredResolution(for: plan, targetDevice: session.device, preferredCodec: session.codec)
-            sessionClock.reset()
+            // The receiver session is unchanged. Keep both streams on its original timeline.
             try await transport.sendSwitchMode(mode: plan.mode, width: dims.width, height: dims.height, fps: dims.fps)
             guard connectOperationID == opID, captureGeneration == generation, activeSession != nil, planMatchesCurrentSelection(plan) else {
                 if captureGeneration == generation {
@@ -905,6 +912,29 @@ public final class CastController {
             screenCapturer.updateEncodingQuality(bitrateKbps: targetKbps, quality: tier.encoderQuality)
             screenCapturer.requestKeyFrame()
             telemetry.bitrateKbps = targetKbps
+            updateVideoTarget(targetKbps)
+        }
+    }
+
+    public func updateAudioQuality(to quality: DirectAudioQuality) async {
+        guard quality != audioQuality else { return }
+        audioQuality = quality
+        guard case .streaming = state else { return }
+        await applyAudioQuality(opID: connectOperationID, generation: captureGeneration)
+    }
+
+    private func applyAudioQuality(opID: UInt64, generation: UInt64) async {
+        while opID == connectOperationID, generation == captureGeneration, activeSession != nil {
+            let requested = audioQuality
+            do {
+                try await transport.sendAudioQuality(requested)
+            } catch {
+                guard opID == connectOperationID, generation == captureGeneration, requested == audioQuality else { return }
+                lastError = "音质设置未生效：\(error.localizedDescription)"
+                return
+            }
+            // A slower request may finish after a more recent selection.
+            if requested == audioQuality { return }
         }
     }
 
@@ -920,7 +950,7 @@ public final class CastController {
             sendQueue.clearPendingAudio()
             audioShareStatus = .off
 
-            guard activeSession != nil else { return }
+            guard activeSession != nil, case .streaming = state else { return }
             do {
                 try await transport.sendSetAudio(enabled: false)
             } catch {
@@ -931,7 +961,7 @@ public final class CastController {
 
         audioToTVEnabled = true
         fallbackAudioGate.set(false)
-        guard let session = activeSession else { return }
+        guard let session = activeSession, case .streaming = state else { return }
         let opID = connectOperationID
         let generation = captureGeneration
 
@@ -1357,11 +1387,11 @@ public final class CastController {
             throw CancellationError()
         }
 
-        await configureAudioForActiveSession(
+        await restoreAudioAfterHandshake(
             mode: plan.mode,
             scope: desiredAudioScope,
             appName: activeWindow?.appName,
-            audioEnabled: plan.audioEnabled,
+            advertised: plan.audioEnabled,
             opID: opID,
             generation: generation
         )
@@ -1383,6 +1413,34 @@ public final class CastController {
         onConnected?(session.device)
     }
 
+    // Audio can change while the handshake, PIN prompt or capture startup is
+    // pending. Reconcile that preference before allowing the first packet.
+    private func restoreAudioAfterHandshake(
+        mode: CastMode, scope: AudioCaptureScope, appName: String?,
+        advertised: Bool?, opID: UInt64, generation: UInt64
+    ) async {
+        var receiverEnabled = advertised
+        while connectOperationID == opID, captureGeneration == generation, activeSession != nil {
+            let enabled = audioToTVEnabled
+            if receiverEnabled != enabled {
+                do {
+                    try await transport.sendSetAudio(enabled: enabled)
+                    receiverEnabled = enabled
+                    continue
+                } catch {
+                    guard connectOperationID == opID, captureGeneration == generation else { return }
+                    if enabled != audioToTVEnabled { continue }
+                    lastError = error.localizedDescription
+                    audioShareStatus = enabled ? .videoOnlySilent(reason: error.localizedDescription) : .off
+                    return
+                }
+            }
+            await configureAudioForActiveSession(mode: mode, scope: scope, appName: appName,
+                                                 audioEnabled: enabled, opID: opID, generation: generation)
+            if enabled == audioToTVEnabled { return }
+        }
+    }
+
     private func configureAudioForActiveSession(
         mode: CastMode,
         scope: AudioCaptureScope,
@@ -1391,6 +1449,8 @@ public final class CastController {
         opID: UInt64,
         generation: UInt64
     ) async {
+        await applyAudioQuality(opID: opID, generation: generation)
+        guard opID == connectOperationID, generation == captureGeneration, activeSession != nil else { return }
         // Never allow desktop-wide SCStream fallback audio during single-app window sharing.
         fallbackAudioGate.set(false)
 
@@ -1403,16 +1463,19 @@ public final class CastController {
             return
         }
 
+        // A mute/unmute cycle shares the video generation. Never reopen an
+        // older tap's callback or let its late completion silence a new tap.
+        primaryAudioGate.set(false)
+        let gate = AtomicBoolBox(true)
+        primaryAudioGate = gate
         let token = ActiveCaptureToken(opID: opID, generation: generation)
+        let queue = sendQueue
         do {
-            try await startAudioCapture(scope: scope, muteLocalOutput: !dualAudioEnabled, token: token)
-            guard connectOperationID == opID, captureGeneration == generation, audioToTVEnabled else {
-                primaryAudioGate.set(false)
-                audioCapturer.stopCapture()
-                activeAudioScope = nil
-                sendQueue.clearPendingAudio()
-                return
+            try await audioCapturer.startCapture(scope: scope, muteLocalOutput: !dualAudioEnabled) { packet in
+                gate.ifEnabled { queue.enqueueAudio(packet, token: token) }
             }
+            guard connectOperationID == opID, captureGeneration == generation, gate.get() else { return }
+            activeAudioScope = scope
 
             if mode == .appWindow {
                 fallbackAudioGate.set(false)
@@ -1426,7 +1489,7 @@ public final class CastController {
                 audioShareStatus = .systemAudioActive(localMuted: !dualAudioEnabled)
             }
         } catch {
-            guard connectOperationID == opID else { return }
+            guard connectOperationID == opID, captureGeneration == generation, gate.get() else { return }
             // Spec 4.2 + R3: audio failure must not tear down video stream, and MUST leak zero audio!
             primaryAudioGate.set(false)
             fallbackAudioGate.set(false)
@@ -1435,6 +1498,13 @@ public final class CastController {
             audioShareStatus = .videoOnlySilent(reason: error.localizedDescription)
             lastError = "音频捕获未启用（画面投屏正常）：\(error.localizedDescription)"
         }
+    }
+
+    private func setCaptureToken(_ token: ActiveCaptureToken?) {
+        activeCaptureToken.set(token)
+        profileTask?.cancel()
+        profileTask = nil
+        videoProfile = nil
     }
 
     private func startCaptureForTarget(
@@ -1453,7 +1523,12 @@ public final class CastController {
 
         let token = ActiveCaptureToken(opID: opID, generation: generation)
         let tokenBox = activeCaptureToken
-        tokenBox.set(token)
+        setCaptureToken(token)
+        let targetKbps = StreamQualityTier.recommendedBitrateKbps(
+            width: width, height: height, codec: codec, qualityTier: qualityTier
+        )
+        publishVideoProfile(DirectVideoProfile(tier: qualityTier, targetKbps: UInt32(clamping: targetKbps),
+                                               fps: UInt32(clamping: fps)), token: token)
 
         let queueRef = sendQueue
         let audioCapturerRef = audioCapturer
@@ -1482,8 +1557,10 @@ public final class CastController {
                 onFrame: { [weak self] frame in
                     guard tokenBox.matches(token) else { return }
                     queueRef.enqueueVideo(frame, token: token)
+                    let timing = frame.timing
                     Task { @MainActor [weak self] in
                         guard let self, self.activeCaptureToken.matches(token) else { return }
+                        self.reportEncoderTiming(timing, token: token)
                         self.recordEncodedFrame()
                     }
                 },
@@ -1491,36 +1568,15 @@ public final class CastController {
             )
         } catch {
             if connectOperationID == opID && captureGeneration == generation {
-                tokenBox.set(nil)
+                setCaptureToken(nil)
             }
-            throw error
-        }
-    }
-
-    private func startAudioCapture(
-        scope: AudioCaptureScope,
-        muteLocalOutput: Bool,
-        token: ActiveCaptureToken
-    ) async throws {
-        let queueRef = sendQueue
-        let gate = primaryAudioGate
-        let tokenBox = activeCaptureToken
-        gate.set(true)
-        do {
-            try await audioCapturer.startCapture(scope: scope, muteLocalOutput: muteLocalOutput) { packet in
-                guard tokenBox.matches(token), gate.get() else { return }
-                queueRef.enqueueAudio(packet, token: token)
-            }
-            activeAudioScope = scope
-        } catch {
-            gate.set(false)
             throw error
         }
     }
 
     private func stopOwnedCaptureResources(expectedOpID: UInt64) async {
         let targetDisplayOwner = (virtualDisplayOwnerOpID == expectedOpID) ? expectedOpID : nil
-        activeCaptureToken.set(nil)
+        setCaptureToken(nil)
         captureGeneration &+= 1
         primaryAudioGate.set(false)
         fallbackAudioGate.set(false)
@@ -1558,6 +1614,38 @@ public final class CastController {
         }
     }
 
+    private func updateVideoTarget(_ kbps: Int) {
+        guard let token = activeCaptureToken.get(), let last = videoProfile else { return }
+        publishVideoProfile(DirectVideoProfile(tier: qualityTier, targetKbps: UInt32(clamping: max(500, kbps)),
+                                               fps: last.fps, bitrateMode: last.bitrateMode), token: token)
+    }
+
+    private func reportEncoderTiming(_ timing: VideoFrameTiming, token: ActiveCaptureToken) {
+        guard timing.targetKbps > 0, timing.fps > 0 else { return }
+        // VideoToolbox uses AverageBitRate. DataRateLimits is a burst ceiling,
+        // not a constant-rate mode. A rejected property cannot confirm ABR.
+        let rejected = timing.controlsRequested & 1 != 0 && (timing.controlsAccepted | timing.controlsVerified) & 1 == 0
+        publishVideoProfile(DirectVideoProfile(tier: qualityTier, targetKbps: timing.targetKbps, fps: timing.fps,
+                                               bitrateMode: rejected ? "unknown" : "abr"), token: token)
+    }
+
+    // One best-effort control writer per capture. Coalesce changes while it
+    // waits, and never make either media queue wait for receiver support.
+    private func publishVideoProfile(_ profile: DirectVideoProfile, token: ActiveCaptureToken) {
+        guard videoProfile != profile else { return }
+        videoProfile = profile
+        guard profileTask == nil else { return }
+        profileTask = Task { [weak self, transport, activeCaptureToken] in
+            var sent: DirectVideoProfile?
+            while !Task.isCancelled, activeCaptureToken.matches(token),
+                  let next = self?.videoProfile, next != sent {
+                await transport.sendVideoProfile(next)
+                sent = next
+            }
+            if !Task.isCancelled { self?.profileTask = nil }
+        }
+    }
+
     private func recordEncodedFrame() {
         frameCounter += 1
         if case .waitingForAppAudio(let appName) = audioShareStatus,
@@ -1585,6 +1673,7 @@ public final class CastController {
             guard kbps > 0, activeSession != nil else { return }
             screenCapturer.updateEncodingQuality(bitrateKbps: kbps, quality: qualityTier.encoderQuality)
             telemetry.bitrateKbps = kbps
+            updateVideoTarget(kbps)
         case .rttUpdated(let rttMs):
             telemetry.rttMs = rttMs
         case .transportModeChanged(let mode):
@@ -1599,7 +1688,7 @@ public final class CastController {
             transportOwnerOpID = nil
             pendingPinPlan = nil
             pendingConnectDeviceAwaitingWindow = nil
-            activeCaptureToken.set(nil)
+            setCaptureToken(nil)
             captureGeneration &+= 1
             activeSession = nil
             state = .preempted(by: byClientName)
@@ -1622,7 +1711,7 @@ public final class CastController {
             transportOwnerOpID = nil
             pendingPinPlan = nil
             pendingConnectDeviceAwaitingWindow = nil
-            activeCaptureToken.set(nil)
+            setCaptureToken(nil)
             captureGeneration &+= 1
             activeSession = nil
             primaryAudioGate.set(false)
@@ -1647,16 +1736,19 @@ public final class CastController {
         let opID = connectOperationID
 
         // Advance generation so stopping capture during grace pause doesn't fire window-closed error
-        activeCaptureToken.set(nil)
+        setCaptureToken(nil)
         captureGeneration &+= 1
+        let pausedGeneration = captureGeneration
+        primaryAudioGate.set(false)
         fallbackAudioGate.set(false)
         sendQueue.reset()
-        // Pause screen capture while keeping CGVirtualDisplay & selectedWindowID alive!
-        await screenCapturer.stopCapture()
-        guard connectOperationID == opID, activeSession != nil else { return }
-
+        audioCapturer.stopCapture()
+        audioShareStatus = .off
         let totalSeconds = max(1, session.gracePeriodSeconds)
         state = .reconnectingGrace(session: session, remainingSeconds: totalSeconds)
+        // Pause screen capture while keeping CGVirtualDisplay & selectedWindowID alive!
+        await screenCapturer.stopCapture()
+        guard connectOperationID == opID, captureGeneration == pausedGeneration, activeSession != nil else { return }
 
         graceTask = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -1741,7 +1833,6 @@ public final class CastController {
                         }
                     }
 
-                    self.sessionClock.reset()
                     self.sendQueue.reset()
                     try await self.startCaptureForTarget(
                         target: target,
@@ -1761,13 +1852,12 @@ public final class CastController {
                         return
                     }
 
-                    if self.audioToTVEnabled,
-                       let scope = self.activeAudioScope ?? self.resolvedAudioScope(for: session) {
-                        await self.configureAudioForActiveSession(
+                    if let scope = self.activeAudioScope ?? self.resolvedAudioScope(for: session) {
+                        await self.restoreAudioAfterHandshake(
                             mode: session.mode,
                             scope: scope,
                             appName: session.windowAppName,
-                            audioEnabled: true,
+                            advertised: nil,
                             opID: opID,
                             generation: generation
                         )
@@ -1885,7 +1975,7 @@ public final class CastController {
         let targetTransportOwner = expectedOpID ?? transportOwnerOpID
         let targetDisplayOwner = expectedDisplayOpID ?? virtualDisplayOwnerOpID
 
-        activeCaptureToken.set(nil)
+        setCaptureToken(nil)
         captureGeneration &+= 1
         activeSession = nil
         primaryAudioGate.set(false)

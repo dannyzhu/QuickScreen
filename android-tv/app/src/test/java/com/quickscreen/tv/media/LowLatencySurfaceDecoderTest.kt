@@ -7,11 +7,55 @@ import android.view.Surface
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.nio.ByteBuffer
 
 class LowLatencySurfaceDecoderTest {
+    @Test fun directCatchesUpToAudioButAlwaysShowsLastDesktopFrame() {
+        val codec = RecordingDecoderCodec(MediaFormat.MIMETYPE_VIDEO_AVC)
+        codec.ready.addAll(1..9)
+        val decoder = LowLatencySurfaceDecoder(surfaceValidator = { true }).apply {
+            decoderCodecFactoryForTest = { codec }
+            directAudioPositionMs = { 870L }
+        }
+        try {
+            decoder.configureAndStart(Surface(SurfaceTexture(0)), codec.mimeType, 1920, 1080)
+            val deadline = System.nanoTime() + 1_000_000_000L
+            while (codec.outputs.size < 9 && System.nanoTime() < deadline) Thread.sleep(5)
+            assertEquals(listOf(1, 9), codec.outputs.filter { it.second }.map { it.first })
+            assertEquals(450L, decoder.lastRenderedVideoPtsMs)
+            assertEquals(420L, decoder.directAudioAheadMs())
+            assertNull(decoder.directAudioAheadMs(System.nanoTime() + 600_000_000L))
+            decoder.clearCachedCsd()
+            assertNull(decoder.directAudioAheadMs())
+        } finally {
+            decoder.release(clearCsd = true)
+        }
+    }
+
+    @Test fun earlyDirectVideoUsesBoundedSurfaceSchedulingAndUnrelatedClocksDoNotDelay() {
+        val codec = RecordingDecoderCodec(MediaFormat.MIMETYPE_VIDEO_AVC)
+        codec.ready.addAll(listOf(1, 2, 3, 50))
+        val decoder = LowLatencySurfaceDecoder(surfaceValidator = { true }).apply {
+            decoderCodecFactoryForTest = { codec }
+            directAudioPositionMs = { 85L }
+        }
+        try {
+            decoder.configureAndStart(Surface(SurfaceTexture(0)), codec.mimeType, 1920, 1080)
+            val deadline = System.nanoTime() + 1_000_000_000L
+            while (codec.outputs.size < 4 && System.nanoTime() < deadline) Thread.sleep(5)
+            assertEquals(listOf(1, 2, 3, 50), codec.outputs.filter { it.second }.map { it.first })
+            assertTrue(codec.scheduledMs.getValue(2) in 10..15)
+            assertTrue(codec.scheduledMs.getValue(3) in 35..40)
+            assertTrue(codec.scheduledMs.getValue(50) <= 0)
+            assertNull(decoder.directAudioAheadMs())
+        } finally {
+            decoder.release(clearCsd = true)
+        }
+    }
+
     @Test fun rendersFirstAndMostRecentWhenDecodedFramesBackUp() {
         val codec = RecordingDecoderCodec(MediaFormat.MIMETYPE_VIDEO_AVC)
         codec.ready.addAll(listOf(1, 2, 3, 4))
@@ -85,6 +129,7 @@ class LowLatencySurfaceDecoderTest {
     ) : DecoderCodec {
         val ready = java.util.concurrent.ConcurrentLinkedQueue<Int>()
         val outputs = java.util.concurrent.CopyOnWriteArrayList<Pair<Int, Boolean>>()
+        val scheduledMs = java.util.concurrent.ConcurrentHashMap<Int, Long>()
         val queued = mutableListOf<QueuedFrame>()
         val configureEnhancedFlags = mutableListOf<Boolean>()
         val configuredFormats = mutableListOf<MediaFormat>()
@@ -138,6 +183,10 @@ class LowLatencySurfaceDecoderTest {
         }
 
         override fun releaseOutputBuffer(index: Int, render: Boolean) { outputs.add(index to render) }
+        override fun releaseOutputBufferAtTime(index: Int, renderTimestampNs: Long) {
+            scheduledMs[index] = (renderTimestampNs - System.nanoTime()) / 1_000_000L
+            releaseOutputBuffer(index, true)
+        }
         override val outputFormat: MediaFormat = MediaFormat()
     }
 

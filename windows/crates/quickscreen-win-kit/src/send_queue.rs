@@ -48,20 +48,39 @@ enum QueueItem {
     Audio(EncodedAudioPacket, Option<ActiveCaptureToken>),
 }
 
-struct QueueInner {
+#[derive(Clone, Copy)]
+enum Lane {
+    Video,
+    Audio,
+}
+
+#[derive(Default)]
+struct Drain {
     generation: u64,
+    task: Option<JoinHandle<()>>,
+}
+
+impl Drain {
+    fn cancel(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+struct QueueInner {
     video_queue: VecDeque<(EncodedVideoFrame, Option<ActiveCaptureToken>)>,
     audio_queue: VecDeque<(EncodedAudioPacket, Option<ActiveCaptureToken>)>,
-    is_draining: bool,
-    drain_task: Option<JoinHandle<()>>,
+    video: Drain,
+    audio: Drain,
     dropped_video_frames: u64,
     dropped_audio_packets: u64,
     is_closed: bool,
     awaiting_idr: Option<std::time::Instant>,
 }
 
-/// Bounded, strictly-ordered media send queue preventing unbounded task spawning
-/// under network backpressure.
+/// Each bounded FIFO has one writer. A blocked video write never holds up audio.
 ///
 /// Default capacities:
 /// - Video: up to 8 frames. Overflow invalidates the dependent frames until a new IDR.
@@ -92,11 +111,10 @@ impl MediaSendQueue {
             on_video_frame_dropped,
             rt_handle: Mutex::new(TokioHandle::try_current().ok()),
             inner: Mutex::new(QueueInner {
-                generation: 0,
                 video_queue: VecDeque::with_capacity(max_video_frames.max(1)),
                 audio_queue: VecDeque::with_capacity(max_audio_packets.max(1)),
-                is_draining: false,
-                drain_task: None,
+                video: Drain::default(),
+                audio: Drain::default(),
                 dropped_video_frames: 0,
                 dropped_audio_packets: 0,
                 is_closed: false,
@@ -147,7 +165,6 @@ impl MediaSendQueue {
         }
 
         let mut did_drop = false;
-        let mut start_gen = None;
 
         {
             let mut guard = self.inner.lock().unwrap();
@@ -186,17 +203,11 @@ impl MediaSendQueue {
             }
             frame.timing.queue_drops = guard.dropped_video_frames;
             guard.video_queue.push_back((frame, token));
-            if !guard.is_draining {
-                guard.is_draining = true;
-                start_gen = Some(guard.generation);
-            }
+            self.start_drain(&mut guard.video, Lane::Video);
         }
 
         if did_drop {
             (self.on_video_frame_dropped)();
-        }
-        if let Some(gen) = start_gen {
-            self.start_drain_loop(gen);
         }
     }
 
@@ -211,7 +222,6 @@ impl MediaSendQueue {
             }
         }
 
-        let mut start_gen = None;
         {
             let mut guard = self.inner.lock().unwrap();
             if guard.is_closed {
@@ -222,93 +232,74 @@ impl MediaSendQueue {
                 guard.dropped_audio_packets += 1;
             }
             guard.audio_queue.push_back((packet, token));
-            if !guard.is_draining {
-                guard.is_draining = true;
-                start_gen = Some(guard.generation);
-            }
+            self.start_drain(&mut guard.audio, Lane::Audio);
         }
 
-        if let Some(gen) = start_gen {
-            self.start_drain_loop(gen);
-        }
     }
 
     pub fn clear_pending_audio(&self) {
-        self.inner.lock().unwrap().audio_queue.clear();
+        let mut guard = self.inner.lock().unwrap();
+        guard.audio_queue.clear();
+        guard.audio.cancel();
     }
 
     pub fn reset(&self, reset_stats: bool) {
         self.refresh_runtime_handle_if_present();
-        let prev_task = {
-            let mut guard = self.inner.lock().unwrap();
-            guard.generation = guard.generation.wrapping_add(1);
-            guard.video_queue.clear();
-            guard.awaiting_idr = None;
-            guard.audio_queue.clear();
-            guard.is_draining = false;
-            guard.is_closed = false;
-            if reset_stats {
-                guard.dropped_video_frames = 0;
-                guard.dropped_audio_packets = 0;
-            }
-            guard.drain_task.take()
-        };
-        if let Some(task) = prev_task {
-            task.abort();
-        }
+        self.stop_drains(false, reset_stats);
     }
 
     pub fn close(&self) {
-        let prev_task = {
-            let mut guard = self.inner.lock().unwrap();
-            guard.generation = guard.generation.wrapping_add(1);
-            guard.is_closed = true;
-            guard.video_queue.clear();
-            guard.awaiting_idr = None;
-            guard.audio_queue.clear();
-            guard.is_draining = false;
-            guard.drain_task.take()
-        };
-        if let Some(task) = prev_task {
-            task.abort();
+        self.stop_drains(true, false);
+    }
+
+    fn stop_drains(&self, closed: bool, reset_stats: bool) {
+        let mut guard = self.inner.lock().unwrap();
+        guard.is_closed = closed;
+        guard.video.cancel();
+        guard.audio.cancel();
+        guard.video_queue.clear();
+        guard.audio_queue.clear();
+        guard.awaiting_idr = None;
+        if reset_stats {
+            guard.dropped_video_frames = 0;
+            guard.dropped_audio_packets = 0;
         }
     }
 
-    fn start_drain_loop(self: &Arc<Self>, expected_gen: u64) {
-        let rt_handle = TokioHandle::try_current()
-            .ok()
-            .or_else(|| self.rt_handle.lock().unwrap().clone());
-        let Some(rt_handle) = rt_handle else {
-            let mut guard = self.inner.lock().unwrap();
-            if guard.generation == expected_gen {
-                guard.is_draining = false;
-            }
+    // Install the handle while the enqueue lock is still held, so an old
+    // task cannot overwrite a newer writer after draining a single item.
+    fn start_drain(self: &Arc<Self>, drain: &mut Drain, lane: Lane) {
+        if drain.task.is_some() {
             return;
-        };
-
+        }
+        let Some(runtime) = TokioHandle::try_current()
+            .ok()
+            .or_else(|| self.rt_handle.lock().unwrap().clone())
+        else { return; };
+        let generation = drain.generation;
         let queue = Arc::clone(self);
-        let handle = rt_handle.spawn(async move {
+        drain.task = Some(runtime.spawn(async move {
             loop {
-                let next_item = {
+                let item = {
                     let mut guard = queue.inner.lock().unwrap();
-                    if guard.generation != expected_gen || guard.is_closed {
-                        guard.is_draining = false;
-                        guard.drain_task = None;
-                        return;
+                    if guard.is_closed { return; }
+                    match lane {
+                        Lane::Video if guard.video.generation == generation => {
+                            let Some((frame, token)) = guard.video_queue.pop_front() else {
+                                guard.video.task = None;
+                                return;
+                            };
+                            QueueItem::Video(frame, token)
+                        }
+                        Lane::Audio if guard.audio.generation == generation => {
+                            let Some((packet, token)) = guard.audio_queue.pop_front() else {
+                                guard.audio.task = None;
+                                return;
+                            };
+                            QueueItem::Audio(packet, token)
+                        }
+                        _ => return,
                     }
-                    if let Some((pkt, tok)) = guard.audio_queue.pop_front() {
-                        Some(QueueItem::Audio(pkt, tok))
-                    } else if let Some((frame, tok)) = guard.video_queue.pop_front() {
-                        Some(QueueItem::Video(frame, tok))
-                    } else {
-                        guard.is_draining = false;
-                        guard.drain_task = None;
-                        None
-                    }
-                };
-
-                let Some(item) = next_item else {
-                    return;
                 };
 
                 match item {
@@ -330,14 +321,7 @@ impl MediaSendQueue {
                     }
                 }
             }
-        });
-
-        let mut guard = self.inner.lock().unwrap();
-        if guard.generation == expected_gen && guard.is_draining && !guard.is_closed {
-            guard.drain_task = Some(handle);
-        } else {
-            handle.abort();
-        }
+        }));
     }
 }
 

@@ -48,7 +48,7 @@ object ConfigBounds {
 
     const val QR_SIZE_DP_MIN = 24
     const val QR_SIZE_DP_MAX = 180
-    const val QR_SIZE_DP_DEFAULT = 84
+    const val QR_SIZE_DP_DEFAULT = 30
 
     val VALID_LAYOUTS = setOf("split", "immersive", "guide")
     val VALID_CARD_THEMES = setOf("dark", "light", "auto")
@@ -88,7 +88,7 @@ data class RoomConfig(
 
 @Serializable
 data class DisplayConfig(
-    @SerialName("layout") val layout: String = "split",
+    @SerialName("layout") val layout: String = "immersive",
     @SerialName("card_theme") val cardTheme: String = "dark",
     @SerialName("info_align") val infoAlign: String = "left",
     @SerialName("clock_24h") val clock24h: Boolean = true,
@@ -110,7 +110,7 @@ data class DisplayConfig(
     @SerialName("qr_show_text") val qrShowText: Boolean = true,
 ) {
     fun clamped(): DisplayConfig = copy(
-        layout = if (layout in ConfigBounds.VALID_LAYOUTS) layout else "split",
+        layout = if (layout in ConfigBounds.VALID_LAYOUTS) layout else "immersive",
         cardTheme = if (cardTheme in ConfigBounds.VALID_CARD_THEMES) cardTheme else "dark",
         infoAlign = if (infoAlign in ConfigBounds.VALID_INFO_ALIGNS) infoAlign else "left",
         timeFontSizeSp = timeFontSizeSp.coerceIn(ConfigBounds.TIME_FONT_MIN, ConfigBounds.TIME_FONT_MAX),
@@ -150,13 +150,7 @@ data class WallpapersConfig(
     @SerialName("dynamic_motion") val dynamicMotion: Boolean = true,
     @SerialName("hdr_enabled") val hdrEnabled: Boolean = true,
     @SerialName("uhd_decode") val uhdDecode: Boolean = true,
-    @SerialName("items") val items: List<WallpaperItem> = listOf(
-        WallpaperItem(
-            id = "wp-default-1",
-            file = "builtin://aurora-grid",
-            label = "默认几何背景",
-        ),
-    ),
+    @SerialName("items") val items: List<WallpaperItem> = emptyList(),
 ) {
     fun clamped(): WallpapersConfig = copy(
         fitMode = if (fitMode in ConfigBounds.VALID_FIT_MODES) fitMode else "cover",

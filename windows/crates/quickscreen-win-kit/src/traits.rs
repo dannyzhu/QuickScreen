@@ -50,6 +50,21 @@ pub struct VideoCaptureConfig {
     pub bitrate_kbps: u32,
 }
 
+/// Effective encoder target. This is independent of measured network traffic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DirectVideoProfile {
+    pub tier: StreamQualityTier,
+    pub bitrate_mode: &'static str,
+    pub target_kbps: u32,
+    pub fps: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct VideoRateReadback {
+    pub bitrate_mode: Option<&'static str>,
+    pub target_kbps: Option<u32>,
+}
+
 pub enum CaptureTarget {
     Display {
         id: u32,
@@ -162,6 +177,7 @@ pub trait VirtualDisplayBackend: Send + Sync {
 
 #[async_trait]
 pub trait ScreenCaptureBackend: Send + Sync {
+    fn video_rate_readback(&self) -> Option<VideoRateReadback> { None }
     /// Permit the software encoder to lower the stream size under sustained load.
     fn set_fixed_fps(&self, _fps: u32) {}
     fn set_auto_reduce_resolution(&self, _enabled: bool) {}
@@ -340,6 +356,8 @@ pub trait CastTransport: Send + Sync {
     ) -> Result<(), TransportError>;
 
     async fn send_set_audio(&self, enabled: bool) -> Result<(), TransportError>;
+    async fn set_audio_quality(&self, session_id: &str, hz: u32);
+    async fn send_video_profile(&self, _session_id: &str, _profile: DirectVideoProfile) {}
     async fn send_video_frame(&self, frame: &EncodedVideoFrame);
     async fn send_audio_packet(&self, packet: &EncodedAudioPacket);
     async fn disconnect(&self, reason: DisconnectReason);

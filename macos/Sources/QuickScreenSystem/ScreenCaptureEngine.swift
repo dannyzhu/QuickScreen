@@ -81,6 +81,11 @@ public final class ScreenCaptureEngine: NSObject, ScreenCapturing, SCStreamOutpu
         sessionClock.ptsMilliseconds()
     }
 
+    func capturePTS(_ time: CMTime, audioFrames: UInt32 = 0) -> UInt32 {
+        let nanos = time.isNumeric ? time.convertScale(1_000_000_000, method: .default).value : -1
+        return sessionClock.capturePTS(hostNanoseconds: UInt64(exactly: nanos), audioFrames: audioFrames)
+    }
+
     public static func resolveTargetDisplay<Display>(
         displayID: UInt32,
         pollInterval: Duration = .milliseconds(50),
@@ -389,7 +394,7 @@ public final class ScreenCaptureEngine: NSObject, ScreenCapturing, SCStreamOutpu
                 return encoder
             }
             guard let activeEncoder else { return }
-            let ptsMs = sessionClock.ptsMilliseconds()
+            let ptsMs = capturePTS(sampleBuffer.presentationTimeStamp)
             activeEncoder.submit(pixelBuffer: pixelBuffer, ptsMs: ptsMs, captureStartNs: captureStart)
 
         case .audio:
@@ -399,7 +404,7 @@ public final class ScreenCaptureEngine: NSObject, ScreenCapturing, SCStreamOutpu
             }
             guard let handler else { return }
             guard let pcmData = Self.extractInt16StereoPCM(from: sampleBuffer), !pcmData.isEmpty else { return }
-            let ptsMs = sessionClock.ptsMilliseconds()
+            let ptsMs = capturePTS(sampleBuffer.presentationTimeStamp, audioFrames: UInt32(pcmData.count / 4))
             handler(EncodedAudioPacket(ptsMs: ptsMs, sampleRate: 48_000, channels: 2, payload: pcmData))
 
         default:

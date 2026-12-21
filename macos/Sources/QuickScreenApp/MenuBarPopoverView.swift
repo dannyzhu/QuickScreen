@@ -1,5 +1,6 @@
 import AppKit
 import QuickScreenKit
+import QuickScreenSystem
 import SwiftUI
 
 struct MenuBarPopoverView: View {
@@ -43,7 +44,7 @@ struct MenuBarPopoverView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        MenuBarSections {
             headerSection
 
             if let pendingCert = castController.pendingCertVerification {
@@ -59,7 +60,11 @@ struct MenuBarPopoverView: View {
                 switchConfirmationBanner(target: switchTarget)
             }
 
-            Divider()
+            ReceiverQuickPanel(receiver: container.receiver) {
+                container.showReceiver = true
+                openWindow(id: "main")
+                container.openMainWindow()
+            }
 
             deviceQuickList
 
@@ -74,11 +79,8 @@ struct MenuBarPopoverView: View {
             }
 
             Divider()
-
             footerActions
         }
-        .padding(14)
-        .frame(width: 330)
         .onAppear {
             castController.clampPresets(for: effectiveCapabilityDevice)
         }
@@ -611,6 +613,10 @@ struct MenuBarPopoverView: View {
             ))
             .font(.caption)
 
+            if castController.audioToTVEnabled {
+                DirectAudioQualityPicker(controller: castController)
+            }
+
             Text(menuBarAudioStatusText)
                 .font(.caption2)
                 .foregroundStyle(menuBarAudioStatusColor)
@@ -821,11 +827,6 @@ struct MenuBarPopoverView: View {
             .font(.caption)
             .foregroundStyle(showInlineQuickConnect ? Color.accentColor : Color.primary)
 
-            Button(container.receiver.enabled ? "接收中" : "接收") {
-                container.showReceiver = true
-                openWindow(id: "main")
-                container.openMainWindow()
-            }.font(.caption)
             Button("打开主窗口") {
                 container.showReceiver = false
                 openWindow(id: "main")
@@ -846,5 +847,141 @@ struct MenuBarPopoverView: View {
             .foregroundStyle(.secondary)
         }
         .buttonStyle(.borderless)
+    }
+}
+
+struct MenuBarSections<Content: View>: View {
+    @ViewBuilder var content: Content
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) { content }
+            .padding(14)
+            .frame(width: 330)
+            // MenuBarExtra can propose the previous window height when controls expand.
+            .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+struct ReceiverQuickPanel: View {
+    @Bindable var receiver: DesktopReceiver
+    let openSettings: () -> Void
+    @State private var expanded = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var statusText: String {
+        receiver.requested ? receiver.session.status : "已关闭"
+    }
+
+    var body: some View {
+        VStack(spacing: 10) {
+            HStack(spacing: 10) {
+                Button {
+                    expanded.toggle()
+                } label: {
+                    HStack(spacing: 7) {
+                        Image(systemName: "display.and.arrow.down")
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(Color.accentColor)
+                        Text("接收投屏").font(.subheadline.weight(.semibold))
+                        Image(systemName: "chevron.right")
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundStyle(.secondary)
+                            .rotationEffect(.degrees(expanded ? 90 : 0))
+                            .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: expanded)
+                        Spacer(minLength: 4)
+                        if receiver.requested {
+                            Circle().fill(receiver.enabled ? Color.green : .orange)
+                                .frame(width: 6, height: 6)
+                        }
+                        Text(statusText)
+                            .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                    .frame(minHeight: 24)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("接收投屏")
+                .accessibilityValue(statusText + (expanded ? "，已展开" : "，已收起"))
+                .help(statusText + (expanded ? " · 收起接收选项" : " · 展开接收选项"))
+
+                Toggle("允许接收投屏", isOn: $receiver.requested)
+                    .labelsHidden().toggleStyle(.switch).controlSize(.small)
+                    .help("允许接收投屏")
+            }
+            if let error = receiver.errorMessage ?? (receiver.session.service.configurationInvalid ? receiver.status : nil) {
+                Label(error, systemImage: "exclamationmark.triangle")
+                    .font(.caption).foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if expanded {
+                HStack(spacing: 3) {
+                    modeButton(.window, "窗口", "macwindow")
+                    modeButton(.fullscreen, "全屏", "arrow.up.left.and.arrow.down.right")
+                    modeButton(.pip, "画中画", "pip")
+                }
+                .padding(3)
+                .background(.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 9))
+                .accessibilityElement(children: .contain)
+                .accessibilityLabel("窗口显示方式")
+                .disabled(receiver.session.service.configurationInvalid)
+                HStack {
+                    Toggle("显示待机画面", isOn: $receiver.showStandby)
+                    Spacer()
+                    Toggle("始终置顶", isOn: $receiver.alwaysOnTop)
+                }
+                .font(.subheadline)
+                .toggleStyle(.checkbox)
+                .disabled(receiver.session.service.configurationInvalid)
+                Divider()
+                HStack {
+                    Button(action: openSettings) {
+                        Label("接收设置", systemImage: "gearshape")
+                    }
+                    Spacer()
+                    if receiver.session.standbyHidden && receiver.showStandby {
+                        Button("重开待机画面") { receiver.session.showStandby() }
+                    } else if let window = receiver.session.display.window {
+                        Button {
+                            NSApp.activate(ignoringOtherApps: true)
+                            window.makeKeyAndOrderFront(nil)
+                        } label: {
+                            Label("前往接收画面", systemImage: "arrow.up.right.square")
+                        }
+                    }
+                }
+                .font(.subheadline)
+                .buttonStyle(.borderless)
+                .foregroundStyle(Color.accentColor)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
+        .background(Color.accentColor.opacity(expanded ? 0.08 : 0.055),
+                    in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.accentColor.opacity(expanded ? 0.20 : 0.11))
+                .allowsHitTesting(false)
+        }
+    }
+
+    private func modeButton(_ mode: MacReceiver.DisplayMode, _ name: String, _ symbol: String) -> some View {
+        let selected = receiver.preferredDisplayMode == mode
+        return Button {
+            receiver.preferredDisplayMode = mode
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: symbol)
+                Text(name)
+            }
+            .font(.subheadline.weight(selected ? .semibold : .regular))
+            .foregroundStyle(selected ? Color.white : .primary)
+            .frame(maxWidth: .infinity, minHeight: 26)
+            .background(selected ? Color.accentColor : .clear, in: RoundedRectangle(cornerRadius: 7))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(name)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }

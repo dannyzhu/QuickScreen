@@ -11,11 +11,11 @@ use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
 use crate::cert_store::{CertTrustVerificationResult, TrustedDeviceCertStore};
-use crate::models::{CastMode, DiscoveredDevice, VideoCodec};
+use crate::models::{CastMode, DiscoveredDevice, StreamQualityTier, VideoCodec};
 use crate::traits::{
     CastHandshakeRequest, CastTransport, DisconnectReason, EncodedAudioPacket, EncodedVideoFrame,
     HandshakeOutcome, SessionResumeOk, SessionWelcome, TransportError, TransportEvent,
-    TransportEventCallback,
+    DirectVideoProfile, TransportEventCallback,
 };
 
 struct PendingPinContext {
@@ -487,6 +487,30 @@ impl CastTransport for CoreSenderTransport {
             .set_audio(enabled)
             .await
             .map_err(|_| TransportError::ConnectionLost)
+    }
+
+    async fn set_audio_quality(&self, session_id: &str, hz: u32) {
+        let client = self.state.lock().await.active.as_ref()
+            .filter(|c| c.client.welcome().session_id == session_id)
+            .map(|c| Arc::clone(&c.client));
+        if let Some(client) = client {
+            client.set_audio_quality(hz).await;
+        }
+    }
+
+    async fn send_video_profile(&self, session_id: &str, profile: DirectVideoProfile) {
+        let client = self.state.lock().await.active.as_ref()
+            .filter(|c| c.client.welcome().session_id == session_id)
+            .map(|c| Arc::clone(&c.client));
+        if let Some(client) = client {
+            let quality = match profile.tier {
+                StreamQualityTier::Smooth => "smooth",
+                StreamQualityTier::High => "hd",
+                StreamQualityTier::Ultra => "original",
+            };
+            // Optional control message. Old receivers do not negotiate it.
+            let _ = client.set_video_profile(quality, profile.bitrate_mode, profile.target_kbps, profile.fps).await;
+        }
     }
 
     async fn send_video_frame(&self, frame: &EncodedVideoFrame) {

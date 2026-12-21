@@ -67,6 +67,8 @@ val releaseKeystorePath = System.getenv("QUICKSCREEN_KEYSTORE")?.takeIf { it.isN
 
 android {
     namespace = "com.quickscreen.tv"
+    // Keep the original photos identical across both receivers.
+    sourceSets.getByName("main").assets.srcDir(File(repoRootDir, "macos/Sources/QuickScreenSystem/StandbyAssets"))
     compileSdk = 35
     ndkVersion = "27.2.12479018"
 

@@ -68,6 +68,7 @@ type Engine interface {
 	UpdateWindowResolutionPreset(ctx context.Context, preset string) (string, error)
 	UpdateQualityTier(tier string) (string, error)
 	SetAudioToTv(ctx context.Context, enabled bool) (string, error)
+	SetAudioQuality(ctx context.Context, hz uint32) (string, error)
 	SetDualAudio(enabled bool) (string, error)
 
 	RefreshDisplays() (string, error)

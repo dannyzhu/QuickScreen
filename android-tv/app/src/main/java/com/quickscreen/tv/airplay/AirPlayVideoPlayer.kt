@@ -67,6 +67,8 @@ import androidx.media3.exoplayer.mediacodec.MediaCodecInfo
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MediaSource
+import androidx.media3.exoplayer.source.LoadEventInfo
+import androidx.media3.exoplayer.source.MediaLoadData
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter
 import androidx.media3.exoplayer.video.MediaCodecVideoRenderer
@@ -154,6 +156,46 @@ data class VideoPlaybackStateReport(
     val speed: Float = 1f,
 )
 
+// AirPlay's playlist may use an HTTP relay even when media segments come from HTTPS.
+// Keep only whitelisted protocol labels, never a URL, host, query or control port.
+@OptIn(UnstableApi::class)
+internal class PlaybackTransport : AnalyticsListener {
+    private var requested: String? = null
+    private var received: String? = null
+
+    override fun onLoadStarted(
+        eventTime: AnalyticsListener.EventTime, loadEventInfo: LoadEventInfo, mediaLoadData: MediaLoadData,
+    ) = record(mediaLoadData.dataType, mediaLoadData.trackType, loadEventInfo.uri.scheme, completed = false)
+
+    override fun onLoadCompleted(
+        eventTime: AnalyticsListener.EventTime, loadEventInfo: LoadEventInfo, mediaLoadData: MediaLoadData,
+    ) = record(mediaLoadData.dataType, mediaLoadData.trackType, loadEventInfo.uri.scheme, completed = true)
+
+    fun record(dataType: Int, trackType: Int, scheme: String?, completed: Boolean) {
+        if (dataType != C.DATA_TYPE_MEDIA || trackType == C.TRACK_TYPE_TEXT) return
+        val protocol = when (scheme?.lowercase(Locale.US)) {
+            "http" -> "HTTP"
+            "https" -> "HTTPS"
+            else -> return
+        }
+        if (completed) received = protocol else requested = protocol
+    }
+
+    fun reset() {
+        requested = null
+        received = null
+    }
+
+    fun label(mime: String?): String {
+        val source = when (mime) {
+            MimeTypes.APPLICATION_M3U8 -> "HLS · "
+            MimeTypes.APPLICATION_MPD -> "DASH · "
+            else -> ""
+        }
+        return source + (received?.let { "媒体响应 $it" } ?: requested?.let { "媒体请求 $it" } ?: "媒体协议未知")
+    }
+}
+
 data class ExoVideoDiagnostics(
     val decoderName: String? = null,
     val isHardware: Boolean = true,
@@ -161,6 +203,7 @@ data class ExoVideoDiagnostics(
     val width: Int = 0,
     val height: Int = 0,
     val availableVideo: String = "",
+    val mediaProtocol: String = "媒体协议未知",
     val trackBitrateBps: Int = 0,
     val estimatedBandwidthBps: Long = 0L,
     val outputFps: Double = 0.0,
@@ -607,6 +650,7 @@ fun AirPlayVideoPlayerScreen(
     val decoderState = remember(mediaUrl, startPositionMs, surfaceFallback, preferSoftwareVideoDecoder, failedVideoMimes) {
         DirectDecoderState()
     }
+    val transport = remember(decoderState, rgbOutput) { PlaybackTransport() }
     val nativeOutput = remember(decoderState, rgbOutput) { mutableStateOf(false) }
     val hdrOutput = remember(nativeOutput) {
         HdrOutput(onNative = if (rgbOutput) ({ nativeOutput.value = true }) else null)
@@ -664,6 +708,7 @@ fun AirPlayVideoPlayerScreen(
                 }
                 if (preferSoftwareVideoDecoder) trackParamsBuilder.setMaxVideoFrameRate(30)
                 trackSelectionParameters = trackParamsBuilder.build()
+                addAnalyticsListener(transport)
                 if (com.quickscreen.tv.BuildConfig.DEBUG) {
                     addAnalyticsListener(object : AnalyticsListener {
                         override fun onVideoInputFormatChanged(
@@ -982,6 +1027,7 @@ fun AirPlayVideoPlayerScreen(
                     )
                 ) {
                     is PlayerErrorOutcome.RetryWithMimeType -> {
+                        transport.reset()
                         currentMimeType = outcome.mimeType
                         triedMimeTypes = triedMimeTypes + outcome.mimeType
                         Log.i(
@@ -1095,6 +1141,7 @@ fun AirPlayVideoPlayerScreen(
                         decoderName = decoder?.name,
                         isHardware = decoder?.hardwareAccelerated ?: !preferSoftwareVideoDecoder,
                         availableVideo = availableVideo,
+                        mediaProtocol = transport.label(currentMimeType),
                         videoCodec = codecLabel,
                         width = fmt?.width?.takeIf { it > 0 } ?: player.videoSize.width,
                         height = fmt?.height?.takeIf { it > 0 } ?: player.videoSize.height,

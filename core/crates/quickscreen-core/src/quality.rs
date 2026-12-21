@@ -32,6 +32,7 @@ type Result<T> = std::result::Result<T, SessionError>;
 pub(crate) struct Gate(Mutex<State>);
 #[derive(Default)]
 struct State {
+    decoder_attached: bool,
     enabled: bool,
     identity: String,
     run: Option<Run>,
@@ -79,6 +80,10 @@ impl Lease {
     }
 }
 impl Gate {
+    pub(crate) fn attach_decoder(&self) {
+        self.0.lock().unwrap().decoder_attached = true;
+    }
+
     pub(crate) fn set_identity(&self, id: &str) {
         let mut s = self.0.lock().unwrap();
         if s.identity != id {
@@ -203,7 +208,7 @@ pub(crate) async fn serve<F: Future<Output = Option<Lease>>>(
                 available,
                 busy,
                 nonce: pin.map(|_| generate_nonce()),
-                decoder: cfg!(any(target_os = "android", test)),
+                decoder: s.decoder_attached || cfg!(any(target_os = "android", test)),
             }
         };
         send(io, &info).await?;

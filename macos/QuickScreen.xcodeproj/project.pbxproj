@@ -9,46 +9,74 @@
 /* Begin PBXBuildFile section */
 		00A4EB7EB4CAB309F83BC78F /* QualityBridgeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0D05180303007F803C05FC82 /* QualityBridgeTests.swift */; };
 		025894329C699284CBA38340 /* QuickScreenApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = B36E164ECE86F460C35922F3 /* QuickScreenApp.swift */; };
+		04EFC58D8AB9F7C44FCE68CA /* coast.jpg in Resources */ = {isa = PBXBuildFile; fileRef = 9B97C2EE1C0A911221A1ECA0 /* coast.jpg */; };
+		055D1806237B6BC79A2BE862 /* ReceiverPageTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A78F98F8CD455816432757DD /* ReceiverPageTests.swift */; };
 		07C846DD2E71A6E549E9A9A7 /* ScreenCaptureKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 7C21AFCF4437FC65341B9057 /* ScreenCaptureKit.framework */; };
+		08AC4CC52D431A052BA94EE3 /* ReceiverDiagnosticDecoder.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6C583616B26550052A26A20A /* ReceiverDiagnosticDecoder.swift */; };
+		09C7A0B435F01648274038A0 /* ReceiverPlaybackMenu.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA4EAB310451F4E9917B22B8 /* ReceiverPlaybackMenu.swift */; };
+		0A1BA5E90A6885F225DC26A2 /* MacDLNA.swift in Sources */ = {isa = PBXBuildFile; fileRef = F46678A3CD360E8A9333A521 /* MacDLNA.swift */; };
+		0EF182718155F36BFC53C6E9 /* dunes.jpg in Resources */ = {isa = PBXBuildFile; fileRef = F3FACE75A80D796ED9BE101A /* dunes.jpg */; };
 		0F6E101D51DB72BAC72243F9 /* VideoToolbox.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 104F4FBDD8CEE736DDF1E3DD /* VideoToolbox.framework */; };
 		135497812C9914D7041518D5 /* QuickScreenSystem.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 69A1E8E37C6DDEF5F49E027B /* QuickScreenSystem.framework */; };
 		17F29A216BACB3AB1C4EAAF3 /* Network.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 806E71DB89A1EA9FB11C781D /* Network.framework */; };
 		192F29030F889F8367F674EA /* ConnectIntentCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 06628A1A8E8191F400C3353B /* ConnectIntentCoordinator.swift */; };
 		1B06F4C323463D51496CF3FC /* WindowPickerSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 326D71E6C21E990CE54A2D4A /* WindowPickerSheet.swift */; };
 		1B6BB762A02943E0B0378379 /* QuickConnectResolver.swift in Sources */ = {isa = PBXBuildFile; fileRef = EF79E6F443EBA48082284636 /* QuickConnectResolver.swift */; };
+		1B965C1BCC41E733EDA44D6E /* MacReceiverRemoteTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4665035F3D4E11E2788CC701 /* MacReceiverRemoteTests.swift */; };
+		1D9493E3A735CF2E82BF1D9E /* ReceiverStreamMetrics.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8F8E9F6D6E7C2FAE6534B365 /* ReceiverStreamMetrics.swift */; };
 		1D9A8CCE1370C068597B31ED /* DesktopReceiver.swift in Sources */ = {isa = PBXBuildFile; fileRef = 93A38376F2DB6FD166E5D222 /* DesktopReceiver.swift */; };
+		1E78B26D108FA7E07DC774CD /* alpine.jpg in Resources */ = {isa = PBXBuildFile; fileRef = A505FAE3999B33342FBDCF55 /* alpine.jpg */; };
 		1F589C7DCCAF54B511B377B4 /* CoreBridge.framework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = F6CE4BA51618F1DB4F4AF9CC /* CoreBridge.framework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
+		200602DE546511D73AC4B542 /* ReceiverPlayerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DB04DE32EFA475D3AA889DA8 /* ReceiverPlayerTests.swift */; };
 		215D7F4F59B91CA405A45761 /* ShareableWindowEnumerator.swift in Sources */ = {isa = PBXBuildFile; fileRef = E4B028B83B9DEDB6BE604883 /* ShareableWindowEnumerator.swift */; };
+		22BA1966EE4E3AA2A356362B /* MacReceiver.swift in Sources */ = {isa = PBXBuildFile; fileRef = CD8CC48303141AFC2E12438B /* MacReceiver.swift */; };
 		2428B51F31194F2305486736 /* SenderTools.swift in Sources */ = {isa = PBXBuildFile; fileRef = 739CCB5320A133EFB29AE01E /* SenderTools.swift */; };
 		2430D12C1374142A9E213355 /* QuickScreenSystem.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 69A1E8E37C6DDEF5F49E027B /* QuickScreenSystem.framework */; };
+		247FB67D4430D4A28299788E /* ReceiverDiagnosticDecoderTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F84B5E3D28F40DEFAF495807 /* ReceiverDiagnosticDecoderTests.swift */; };
+		249A138290729E14137C2213 /* MacDLNATests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8156EDC79BFABBA5BA671C13 /* MacDLNATests.swift */; };
 		24B84EC41A74A77F3C1BA4D5 /* Security.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 608D4FD94AF8D80B43135890 /* Security.framework */; };
 		2684D3AC4500D48056D9829E /* ScreenCaptureAndEncoderTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 426810A01AE52B59C5CD0420 /* ScreenCaptureAndEncoderTests.swift */; };
 		294F2A76735EA95D152C945A /* QuickScreenSystem.framework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = 69A1E8E37C6DDEF5F49E027B /* QuickScreenSystem.framework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 		29EAF86CA5ED948F1A144521 /* QuickScreenKit.framework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = F672A24B4EFADDF8BE23D9B0 /* QuickScreenKit.framework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 		2ABB8295D5A5703FE9A973C4 /* QuickScreenKit.framework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = F672A24B4EFADDF8BE23D9B0 /* QuickScreenKit.framework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
+		2ADA858244812EDF86CCF9FC /* ReceiverPlaybackMenuTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 98F438FC3544DAF18FFF841F /* ReceiverPlaybackMenuTests.swift */; };
+		2D4BD1EA32738562A55E8ACC /* AirPlaySessionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C2324B5B0971AA87311419AB /* AirPlaySessionTests.swift */; };
 		2D92CB1F05474C60B4BC197E /* SoftwareVideoPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = 86A638418C5221B183310809 /* SoftwareVideoPolicy.swift */; };
+		2E79A9825F8224363D837F76 /* DirectPlayback.swift in Sources */ = {isa = PBXBuildFile; fileRef = F11D1AF6EFD90376DB6448B8 /* DirectPlayback.swift */; };
 		2F8B747B0DC33C07E9658601 /* QualityBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = C6B1242644A103F39FAA183C /* QualityBridge.swift */; };
 		37B462CCE7F1D72A9D5AB706 /* QuickScreenSystem.framework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = 69A1E8E37C6DDEF5F49E027B /* QuickScreenSystem.framework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 		37D9661570EE33F223BB6C34 /* CastController.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1395602929175D392802833 /* CastController.swift */; };
+		3B18AE18E973CEC5790C5718 /* ReceiverSystemMetrics.swift in Sources */ = {isa = PBXBuildFile; fileRef = ECD9EEF5ED028C71894D8F8A /* ReceiverSystemMetrics.swift */; };
+		3CC9FDC6B6410A9810926C1C /* ReceiverLifecycleStressTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0D51FB087192DC10332BC3EA /* ReceiverLifecycleStressTests.swift */; };
+		3CDAE365D02E3B039B11E9DC /* MacReceiverTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C992D5BD2C643F523E3A499 /* MacReceiverTests.swift */; };
 		3D2F8CA7636B53EE86B7534F /* CoreBridge.framework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = F6CE4BA51618F1DB4F4AF9CC /* CoreBridge.framework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 		3DF7FE8329DA1D959D5A0793 /* CoreBridge.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = F6CE4BA51618F1DB4F4AF9CC /* CoreBridge.framework */; };
+		4374659E71B1EDF084785AB1 /* ReceiverSettingsPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = E4D2BA24AC180A3E181FD137 /* ReceiverSettingsPage.swift */; };
 		44EBB9E4A4000506751BCEC4 /* Module.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3C41AD188AF35321E991B03B /* Module.swift */; };
 		497A27FE3DE65F035EC6B52D /* QuickScreenKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = F672A24B4EFADDF8BE23D9B0 /* QuickScreenKit.framework */; };
 		4BB975DCFF19EC9B5A2488F2 /* QuickScreenSystem.framework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = 69A1E8E37C6DDEF5F49E027B /* QuickScreenSystem.framework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
+		4D9B5CE2C05064E2C038E036 /* MacAirPlay.swift in Sources */ = {isa = PBXBuildFile; fileRef = A41F4B9CDEE81E81AC64BD46 /* MacAirPlay.swift */; };
+		52A21543A018791BE4625565 /* MacReceivingSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = B34D8D233FE4F1DA33B9D4B1 /* MacReceivingSession.swift */; };
+		55B02FD4B787F32BB99290A4 /* MacReceiverRemote.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2CAF3DA88F7AF534151FA2D9 /* MacReceiverRemote.swift */; };
 		5D3BF22554D012EB72269451 /* VirtualDisplayManagerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 974F97A11792462113FD93F8 /* VirtualDisplayManagerTests.swift */; };
 		5F5FFDDBD69AF65F08F0073D /* CaptureEncoder.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3C1A333F36F201AC636F097C /* CaptureEncoder.swift */; };
+		619735449FA55C2897B511D9 /* MacDLNAIntegrationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C74956A21758CC65F8F342F6 /* MacDLNAIntegrationTests.swift */; };
 		61B1A7A6A914B8AA76FEE841 /* QuickScreenKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = F672A24B4EFADDF8BE23D9B0 /* QuickScreenKit.framework */; };
+		64CD00C43690F7717719A729 /* ReceiverSettingsStyle.swift in Sources */ = {isa = PBXBuildFile; fileRef = CB27B4FC5E7FCBBF99833AF7 /* ReceiverSettingsStyle.swift */; };
 		66B57684CD1EE236CB24958A /* QuickScreenIcon.icns in Resources */ = {isa = PBXBuildFile; fileRef = 857DB8FD6A7CC8F91CC37EE8 /* QuickScreenIcon.icns */; };
+		6788748043BA0CE234D50800 /* Opus.txt in Resources */ = {isa = PBXBuildFile; fileRef = 3F0EDD77C3E3DD26EBE4907C /* Opus.txt */; };
 		6D4496B95EDE40E6CA9C5D7D /* WireProtocolTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A85A6CCA34C6282AE18B1CDE /* WireProtocolTests.swift */; };
 		6E7F1D1C21A2B70511FF3BB4 /* SystemConfiguration.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 94708159C9214D5119DE73D5 /* SystemConfiguration.framework */; };
 		6F246D13E9A13498C7E335B4 /* MenuBarPopoverView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8B16A6E5783056891E83BF83 /* MenuBarPopoverView.swift */; };
 		728ADC8291A6697297F35060 /* ServiceProtocols.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7362E5A07A026BE0156BD81F /* ServiceProtocols.swift */; };
 		77CAEDD66EA66EC1D2FE2AF8 /* QuickScreenKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = F672A24B4EFADDF8BE23D9B0 /* QuickScreenKit.framework */; };
 		7A1591B06752BC339A1A273A /* SwiftCastTransport.swift in Sources */ = {isa = PBXBuildFile; fileRef = B38925B6CD1789A925F5A572 /* SwiftCastTransport.swift */; };
+		7B640DF7835DCFC6642CB8A5 /* ReceiverWindow.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3673D6EE043C17B968ECEB90 /* ReceiverWindow.swift */; };
 		7F1269E4835E7C2EE18C271F /* QuickScreenCoreFFI.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4C435D5573CF2E1D4034F18E /* QuickScreenCoreFFI.swift */; };
 		806D2FD71E3BA19D1F67D84A /* MediaSendQueue.swift in Sources */ = {isa = PBXBuildFile; fileRef = EAE25CAA4C90AAE9FE1F52A9 /* MediaSendQueue.swift */; };
 		81674053F27A79AECE9BA463 /* SenderToolsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BC077FDC575E77D64C407204 /* SenderToolsTests.swift */; };
 		8201FBAB766DFCBD26112BEF /* CoreVideo.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 7133BF9FFF1C31BF36061147 /* CoreVideo.framework */; };
+		82B737E65B7D15267779C822 /* ReceiverMedia.swift in Sources */ = {isa = PBXBuildFile; fileRef = DB66E544D62AAEA6334197E5 /* ReceiverMedia.swift */; };
 		83DA8B396D3D4C4862531FE2 /* VideoPolicyTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0784E39AC1941F3AA650EC72 /* VideoPolicyTests.swift */; };
 		84D796276C7418ACBE9ED504 /* CastControllerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CC175891BF7581722DD4EDC7 /* CastControllerTests.swift */; };
 		882A8A22C2F5710796F12D1F /* QuickScreenKit.framework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = F672A24B4EFADDF8BE23D9B0 /* QuickScreenKit.framework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
@@ -56,7 +84,10 @@
 		8D41482EC294E770A99E7870 /* DiagnosticHandoffTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1B5449FFA3FC152CF65CEF6D /* DiagnosticHandoffTests.swift */; };
 		8F0CC918512722F63ABFA5BB /* VideoToolboxEncoder.swift in Sources */ = {isa = PBXBuildFile; fileRef = 84F4A70D83EA8036248277F0 /* VideoToolboxEncoder.swift */; };
 		9041177C98DD1C586AAD8630 /* PhysicalDisplayEnumerator.swift in Sources */ = {isa = PBXBuildFile; fileRef = CCD6E5F31ACD11001704C620 /* PhysicalDisplayEnumerator.swift */; };
+		91F8A6FDF8463B8E377D1821 /* ReceiverMediaMetricsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 34A02A957782D61DCE6668F3 /* ReceiverMediaMetricsTests.swift */; };
 		921EBCF4485593AAA11FE1ED /* WireModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA6B63FFB7574FB93E71C174 /* WireModels.swift */; };
+		92E39683C1C5926BE12FF3A5 /* DirectPlaybackTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3BE29EA05F696382AF13513F /* DirectPlaybackTests.swift */; };
+		93C51A46A77BF2203AD5C4F9 /* ReceiverPlayer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 20EEAE523B3741D4E5877546 /* ReceiverPlayer.swift */; };
 		9453F3B4ABC54F37BF9DD237 /* DiscoveryAndFavoritesTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = D8E4E4919C618C95D9D971DF /* DiscoveryAndFavoritesTests.swift */; };
 		95631957C2C73FF6F90A9F90 /* Module.swift in Sources */ = {isa = PBXBuildFile; fileRef = B0983298EE71F77E6337B8E6 /* Module.swift */; };
 		974BF1C181F6C5A803BD33FB /* RustCoreFFIIntegrationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE5A561D25050B3541FBA94A /* RustCoreFFIIntegrationTests.swift */; };
@@ -65,12 +96,16 @@
 		9A8BBD16868D48305E71186C /* CoreGraphics.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 92FB7BFD97BA1E94CF17F84D /* CoreGraphics.framework */; };
 		9B9081C9A463BD325A23E1E8 /* SystemAudioTapEngineTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 37AA2AFC70DEDF00BFDDDD1D /* SystemAudioTapEngineTests.swift */; };
 		9C3B368B6B5C16A2F8BEE04C /* CryptoKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 7B6C5A7BEEA11FD399024EBD /* CryptoKit.framework */; };
+		9E013CE63572A7AD61DA1194 /* ReceiverWindowTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2F4052191E3E8EFD5DE066E2 /* ReceiverWindowTests.swift */; };
+		9F4BDD34B56F844F752B1C08 /* ReceiverHUD.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5DA7F57D9767366642AD780 /* ReceiverHUD.swift */; };
 		A4C3AE2DC1C99491F531ECE8 /* SwiftCastTransportTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C63D68B35A4270B298AC8856 /* SwiftCastTransportTests.swift */; };
 		A85E225248EFAB23930E2975 /* QuickScreenKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = F672A24B4EFADDF8BE23D9B0 /* QuickScreenKit.framework */; };
 		AB0849BCAEB709BEE945DE09 /* DesktopViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 375C3B4C039C9E3D16261C1A /* DesktopViews.swift */; };
 		AB5C297977C175147BB884BE /* SessionMediaClock.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7FEA8CBCBE1B4BF70DD7FAE8 /* SessionMediaClock.swift */; };
 		AE24B0383AA04652E31B541C /* CoreAudio.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 1B7C555CF646F8CE23A9D42D /* CoreAudio.framework */; };
 		B2FF77044BFC9E461CA2DC65 /* ShareableWindowEnumeratorTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B761D49C33448F18D3D453FF /* ShareableWindowEnumeratorTests.swift */; };
+		B4435626312C95DBD8FAB62E /* StandbyCanvas.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5CB18080BE5024BB0B59D1BE /* StandbyCanvas.swift */; };
+		B462EA170869C6687F146280 /* ReceiverSystemMetricsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6AD53C1D9494E94084FADFFE /* ReceiverSystemMetricsTests.swift */; };
 		B56176C88123133BA7D4AFAB /* AppContainer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 16A110C49A1E3CCD97F4DD6D /* AppContainer.swift */; };
 		B64B4AD81A6A0AAA6C8F0AD1 /* AudioToolbox.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 06090135B1344AFE8A97E223 /* AudioToolbox.framework */; };
 		B7D97D82DE13C32273D38E22 /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 702BE52AE4FA0C44BFFD6B11 /* AppDelegate.swift */; };
@@ -79,16 +114,24 @@
 		C2C0311EF543F4A4E728B514 /* DevicePreferences.swift in Sources */ = {isa = PBXBuildFile; fileRef = F0F538AD1DDA2D29CA772218 /* DevicePreferences.swift */; };
 		C67F4532D4E89E57849830DF /* ScreenCaptureEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 972BA0746B8B7E9AA54DAE70 /* ScreenCaptureEngine.swift */; };
 		C8671F134D6D71C6E54EE412 /* QualityFFI.swift in Sources */ = {isa = PBXBuildFile; fileRef = FA8E7592ECAB4EA056E46886 /* QualityFFI.swift */; };
+		C967091E99EC9C6AAAC2163C /* ReceiverAdvertisement.swift in Sources */ = {isa = PBXBuildFile; fileRef = DBC959D56D16B45436861E9B /* ReceiverAdvertisement.swift */; };
+		CAF1937701C8453D5FC7471C /* ReceiverMediaMetrics.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0B706FC32ABDF74AB948B974 /* ReceiverMediaMetrics.swift */; };
 		CDF0E8408644C817148957FF /* CoreMedia.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 7C09C47FA02F002EA4051447 /* CoreMedia.framework */; };
+		D09DF462E7FA11F3F1791152 /* ReceiverHTTP.swift in Sources */ = {isa = PBXBuildFile; fileRef = F04E437DF565CADE495AB7C9 /* ReceiverHTTP.swift */; };
+		D53E12F4352C8E9CA0640DDC /* DirectVideoProfileTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E2D4E1904A32A1DF54072666 /* DirectVideoProfileTests.swift */; };
 		D741C72F8FF6B60B5C31D734 /* QuickConnectResolverTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 161F0357DB75FECC6112F293 /* QuickConnectResolverTests.swift */; };
 		D8919ECAFAE80EDFE2223434 /* FavoritesStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9670E68C7123C91AD86D6079 /* FavoritesStore.swift */; };
 		DB3961BF574EDCE4C66A57F3 /* TrustedDeviceCertStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = E7C45CE06DFFC91F2B886AC0 /* TrustedDeviceCertStore.swift */; };
 		DE3553580CC861A69BAB67B7 /* QuickScreenKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = F672A24B4EFADDF8BE23D9B0 /* QuickScreenKit.framework */; };
 		DF8F505E388AC926AF1CD19C /* QuickScreenSystem.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 69A1E8E37C6DDEF5F49E027B /* QuickScreenSystem.framework */; };
+		DF9E4F922D9533E53F4FB46E /* DirectAudioQualityTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 11F456356C5F46D43E7370A6 /* DirectAudioQualityTests.swift */; };
 		DFFC4511370194769811A44C /* Module.swift in Sources */ = {isa = PBXBuildFile; fileRef = B33D7620E6681B7CE8647290 /* Module.swift */; };
 		E3AC3AC5184ADDEA3F631A77 /* DeviceDiscoveryRegistry.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2AB239DA0E4D297C930C4F35 /* DeviceDiscoveryRegistry.swift */; };
+		E49C53D8AF9DDDDF7B814FB6 /* ReceiverAudioMetricsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 538C2DAE92A2F55457C8083C /* ReceiverAudioMetricsTests.swift */; };
 		E98637070F9B24BCB2E8120A /* DevicePreferencesTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7038DEDD59F70FE154727096 /* DevicePreferencesTests.swift */; };
+		E9E0F8C7A99FE531B6C11C37 /* MacAirPlayTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C203406D726F445A229A650A /* MacAirPlayTests.swift */; };
 		EDE2ADF11212DE9E7FB156F9 /* QuickScreenKit.framework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = F672A24B4EFADDF8BE23D9B0 /* QuickScreenKit.framework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
+		F4EE0CF23344CC47B500F6E4 /* ReceiverSettingsLogic.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9AF007786589EF6CDE7C0C2C /* ReceiverSettingsLogic.swift */; };
 		F5B2B16A07549F179CD85B51 /* CoreBridge.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = F6CE4BA51618F1DB4F4AF9CC /* CoreBridge.framework */; };
 		F894E63EB40844EE096825CA /* WireProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = 861AA8973152625C903ACAF9 /* WireProtocol.swift */; };
 /* End PBXBuildFile section */
@@ -236,27 +279,43 @@
 		06090135B1344AFE8A97E223 /* AudioToolbox.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = AudioToolbox.framework; path = System/Library/Frameworks/AudioToolbox.framework; sourceTree = SDKROOT; };
 		06628A1A8E8191F400C3353B /* ConnectIntentCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConnectIntentCoordinator.swift; sourceTree = "<group>"; };
 		0784E39AC1941F3AA650EC72 /* VideoPolicyTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VideoPolicyTests.swift; sourceTree = "<group>"; };
+		0B706FC32ABDF74AB948B974 /* ReceiverMediaMetrics.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReceiverMediaMetrics.swift; sourceTree = "<group>"; };
 		0D05180303007F803C05FC82 /* QualityBridgeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QualityBridgeTests.swift; sourceTree = "<group>"; };
+		0D51FB087192DC10332BC3EA /* ReceiverLifecycleStressTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReceiverLifecycleStressTests.swift; sourceTree = "<group>"; };
 		104F4FBDD8CEE736DDF1E3DD /* VideoToolbox.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = VideoToolbox.framework; path = System/Library/Frameworks/VideoToolbox.framework; sourceTree = SDKROOT; };
+		11F456356C5F46D43E7370A6 /* DirectAudioQualityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectAudioQualityTests.swift; sourceTree = "<group>"; };
 		161F0357DB75FECC6112F293 /* QuickConnectResolverTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuickConnectResolverTests.swift; sourceTree = "<group>"; };
 		16A110C49A1E3CCD97F4DD6D /* AppContainer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppContainer.swift; sourceTree = "<group>"; };
 		1B5449FFA3FC152CF65CEF6D /* DiagnosticHandoffTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiagnosticHandoffTests.swift; sourceTree = "<group>"; };
 		1B7C555CF646F8CE23A9D42D /* CoreAudio.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = CoreAudio.framework; path = System/Library/Frameworks/CoreAudio.framework; sourceTree = SDKROOT; };
 		1D0691A8871B4AB86339D35E /* SystemAudioTapEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SystemAudioTapEngine.swift; sourceTree = "<group>"; };
+		20EEAE523B3741D4E5877546 /* ReceiverPlayer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReceiverPlayer.swift; sourceTree = "<group>"; };
 		2AB239DA0E4D297C930C4F35 /* DeviceDiscoveryRegistry.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceDiscoveryRegistry.swift; sourceTree = "<group>"; };
 		2C7E8E0DD0ED2A71E3BBC05A /* MainWindowView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MainWindowView.swift; sourceTree = "<group>"; };
+		2CAF3DA88F7AF534151FA2D9 /* MacReceiverRemote.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacReceiverRemote.swift; sourceTree = "<group>"; };
+		2F4052191E3E8EFD5DE066E2 /* ReceiverWindowTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReceiverWindowTests.swift; sourceTree = "<group>"; };
 		326D71E6C21E990CE54A2D4A /* WindowPickerSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WindowPickerSheet.swift; sourceTree = "<group>"; };
+		34A02A957782D61DCE6668F3 /* ReceiverMediaMetricsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReceiverMediaMetricsTests.swift; sourceTree = "<group>"; };
+		3673D6EE043C17B968ECEB90 /* ReceiverWindow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReceiverWindow.swift; sourceTree = "<group>"; };
 		375C3B4C039C9E3D16261C1A /* DesktopViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopViews.swift; sourceTree = "<group>"; };
 		37AA2AFC70DEDF00BFDDDD1D /* SystemAudioTapEngineTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SystemAudioTapEngineTests.swift; sourceTree = "<group>"; };
 		3BC1CA1304DED48AA9BA1E9C /* QuickScreenKitTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = QuickScreenKitTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		3BE29EA05F696382AF13513F /* DirectPlaybackTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectPlaybackTests.swift; sourceTree = "<group>"; };
 		3C1A333F36F201AC636F097C /* CaptureEncoder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CaptureEncoder.swift; sourceTree = "<group>"; };
 		3C41AD188AF35321E991B03B /* Module.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Module.swift; sourceTree = "<group>"; };
+		3F0EDD77C3E3DD26EBE4907C /* Opus.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = Opus.txt; sourceTree = "<group>"; };
 		426810A01AE52B59C5CD0420 /* ScreenCaptureAndEncoderTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScreenCaptureAndEncoderTests.swift; sourceTree = "<group>"; };
+		4665035F3D4E11E2788CC701 /* MacReceiverRemoteTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacReceiverRemoteTests.swift; sourceTree = "<group>"; };
 		482982F3F5EB04ECC264CD55 /* QuickScreen.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = QuickScreen.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		4C435D5573CF2E1D4034F18E /* QuickScreenCoreFFI.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuickScreenCoreFFI.swift; sourceTree = "<group>"; };
+		4C992D5BD2C643F523E3A499 /* MacReceiverTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacReceiverTests.swift; sourceTree = "<group>"; };
+		538C2DAE92A2F55457C8083C /* ReceiverAudioMetricsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReceiverAudioMetricsTests.swift; sourceTree = "<group>"; };
+		5CB18080BE5024BB0B59D1BE /* StandbyCanvas.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StandbyCanvas.swift; sourceTree = "<group>"; };
 		608D4FD94AF8D80B43135890 /* Security.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Security.framework; path = System/Library/Frameworks/Security.framework; sourceTree = SDKROOT; };
 		66F8C5C70029BB8C40B672DA /* QuickScreenSystemTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = QuickScreenSystemTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		69A1E8E37C6DDEF5F49E027B /* QuickScreenSystem.framework */ = {isa = PBXFileReference; explicitFileType = wrapper.framework; includeInIndex = 0; path = QuickScreenSystem.framework; sourceTree = BUILT_PRODUCTS_DIR; };
+		6AD53C1D9494E94084FADFFE /* ReceiverSystemMetricsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReceiverSystemMetricsTests.swift; sourceTree = "<group>"; };
+		6C583616B26550052A26A20A /* ReceiverDiagnosticDecoder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReceiverDiagnosticDecoder.swift; sourceTree = "<group>"; };
 		702BE52AE4FA0C44BFFD6B11 /* AppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppDelegate.swift; sourceTree = "<group>"; };
 		7038DEDD59F70FE154727096 /* DevicePreferencesTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DevicePreferencesTests.swift; sourceTree = "<group>"; };
 		7133BF9FFF1C31BF36061147 /* CoreVideo.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = CoreVideo.framework; path = System/Library/Frameworks/CoreVideo.framework; sourceTree = SDKROOT; };
@@ -267,41 +326,68 @@
 		7C21AFCF4437FC65341B9057 /* ScreenCaptureKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = ScreenCaptureKit.framework; path = System/Library/Frameworks/ScreenCaptureKit.framework; sourceTree = SDKROOT; };
 		7FEA8CBCBE1B4BF70DD7FAE8 /* SessionMediaClock.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionMediaClock.swift; sourceTree = "<group>"; };
 		806E71DB89A1EA9FB11C781D /* Network.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Network.framework; path = System/Library/Frameworks/Network.framework; sourceTree = SDKROOT; };
+		8156EDC79BFABBA5BA671C13 /* MacDLNATests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacDLNATests.swift; sourceTree = "<group>"; };
 		84F4A70D83EA8036248277F0 /* VideoToolboxEncoder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VideoToolboxEncoder.swift; sourceTree = "<group>"; };
 		857DB8FD6A7CC8F91CC37EE8 /* QuickScreenIcon.icns */ = {isa = PBXFileReference; lastKnownFileType = image.icns; path = QuickScreenIcon.icns; sourceTree = "<group>"; };
 		861AA8973152625C903ACAF9 /* WireProtocol.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WireProtocol.swift; sourceTree = "<group>"; };
 		86A638418C5221B183310809 /* SoftwareVideoPolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SoftwareVideoPolicy.swift; sourceTree = "<group>"; };
 		8B16A6E5783056891E83BF83 /* MenuBarPopoverView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MenuBarPopoverView.swift; sourceTree = "<group>"; };
+		8F8E9F6D6E7C2FAE6534B365 /* ReceiverStreamMetrics.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReceiverStreamMetrics.swift; sourceTree = "<group>"; };
 		92FB7BFD97BA1E94CF17F84D /* CoreGraphics.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = CoreGraphics.framework; path = System/Library/Frameworks/CoreGraphics.framework; sourceTree = SDKROOT; };
 		93A38376F2DB6FD166E5D222 /* DesktopReceiver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopReceiver.swift; sourceTree = "<group>"; };
 		94708159C9214D5119DE73D5 /* SystemConfiguration.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = SystemConfiguration.framework; path = System/Library/Frameworks/SystemConfiguration.framework; sourceTree = SDKROOT; };
 		9670E68C7123C91AD86D6079 /* FavoritesStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FavoritesStore.swift; sourceTree = "<group>"; };
 		972BA0746B8B7E9AA54DAE70 /* ScreenCaptureEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScreenCaptureEngine.swift; sourceTree = "<group>"; };
 		974F97A11792462113FD93F8 /* VirtualDisplayManagerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VirtualDisplayManagerTests.swift; sourceTree = "<group>"; };
+		98F438FC3544DAF18FFF841F /* ReceiverPlaybackMenuTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReceiverPlaybackMenuTests.swift; sourceTree = "<group>"; };
+		9AF007786589EF6CDE7C0C2C /* ReceiverSettingsLogic.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReceiverSettingsLogic.swift; sourceTree = "<group>"; };
+		9B97C2EE1C0A911221A1ECA0 /* coast.jpg */ = {isa = PBXFileReference; lastKnownFileType = image.jpeg; path = coast.jpg; sourceTree = "<group>"; };
 		A336A408F356CEDC990D96CD /* VirtualDisplayManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VirtualDisplayManager.swift; sourceTree = "<group>"; };
+		A41F4B9CDEE81E81AC64BD46 /* MacAirPlay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacAirPlay.swift; sourceTree = "<group>"; };
+		A505FAE3999B33342FBDCF55 /* alpine.jpg */ = {isa = PBXFileReference; lastKnownFileType = image.jpeg; path = alpine.jpg; sourceTree = "<group>"; };
+		A78F98F8CD455816432757DD /* ReceiverPageTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReceiverPageTests.swift; sourceTree = "<group>"; };
 		A85A6CCA34C6282AE18B1CDE /* WireProtocolTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WireProtocolTests.swift; sourceTree = "<group>"; };
 		AE5A561D25050B3541FBA94A /* RustCoreFFIIntegrationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RustCoreFFIIntegrationTests.swift; sourceTree = "<group>"; };
 		B0983298EE71F77E6337B8E6 /* Module.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Module.swift; sourceTree = "<group>"; };
 		B33D7620E6681B7CE8647290 /* Module.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Module.swift; sourceTree = "<group>"; };
+		B34D8D233FE4F1DA33B9D4B1 /* MacReceivingSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacReceivingSession.swift; sourceTree = "<group>"; };
 		B36E164ECE86F460C35922F3 /* QuickScreenApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuickScreenApp.swift; sourceTree = "<group>"; };
 		B38925B6CD1789A925F5A572 /* SwiftCastTransport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SwiftCastTransport.swift; sourceTree = "<group>"; };
 		B761D49C33448F18D3D453FF /* ShareableWindowEnumeratorTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareableWindowEnumeratorTests.swift; sourceTree = "<group>"; };
 		BC077FDC575E77D64C407204 /* SenderToolsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SenderToolsTests.swift; sourceTree = "<group>"; };
+		C203406D726F445A229A650A /* MacAirPlayTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacAirPlayTests.swift; sourceTree = "<group>"; };
+		C2324B5B0971AA87311419AB /* AirPlaySessionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AirPlaySessionTests.swift; sourceTree = "<group>"; };
 		C63D68B35A4270B298AC8856 /* SwiftCastTransportTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SwiftCastTransportTests.swift; sourceTree = "<group>"; };
 		C6B1242644A103F39FAA183C /* QualityBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QualityBridge.swift; sourceTree = "<group>"; };
+		C74956A21758CC65F8F342F6 /* MacDLNAIntegrationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacDLNAIntegrationTests.swift; sourceTree = "<group>"; };
 		C7A4C9A4DF42EBAA76E8BE1A /* CoreBridgeTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = CoreBridgeTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		CA6B63FFB7574FB93E71C174 /* WireModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WireModels.swift; sourceTree = "<group>"; };
+		CB27B4FC5E7FCBBF99833AF7 /* ReceiverSettingsStyle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReceiverSettingsStyle.swift; sourceTree = "<group>"; };
 		CC175891BF7581722DD4EDC7 /* CastControllerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CastControllerTests.swift; sourceTree = "<group>"; };
 		CCD6E5F31ACD11001704C620 /* PhysicalDisplayEnumerator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhysicalDisplayEnumerator.swift; sourceTree = "<group>"; };
+		CD8CC48303141AFC2E12438B /* MacReceiver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacReceiver.swift; sourceTree = "<group>"; };
 		D8E4E4919C618C95D9D971DF /* DiscoveryAndFavoritesTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiscoveryAndFavoritesTests.swift; sourceTree = "<group>"; };
+		DB04DE32EFA475D3AA889DA8 /* ReceiverPlayerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReceiverPlayerTests.swift; sourceTree = "<group>"; };
+		DB66E544D62AAEA6334197E5 /* ReceiverMedia.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReceiverMedia.swift; sourceTree = "<group>"; };
+		DBC959D56D16B45436861E9B /* ReceiverAdvertisement.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReceiverAdvertisement.swift; sourceTree = "<group>"; };
+		E2D4E1904A32A1DF54072666 /* DirectVideoProfileTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectVideoProfileTests.swift; sourceTree = "<group>"; };
 		E4B028B83B9DEDB6BE604883 /* ShareableWindowEnumerator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareableWindowEnumerator.swift; sourceTree = "<group>"; };
+		E4D2BA24AC180A3E181FD137 /* ReceiverSettingsPage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReceiverSettingsPage.swift; sourceTree = "<group>"; };
+		E5DA7F57D9767366642AD780 /* ReceiverHUD.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReceiverHUD.swift; sourceTree = "<group>"; };
 		E7C45CE06DFFC91F2B886AC0 /* TrustedDeviceCertStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TrustedDeviceCertStore.swift; sourceTree = "<group>"; };
+		EA4EAB310451F4E9917B22B8 /* ReceiverPlaybackMenu.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReceiverPlaybackMenu.swift; sourceTree = "<group>"; };
 		EAE25CAA4C90AAE9FE1F52A9 /* MediaSendQueue.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaSendQueue.swift; sourceTree = "<group>"; };
+		ECD9EEF5ED028C71894D8F8A /* ReceiverSystemMetrics.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReceiverSystemMetrics.swift; sourceTree = "<group>"; };
 		EF79E6F443EBA48082284636 /* QuickConnectResolver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuickConnectResolver.swift; sourceTree = "<group>"; };
+		F04E437DF565CADE495AB7C9 /* ReceiverHTTP.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReceiverHTTP.swift; sourceTree = "<group>"; };
 		F0F538AD1DDA2D29CA772218 /* DevicePreferences.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DevicePreferences.swift; sourceTree = "<group>"; };
+		F11D1AF6EFD90376DB6448B8 /* DirectPlayback.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectPlayback.swift; sourceTree = "<group>"; };
 		F1395602929175D392802833 /* CastController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CastController.swift; sourceTree = "<group>"; };
+		F3FACE75A80D796ED9BE101A /* dunes.jpg */ = {isa = PBXFileReference; lastKnownFileType = image.jpeg; path = dunes.jpg; sourceTree = "<group>"; };
+		F46678A3CD360E8A9333A521 /* MacDLNA.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacDLNA.swift; sourceTree = "<group>"; };
 		F672A24B4EFADDF8BE23D9B0 /* QuickScreenKit.framework */ = {isa = PBXFileReference; explicitFileType = wrapper.framework; includeInIndex = 0; path = QuickScreenKit.framework; sourceTree = BUILT_PRODUCTS_DIR; };
 		F6CE4BA51618F1DB4F4AF9CC /* CoreBridge.framework */ = {isa = PBXFileReference; explicitFileType = wrapper.framework; includeInIndex = 0; path = CoreBridge.framework; sourceTree = BUILT_PRODUCTS_DIR; };
+		F84B5E3D28F40DEFAF495807 /* ReceiverDiagnosticDecoderTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReceiverDiagnosticDecoderTests.swift; sourceTree = "<group>"; };
 		FA8E7592ECAB4EA056E46886 /* QualityFFI.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QualityFFI.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -378,15 +464,37 @@
 			isa = PBXGroup;
 			children = (
 				3C1A333F36F201AC636F097C /* CaptureEncoder.swift */,
+				F11D1AF6EFD90376DB6448B8 /* DirectPlayback.swift */,
+				A41F4B9CDEE81E81AC64BD46 /* MacAirPlay.swift */,
+				F46678A3CD360E8A9333A521 /* MacDLNA.swift */,
+				CD8CC48303141AFC2E12438B /* MacReceiver.swift */,
+				2CAF3DA88F7AF534151FA2D9 /* MacReceiverRemote.swift */,
+				B34D8D233FE4F1DA33B9D4B1 /* MacReceivingSession.swift */,
 				B0983298EE71F77E6337B8E6 /* Module.swift */,
 				CCD6E5F31ACD11001704C620 /* PhysicalDisplayEnumerator.swift */,
 				C6B1242644A103F39FAA183C /* QualityBridge.swift */,
+				DBC959D56D16B45436861E9B /* ReceiverAdvertisement.swift */,
+				6C583616B26550052A26A20A /* ReceiverDiagnosticDecoder.swift */,
+				F04E437DF565CADE495AB7C9 /* ReceiverHTTP.swift */,
+				E5DA7F57D9767366642AD780 /* ReceiverHUD.swift */,
+				DB66E544D62AAEA6334197E5 /* ReceiverMedia.swift */,
+				0B706FC32ABDF74AB948B974 /* ReceiverMediaMetrics.swift */,
+				EA4EAB310451F4E9917B22B8 /* ReceiverPlaybackMenu.swift */,
+				20EEAE523B3741D4E5877546 /* ReceiverPlayer.swift */,
+				9AF007786589EF6CDE7C0C2C /* ReceiverSettingsLogic.swift */,
+				E4D2BA24AC180A3E181FD137 /* ReceiverSettingsPage.swift */,
+				CB27B4FC5E7FCBBF99833AF7 /* ReceiverSettingsStyle.swift */,
+				8F8E9F6D6E7C2FAE6534B365 /* ReceiverStreamMetrics.swift */,
+				ECD9EEF5ED028C71894D8F8A /* ReceiverSystemMetrics.swift */,
+				3673D6EE043C17B968ECEB90 /* ReceiverWindow.swift */,
 				972BA0746B8B7E9AA54DAE70 /* ScreenCaptureEngine.swift */,
 				739CCB5320A133EFB29AE01E /* SenderTools.swift */,
 				E4B028B83B9DEDB6BE604883 /* ShareableWindowEnumerator.swift */,
+				5CB18080BE5024BB0B59D1BE /* StandbyCanvas.swift */,
 				1D0691A8871B4AB86339D35E /* SystemAudioTapEngine.swift */,
 				84F4A70D83EA8036248277F0 /* VideoToolboxEncoder.swift */,
 				A336A408F356CEDC990D96CD /* VirtualDisplayManager.swift */,
+				E78EAF9E9B6D94936B2B760A /* StandbyAssets */,
 			);
 			path = QuickScreenSystem;
 			sourceTree = "<group>";
@@ -415,10 +523,40 @@
 			path = Tests;
 			sourceTree = "<group>";
 		};
+		52258DDD4C2D0F18DD4AE7F7 /* src */ = {
+			isa = PBXGroup;
+			children = (
+				656C6F5BFB63A3237198E04B /* main */,
+			);
+			path = src;
+			sourceTree = "<group>";
+		};
+		656C6F5BFB63A3237198E04B /* main */ = {
+			isa = PBXGroup;
+			children = (
+				C32AAB680A7AB6480C93B294 /* assets */,
+			);
+			path = main;
+			sourceTree = "<group>";
+		};
 		6C1D2BD0218DEF88BC16887D /* QuickScreenSystemTests */ = {
 			isa = PBXGroup;
 			children = (
+				C2324B5B0971AA87311419AB /* AirPlaySessionTests.swift */,
+				3BE29EA05F696382AF13513F /* DirectPlaybackTests.swift */,
+				C203406D726F445A229A650A /* MacAirPlayTests.swift */,
+				C74956A21758CC65F8F342F6 /* MacDLNAIntegrationTests.swift */,
+				8156EDC79BFABBA5BA671C13 /* MacDLNATests.swift */,
+				4665035F3D4E11E2788CC701 /* MacReceiverRemoteTests.swift */,
 				0D05180303007F803C05FC82 /* QualityBridgeTests.swift */,
+				538C2DAE92A2F55457C8083C /* ReceiverAudioMetricsTests.swift */,
+				F84B5E3D28F40DEFAF495807 /* ReceiverDiagnosticDecoderTests.swift */,
+				34A02A957782D61DCE6668F3 /* ReceiverMediaMetricsTests.swift */,
+				A78F98F8CD455816432757DD /* ReceiverPageTests.swift */,
+				98F438FC3544DAF18FFF841F /* ReceiverPlaybackMenuTests.swift */,
+				DB04DE32EFA475D3AA889DA8 /* ReceiverPlayerTests.swift */,
+				6AD53C1D9494E94084FADFFE /* ReceiverSystemMetricsTests.swift */,
+				2F4052191E3E8EFD5DE066E2 /* ReceiverWindowTests.swift */,
 				426810A01AE52B59C5CD0420 /* ScreenCaptureAndEncoderTests.swift */,
 				B761D49C33448F18D3D453FF /* ShareableWindowEnumeratorTests.swift */,
 				37AA2AFC70DEDF00BFDDDD1D /* SystemAudioTapEngineTests.swift */,
@@ -430,6 +568,7 @@
 		71FCDF9674BF8C1044BD3DB4 = {
 			isa = PBXGroup;
 			children = (
+				DB92FC33312D53EA9601DB79 /* quickscreen */,
 				E18B87E4EEAB201C63867CCF /* Resources */,
 				C64D2F8B468E871FB8BC596C /* Sources */,
 				362A31ECC83F66829174A79A /* Tests */,
@@ -438,10 +577,22 @@
 			);
 			sourceTree = "<group>";
 		};
+		8657BBE39AFA757A9794D745 /* android-tv */ = {
+			isa = PBXGroup;
+			children = (
+				B7B5735E85113D9311876722 /* app */,
+			);
+			path = "android-tv";
+			sourceTree = "<group>";
+		};
 		974529CAFA6039D135FFFB20 /* CoreBridgeTests */ = {
 			isa = PBXGroup;
 			children = (
 				1B5449FFA3FC152CF65CEF6D /* DiagnosticHandoffTests.swift */,
+				11F456356C5F46D43E7370A6 /* DirectAudioQualityTests.swift */,
+				E2D4E1904A32A1DF54072666 /* DirectVideoProfileTests.swift */,
+				4C992D5BD2C643F523E3A499 /* MacReceiverTests.swift */,
+				0D51FB087192DC10332BC3EA /* ReceiverLifecycleStressTests.swift */,
 				AE5A561D25050B3541FBA94A /* RustCoreFFIIntegrationTests.swift */,
 				BC077FDC575E77D64C407204 /* SenderToolsTests.swift */,
 				C63D68B35A4270B298AC8856 /* SwiftCastTransportTests.swift */,
@@ -449,6 +600,16 @@
 				A85A6CCA34C6282AE18B1CDE /* WireProtocolTests.swift */,
 			);
 			path = CoreBridgeTests;
+			sourceTree = "<group>";
+		};
+		9B59CFDA190C1964FE5FA600 /* wallpapers */ = {
+			isa = PBXGroup;
+			children = (
+				A505FAE3999B33342FBDCF55 /* alpine.jpg */,
+				9B97C2EE1C0A911221A1ECA0 /* coast.jpg */,
+				F3FACE75A80D796ED9BE101A /* dunes.jpg */,
+			);
+			path = wallpapers;
 			sourceTree = "<group>";
 		};
 		B04D80F69AF2FEF10FF85FD6 /* QuickScreenKitTests */ = {
@@ -477,6 +638,14 @@
 			path = QuickScreenApp;
 			sourceTree = "<group>";
 		};
+		B7B5735E85113D9311876722 /* app */ = {
+			isa = PBXGroup;
+			children = (
+				52258DDD4C2D0F18DD4AE7F7 /* src */,
+			);
+			path = app;
+			sourceTree = "<group>";
+		};
 		BA6CB0E2A1BB284F092D3AAD /* Frameworks */ = {
 			isa = PBXGroup;
 			children = (
@@ -495,6 +664,14 @@
 			name = Frameworks;
 			sourceTree = "<group>";
 		};
+		C32AAB680A7AB6480C93B294 /* assets */ = {
+			isa = PBXGroup;
+			children = (
+				F28673482C59D84AC191C484 /* licenses */,
+			);
+			path = assets;
+			sourceTree = "<group>";
+		};
 		C64D2F8B468E871FB8BC596C /* Sources */ = {
 			isa = PBXGroup;
 			children = (
@@ -506,12 +683,37 @@
 			path = Sources;
 			sourceTree = "<group>";
 		};
+		DB92FC33312D53EA9601DB79 /* quickscreen */ = {
+			isa = PBXGroup;
+			children = (
+				8657BBE39AFA757A9794D745 /* android-tv */,
+			);
+			name = quickscreen;
+			path = ..;
+			sourceTree = "<group>";
+		};
 		E18B87E4EEAB201C63867CCF /* Resources */ = {
 			isa = PBXGroup;
 			children = (
 				857DB8FD6A7CC8F91CC37EE8 /* QuickScreenIcon.icns */,
 			);
 			path = Resources;
+			sourceTree = "<group>";
+		};
+		E78EAF9E9B6D94936B2B760A /* StandbyAssets */ = {
+			isa = PBXGroup;
+			children = (
+				9B59CFDA190C1964FE5FA600 /* wallpapers */,
+			);
+			path = StandbyAssets;
+			sourceTree = "<group>";
+		};
+		F28673482C59D84AC191C484 /* licenses */ = {
+			isa = PBXGroup;
+			children = (
+				3F0EDD77C3E3DD26EBE4907C /* Opus.txt */,
+			);
+			path = licenses;
 			sourceTree = "<group>";
 		};
 		F53606B9564EFF2CA9DAF78B /* CoreBridge */ = {
@@ -636,6 +838,7 @@
 			buildConfigurationList = 2BA344CE9CD2C6E4ECCAAD81 /* Build configuration list for PBXNativeTarget "QuickScreenSystem" */;
 			buildPhases = (
 				D730AA58ACF9E18B2D63AD49 /* Sources */,
+				520D975DBA0AA876223B6F8D /* Resources */,
 				6DD5F42C8180F1801634F8B1 /* Frameworks */,
 			);
 			buildRules = (
@@ -760,7 +963,18 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				6788748043BA0CE234D50800 /* Opus.txt in Resources */,
 				66B57684CD1EE236CB24958A /* QuickScreenIcon.icns in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		520D975DBA0AA876223B6F8D /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				1E78B26D108FA7E07DC774CD /* alpine.jpg in Resources */,
+				04EFC58D8AB9F7C44FCE68CA /* coast.jpg in Resources */,
+				0EF182718155F36BFC53C6E9 /* dunes.jpg in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -787,6 +1001,10 @@
 			buildActionMask = 2147483647;
 			files = (
 				8D41482EC294E770A99E7870 /* DiagnosticHandoffTests.swift in Sources */,
+				DF9E4F922D9533E53F4FB46E /* DirectAudioQualityTests.swift in Sources */,
+				D53E12F4352C8E9CA0640DDC /* DirectVideoProfileTests.swift in Sources */,
+				3CDAE365D02E3B039B11E9DC /* MacReceiverTests.swift in Sources */,
+				3CC9FDC6B6410A9810926C1C /* ReceiverLifecycleStressTests.swift in Sources */,
 				974BF1C181F6C5A803BD33FB /* RustCoreFFIIntegrationTests.swift in Sources */,
 				81674053F27A79AECE9BA463 /* SenderToolsTests.swift in Sources */,
 				A4C3AE2DC1C99491F531ECE8 /* SwiftCastTransportTests.swift in Sources */,
@@ -831,7 +1049,21 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				2D4BD1EA32738562A55E8ACC /* AirPlaySessionTests.swift in Sources */,
+				92E39683C1C5926BE12FF3A5 /* DirectPlaybackTests.swift in Sources */,
+				E9E0F8C7A99FE531B6C11C37 /* MacAirPlayTests.swift in Sources */,
+				619735449FA55C2897B511D9 /* MacDLNAIntegrationTests.swift in Sources */,
+				249A138290729E14137C2213 /* MacDLNATests.swift in Sources */,
+				1B965C1BCC41E733EDA44D6E /* MacReceiverRemoteTests.swift in Sources */,
 				00A4EB7EB4CAB309F83BC78F /* QualityBridgeTests.swift in Sources */,
+				E49C53D8AF9DDDDF7B814FB6 /* ReceiverAudioMetricsTests.swift in Sources */,
+				247FB67D4430D4A28299788E /* ReceiverDiagnosticDecoderTests.swift in Sources */,
+				91F8A6FDF8463B8E377D1821 /* ReceiverMediaMetricsTests.swift in Sources */,
+				055D1806237B6BC79A2BE862 /* ReceiverPageTests.swift in Sources */,
+				2ADA858244812EDF86CCF9FC /* ReceiverPlaybackMenuTests.swift in Sources */,
+				200602DE546511D73AC4B542 /* ReceiverPlayerTests.swift in Sources */,
+				B462EA170869C6687F146280 /* ReceiverSystemMetricsTests.swift in Sources */,
+				9E013CE63572A7AD61DA1194 /* ReceiverWindowTests.swift in Sources */,
 				2684D3AC4500D48056D9829E /* ScreenCaptureAndEncoderTests.swift in Sources */,
 				B2FF77044BFC9E461CA2DC65 /* ShareableWindowEnumeratorTests.swift in Sources */,
 				9B9081C9A463BD325A23E1E8 /* SystemAudioTapEngineTests.swift in Sources */,
@@ -855,12 +1087,33 @@
 			buildActionMask = 2147483647;
 			files = (
 				5F5FFDDBD69AF65F08F0073D /* CaptureEncoder.swift in Sources */,
+				2E79A9825F8224363D837F76 /* DirectPlayback.swift in Sources */,
+				4D9B5CE2C05064E2C038E036 /* MacAirPlay.swift in Sources */,
+				0A1BA5E90A6885F225DC26A2 /* MacDLNA.swift in Sources */,
+				22BA1966EE4E3AA2A356362B /* MacReceiver.swift in Sources */,
+				55B02FD4B787F32BB99290A4 /* MacReceiverRemote.swift in Sources */,
+				52A21543A018791BE4625565 /* MacReceivingSession.swift in Sources */,
 				95631957C2C73FF6F90A9F90 /* Module.swift in Sources */,
 				9041177C98DD1C586AAD8630 /* PhysicalDisplayEnumerator.swift in Sources */,
 				2F8B747B0DC33C07E9658601 /* QualityBridge.swift in Sources */,
+				C967091E99EC9C6AAAC2163C /* ReceiverAdvertisement.swift in Sources */,
+				08AC4CC52D431A052BA94EE3 /* ReceiverDiagnosticDecoder.swift in Sources */,
+				D09DF462E7FA11F3F1791152 /* ReceiverHTTP.swift in Sources */,
+				9F4BDD34B56F844F752B1C08 /* ReceiverHUD.swift in Sources */,
+				82B737E65B7D15267779C822 /* ReceiverMedia.swift in Sources */,
+				CAF1937701C8453D5FC7471C /* ReceiverMediaMetrics.swift in Sources */,
+				09C7A0B435F01648274038A0 /* ReceiverPlaybackMenu.swift in Sources */,
+				93C51A46A77BF2203AD5C4F9 /* ReceiverPlayer.swift in Sources */,
+				F4EE0CF23344CC47B500F6E4 /* ReceiverSettingsLogic.swift in Sources */,
+				4374659E71B1EDF084785AB1 /* ReceiverSettingsPage.swift in Sources */,
+				64CD00C43690F7717719A729 /* ReceiverSettingsStyle.swift in Sources */,
+				1D9493E3A735CF2E82BF1D9E /* ReceiverStreamMetrics.swift in Sources */,
+				3B18AE18E973CEC5790C5718 /* ReceiverSystemMetrics.swift in Sources */,
+				7B640DF7835DCFC6642CB8A5 /* ReceiverWindow.swift in Sources */,
 				C67F4532D4E89E57849830DF /* ScreenCaptureEngine.swift in Sources */,
 				2428B51F31194F2305486736 /* SenderTools.swift in Sources */,
 				215D7F4F59B91CA405A45761 /* ShareableWindowEnumerator.swift in Sources */,
+				B4435626312C95DBD8FAB62E /* StandbyCanvas.swift in Sources */,
 				BC83B78863C20EF1EE5D7CFD /* SystemAudioTapEngine.swift in Sources */,
 				8F0CC918512722F63ABFA5BB /* VideoToolboxEncoder.swift in Sources */,
 				98E31B1A3032F8BC45014DD6 /* VirtualDisplayManager.swift in Sources */,

@@ -220,9 +220,9 @@
         <div class="slider-group">
           <div class="slider-head">
             <label for="slider-qr-size">二维码大小</label>
-            <span id="val-qr-size" class="mono">84 dp</span>
+            <span id="val-qr-size" class="mono">30 dp</span>
           </div>
-          <input id="slider-qr-size" type="range" min="24" max="180" value="84" />
+          <input id="slider-qr-size" type="range" min="24" max="180" value="30" />
         </div>
       </div>
 
@@ -284,12 +284,12 @@
       <div class="card">
         <h3>待机布局模板</h3>
         <div class="layout-grid" id="layout-grid" role="radiogroup" aria-label="待机布局模板">
-          <button type="button" class="layout-card active" data-layout="split" role="radio" aria-checked="true">
+          <button type="button" class="layout-card" data-layout="split" role="radio" aria-checked="false">
             <div class="thumb thumb-split"><span></span><span></span></div>
             <strong>经典左右分栏</strong>
             <small>左侧 60% 海报轮播，右侧品牌与时间</small>
           </button>
-          <button type="button" class="layout-card" data-layout="immersive" role="radio" aria-checked="false">
+          <button type="button" class="layout-card active" data-layout="immersive" role="radio" aria-checked="true">
             <div class="thumb thumb-immersive"><span></span></div>
             <strong>全屏沉浸壁纸</strong>
             <small>16:9 满屏海报叠加右侧磨砂卡片</small>
@@ -347,6 +347,7 @@
           <input id="toggle-wallpaper-hdr" type="checkbox" checked />
         </label>
         <p class="muted">HEIC / HEIF 原图上限 24 MiB。在本机提取 Apple HDR 增益图，无法使用 HDR 时显示 SDR 底图。原图保存在电视本机，备份只包含显示所需的底图和增益图。<a href="/libheif-license.txt" target="_blank" rel="noopener">解码器许可</a></p>
+        <p class="muted">全屏沉浸壁纸模式下，图库为空时使用内置的晨雾山湖、蓝调海岸和暖金沙丘。</p>
         <ul id="wallpaper-list" class="wallpaper-list"></ul>
       </div>
     </section>

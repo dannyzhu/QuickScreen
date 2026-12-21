@@ -14,6 +14,12 @@ public struct CastPreferences: Codable, Equatable, Sendable {
     public var aspect: MirrorAspectMode = .keepNative
     public var audio = false
     public var dualAudio = false
+    // Optional on disk so profiles saved before audio quality remain readable.
+    private var audioQualityHz: UInt32?
+    public var audioQuality: DirectAudioQuality {
+        get { audioQualityHz.flatMap(DirectAudioQuality.init(rawValue:)) ?? .khz24 }
+        set { audioQualityHz = newValue == .khz24 ? nil : newValue.rawValue }
+    }
     public var fixedFPS = 0
     public var automatic = false
 
@@ -28,6 +34,7 @@ public struct CastPreferences: Codable, Equatable, Sendable {
         aspect = controller.mirrorAspectMode
         audio = controller.audioToTVEnabled
         dualAudio = controller.dualAudioEnabled
+        audioQuality = controller.audioQuality
         self.fixedFPS = fixedFPS
         self.automatic = automatic
     }
@@ -41,6 +48,7 @@ public struct CastPreferences: Codable, Equatable, Sendable {
         controller.mirrorAspectMode = aspect
         controller.audioToTVEnabled = audio
         controller.dualAudioEnabled = dualAudio
+        controller.audioQuality = audioQuality
     }
 
     public func overriding(_ fields: Set<Field>, with values: Self) -> Self {
@@ -56,6 +64,7 @@ public struct CastPreferences: Codable, Equatable, Sendable {
             case .audio:
                 result.audio = values.audio
                 result.dualAudio = values.dualAudio
+                result.audioQuality = values.audioQuality
             case .fixedFPS: result.fixedFPS = values.fixedFPS
             case .automatic: result.automatic = values.automatic
             }

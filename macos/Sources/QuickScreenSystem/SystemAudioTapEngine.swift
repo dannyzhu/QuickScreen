@@ -155,6 +155,11 @@ public final class CoreAudioProcessTapBackend: AudioTapBackend, @unchecked Senda
         sessionClock.ptsMilliseconds()
     }
 
+    static func capturePTS(_ input: AudioTimeStamp, frames: UInt32, clock: SessionMediaClock) -> UInt32 {
+        let host = input.mFlags.contains(.hostTimeValid) ? AudioConvertHostTimeToNanos(input.mHostTime) : nil
+        return clock.capturePTS(hostNanoseconds: host, audioFrames: frames)
+    }
+
     public func startTap(
         scope: AudioCaptureScope,
         muteBehavior: CATapMuteBehavior,
@@ -234,9 +239,9 @@ public final class CoreAudioProcessTapBackend: AudioTapBackend, @unchecked Senda
 
         let sharedClock = self.sessionClock
         var createdIOProcID: AudioDeviceIOProcID?
-        let ioStatus = AudioDeviceCreateIOProcIDWithBlock(&createdIOProcID, createdAggregateID, ioQueue) { _, inInputData, _, _, _ in
+        let ioStatus = AudioDeviceCreateIOProcIDWithBlock(&createdIOProcID, createdAggregateID, ioQueue) { _, inInputData, inputTime, _, _ in
             guard let pcm16 = pcmConverter.convert(inInputData) else { return }
-            let ptsMs = sharedClock.ptsMilliseconds()
+            let ptsMs = Self.capturePTS(inputTime.pointee, frames: UInt32(pcm16.count / 4), clock: sharedClock)
 
             onPacket(EncodedAudioPacket(
                 ptsMs: ptsMs,
@@ -356,7 +361,9 @@ public final class SystemAudioTapEngine: AudioCapturing, @unchecked Sendable {
     private let backend: any AudioTapBackend
     private let retryInterval: Duration
     private let lock = NSLock()
-    private var isActive = false
+    // Serialize CoreAudio setup, retry, mute changes and teardown. The audio
+    // callback never takes this lock, even while AudioDeviceStop drains I/O.
+    private let lifecycle = NSLock()
     private var primaryTapActive = false
     private var desiredMuteBehavior: CATapMuteBehavior = .muted
     private var generation: UInt64 = 0
@@ -425,88 +432,60 @@ public final class SystemAudioTapEngine: AudioCapturing, @unchecked Sendable {
         muteLocalOutput: Bool,
         onAudioPacket: @escaping @Sendable (EncodedAudioPacket) -> Void
     ) async throws {
-        stopCapture()
-
-        let behavior: CATapMuteBehavior = muteLocalOutput ? .muted : .unmuted
-        let currentGen: UInt64 = lock.withLock {
-            generation &+= 1
-            desiredMuteBehavior = behavior
-            return generation
-        }
-
-        do {
-            try backend.startTap(scope: scope, muteBehavior: behavior, onPacket: onAudioPacket)
-            lock.withLock {
-                isActive = true
-                primaryTapActive = true
-            }
-        } catch SystemAudioTapError.applicationAudioObjectNotRegistered {
-            // App has not registered a CoreAudio AudioObjectID yet.
-            // Keep primaryTapActive = false so SCStream app-scoped fallback audio can bridge,
-            // and run a 1s retry watcher to promote automatically to per-PID CoreAudio tap.
-            guard case .application = scope else { return }
-            let watcher = Task { [weak self] in
-                guard let self else { return }
-                while !Task.isCancelled {
-                    try? await Task.sleep(for: self.retryInterval)
-                    if Task.isCancelled { break }
-
-                    let (stillValid, latestMute) = self.lock.withLock { () -> (Bool, CATapMuteBehavior) in
-                        (self.generation == currentGen && self.isActive && !self.primaryTapActive, self.desiredMuteBehavior)
-                    }
-                    guard stillValid else { break }
-
-                    do {
-                        try self.backend.startTap(scope: scope, muteBehavior: latestMute, onPacket: onAudioPacket)
-                        let committed = self.lock.withLock { () -> Bool in
-                            guard self.generation == currentGen && self.isActive else {
-                                return false
+        try lifecycle.withLock {
+            stopLocked()
+            desiredMuteBehavior = muteLocalOutput ? .muted : .unmuted
+            do {
+                try backend.startTap(scope: scope, muteBehavior: desiredMuteBehavior, onPacket: onAudioPacket)
+                lock.withLock { primaryTapActive = true }
+            } catch SystemAudioTapError.applicationAudioObjectNotRegistered(let pid) {
+                guard case .application = scope else {
+                    throw SystemAudioTapError.applicationAudioObjectNotRegistered(pid)
+                }
+                // Wait for this PID only. Never fall back to desktop audio.
+                let currentGen = generation
+                retryTask = Task { [weak self, retryInterval] in
+                    while !Task.isCancelled {
+                        do { try await Task.sleep(for: retryInterval) } catch { return }
+                        guard let self else { return }
+                        let retry = self.lifecycle.withLock {
+                            guard currentGen == self.generation, !Task.isCancelled else { return false }
+                            do {
+                                try self.backend.startTap(scope: scope, muteBehavior: self.desiredMuteBehavior,
+                                                          onPacket: onAudioPacket)
+                                self.lock.withLock { self.primaryTapActive = true }
+                            } catch SystemAudioTapError.applicationAudioObjectNotRegistered {
+                                return true
+                            } catch {
+                                // Other CoreAudio failures are not transient PID registration.
                             }
-                            self.primaryTapActive = true
                             self.retryTask = nil
-                            return true
+                            return false
                         }
-                        if !committed {
-                            self.backend.stopTap()
-                        }
-                        break
-                    } catch SystemAudioTapError.applicationAudioObjectNotRegistered {
-                        continue
-                    } catch {
-                        break
+                        if !retry { return }
                     }
                 }
-            }
-            lock.withLock {
-                isActive = true
-                primaryTapActive = false
-                retryTask = watcher
             }
         }
     }
 
     public func updateMuteLocalOutput(_ muted: Bool) throws {
-        let behavior: CATapMuteBehavior = muted ? .muted : .unmuted
-        let shouldUpdateBackend = lock.withLock { () -> Bool in
-            desiredMuteBehavior = behavior
-            return isActive && primaryTapActive
+        try lifecycle.withLock {
+            desiredMuteBehavior = muted ? .muted : .unmuted
+            if isPrimaryTapActive { try backend.updateMuteBehavior(desiredMuteBehavior) }
         }
-        guard shouldUpdateBackend else { return }
-        try backend.updateMuteBehavior(behavior)
     }
 
     public func stopCapture() {
-        let (wasPrimary, taskToCancel) = lock.withLock { () -> (Bool, Task<Void, Never>?) in
-            generation &+= 1
-            let prevPrimary = primaryTapActive
-            let prevTask = retryTask
-            isActive = false
-            primaryTapActive = false
-            retryTask = nil
-            return (prevPrimary, prevTask)
-        }
-        taskToCancel?.cancel()
-        if wasPrimary {
+        lifecycle.withLock { stopLocked() }
+    }
+
+    private func stopLocked() {
+        generation &+= 1
+        retryTask?.cancel()
+        retryTask = nil
+        if isPrimaryTapActive {
+            lock.withLock { primaryTapActive = false }
             backend.stopTap()
         }
     }

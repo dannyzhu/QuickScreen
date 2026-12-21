@@ -43,6 +43,25 @@ public struct VideoFrameTiming: Sendable, Equatable {
     }
 }
 
+/// Direct encoder intent and effective cadence. The measured traffic rate is a
+/// separate receiver metric and can be much lower for a static desktop.
+public struct DirectVideoProfile: Sendable, Equatable {
+    public let quality: String
+    public let bitrateMode: String
+    public let targetKbps, fps: UInt32
+
+    public init(tier: StreamQualityTier, targetKbps: UInt32, fps: UInt32, bitrateMode: String = "abr") {
+        self.quality = switch tier {
+        case .smooth: "smooth"
+        case .high: "hd"
+        case .ultra: "original"
+        }
+        self.targetKbps = targetKbps
+        self.fps = fps
+        self.bitrateMode = bitrateMode
+    }
+}
+
 public struct EncodedVideoFrame: Sendable, Equatable {
     public let frameID: UInt32
     public let ptsMs: UInt32
@@ -69,6 +88,24 @@ public struct EncodedVideoFrame: Sendable, Equatable {
         self.encoder = encoder
         self.codec = codec
         self.annexBData = annexBData
+    }
+}
+
+/// Requested Direct stereo profile. Capture and playback always use 48 kHz.
+public enum DirectAudioQuality: UInt32, CaseIterable, Sendable {
+    case khz16 = 16_000, khz24 = 24_000, khz32 = 32_000, khz48 = 48_000
+
+    public var targetKbps: Int {
+        switch self {
+        case .khz16: 48
+        case .khz24: 80
+        case .khz32: 112
+        case .khz48: 160
+        }
+    }
+
+    public var displayTitle: String {
+        "\(rawValue / 1000) kHz\(self == .khz32 ? " 等效" : "") · \(targetKbps) kbps"
     }
 }
 
@@ -338,7 +375,15 @@ public protocol CastTransporting: Sendable {
     ) async throws -> SessionResumeOK
     func sendSwitchMode(mode: CastMode, width: Int, height: Int, fps: Int) async throws
     func sendSetAudio(enabled: Bool) async throws
+    func sendAudioQuality(_ quality: DirectAudioQuality) async throws
+    func sendVideoProfile(_ profile: DirectVideoProfile) async
     func sendVideoFrame(_ frame: EncodedVideoFrame) async
     func sendAudioPacket(_ packet: EncodedAudioPacket) async
     func disconnect(reason: DisconnectReason) async
+}
+
+extension CastTransporting {
+    public func sendVideoProfile(_ profile: DirectVideoProfile) async {}
+    // Transports without Direct audio profile negotiation keep their PCM format.
+    public func sendAudioQuality(_ quality: DirectAudioQuality) async throws {}
 }

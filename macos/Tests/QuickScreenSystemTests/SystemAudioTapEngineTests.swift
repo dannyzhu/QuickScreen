@@ -12,6 +12,7 @@ private final class FakeAudioTapBackend: AudioTapBackend, @unchecked Sendable {
     var updatedMuteBehaviors: [CATapMuteBehavior] = []
     var stopCount = 0
     var failApplicationTapAttemptsRemaining = 0
+    var beforeStart: (@Sendable () -> Void)?
     private var callback: (@Sendable (EncodedAudioPacket) -> Void)?
 
     func startTap(
@@ -19,6 +20,7 @@ private final class FakeAudioTapBackend: AudioTapBackend, @unchecked Sendable {
         muteBehavior: CATapMuteBehavior,
         onPacket: @escaping @Sendable (EncodedAudioPacket) -> Void
     ) throws {
+        beforeStart?()
         try lock.withLock {
             if case .application(let pid) = scope, failApplicationTapAttemptsRemaining > 0 {
                 failApplicationTapAttemptsRemaining -= 1
@@ -62,6 +64,27 @@ private final class PacketCollector: @unchecked Sendable {
 }
 
 final class SystemAudioTapEngineTests: XCTestCase {
+    func testStopDuringSynchronousTapCreationCannotLeaveLocalAudioMuted() async throws {
+        let backend = FakeAudioTapBackend()
+        let engine = SystemAudioTapEngine(backend: backend)
+        let entered = AsyncStream<Void>.makeStream()
+        let release = DispatchSemaphore(value: 0)
+        backend.beforeStart = {
+            entered.continuation.yield()
+            _ = release.wait(timeout: .now() + 2)
+        }
+        let start = Task.detached {
+            try await engine.startCapture(scope: .systemGlobal, muteLocalOutput: true) { _ in }
+        }
+        var events = entered.stream.makeAsyncIterator()
+        _ = await events.next()
+        DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(40)) { release.signal() }
+        engine.stopCapture()
+        try await start.value
+        XCTAssertFalse(engine.isPrimaryTapActive)
+        XCTAssertEqual(backend.stopCount, 1)
+    }
+
     func testPlanar44100BecomesInterleaved48000Stereo() throws {
         let format = try XCTUnwrap(AVAudioFormat(standardFormatWithSampleRate: 44_100, channels: 2))
         let buffer = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 441))

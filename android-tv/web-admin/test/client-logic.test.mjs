@@ -94,10 +94,10 @@ test('buildPreviewBrandStylePayload clamps all slider bounds and validates info_
 });
 
 test('buildPreviewBrandStylePayload handles qr_size_dp bounds and qr_show_text defaults', () => {
-  assert.deepEqual(STYLE_LIMITS.qrSizeDp, { min: 24, max: 180, defaultValue: 84 });
+  assert.deepEqual(STYLE_LIMITS.qrSizeDp, { min: 24, max: 180, defaultValue: 30 });
 
   const defaults = buildPreviewBrandStylePayload({});
-  assert.equal(defaults.qr_size_dp, 84);
+  assert.equal(defaults.qr_size_dp, 30);
   assert.equal(defaults.qr_show_text, true);
 
   const qrOnly = buildPreviewBrandStylePayload({ qrSizeDp: 120, qrShowText: false });

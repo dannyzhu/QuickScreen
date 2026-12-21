@@ -19,9 +19,9 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.1.12</string>
+	<string>1.1.46</string>
 	<key>CFBundleVersion</key>
-	<string>100112</string>
+	<string>100146</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>14.2</string>
 	<key>NSAudioCaptureUsageDescription</key>
@@ -30,11 +30,13 @@
 	<array>
 		<string>_quickscreen._tcp</string>
 		<string>_qsdiagnostic._tcp</string>
+		<string>_airplay._tcp</string>
+		<string>_raop._tcp</string>
 	</array>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>QuickScreen 需要访问本地网络以发现局域网内的 QuickScreen 电视接收端并建立低延迟投屏连接。</string>
+	<string>QuickScreen 需要访问本地网络以发现投屏设备、发送画面，并在您开启接收后接收局域网投屏。</string>
 	<key>NSScreenCaptureUsageDescription</key>
 	<string>QuickScreen 需要屏幕录制权限以捕获物理显示器或虚拟扩展副屏画面并投射至局域网电视。</string>
 </dict>

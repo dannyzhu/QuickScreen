@@ -15,7 +15,7 @@ use quickscreen_core::ffi::{
     qs_sender_connect_ex, qs_sender_disconnect, qs_sender_drop_abruptly,
     qs_sender_get_session_credentials, qs_sender_ping, qs_sender_poll_event, qs_sender_resume,
     qs_sender_send_audio, qs_sender_send_video, qs_sender_send_video_with_encoder,
-    qs_sender_set_audio, qs_sender_switch_mode, qs_verify_pin_hmac, QsAssembleResult, QsByteBuffer,
+    qs_sender_set_audio, qs_sender_set_video_profile, qs_sender_switch_mode, qs_verify_pin_hmac, QsAssembleResult, QsByteBuffer,
     QsConnectResult, QsMediaFrame, QsPacketBatch, QsSenderConnectParams, QS_ERR_BUSY_LOCKED,
     QS_ERR_CHECKSUM_MISMATCH, QS_ERR_CLOSED, QS_ERR_INVALID_INPUT, QS_ERR_INVALID_PIN,
     QS_ERR_NULL_ARG, QS_ERR_PIN_REQUIRED, QS_ERR_TLS_UNTRUSTED, QS_OK, QS_PREEMPT_FIRST_LOCKED,
@@ -278,10 +278,19 @@ fn ffi_loopback_receiver_and_sender_stream_ping_and_resume() {
         unsafe { qs_sender_switch_mode(sender, window_alias_mode.as_ptr(), 1280, 720, 60) },
         QS_OK
     );
+    // Leave PCM pending and make sure disabling the route flushes it.
+    assert_eq!(unsafe { qs_sender_send_audio(sender, 2, 20, audio_data.as_ptr(), audio_data.len()) }, QS_OK);
+    std::thread::sleep(std::time::Duration::from_millis(30));
     assert_eq!(unsafe { qs_sender_set_audio(sender, 0) }, QS_OK);
     let mut rtt_us: u64 = 0;
     assert_eq!(unsafe { qs_sender_ping(sender, &mut rtt_us) }, QS_OK);
     assert!(rtt_us < 1_000_000);
+
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    let mut stale = QsMediaFrame::default();
+    let poll = unsafe { qs_receiver_poll_audio_frame(receiver, 0, &mut stale) };
+    if poll == 1 { unsafe { qs_bytes_free(stale.data, stale.data_len) } }
+    assert_eq!(poll, 0, "PCM remained queued after disabling audio");
 
     // Capture credentials, simulate drop, resume over FFI
     let mut sid_buf = [0 as c_char; 64];
@@ -313,6 +322,19 @@ fn ffi_loopback_receiver_and_sender_stream_ping_and_resume() {
     };
     assert!(!resumed.is_null());
 
+    let quality = CString::new("original").unwrap();
+    let mode = CString::new("vbr").unwrap();
+    assert_eq!(
+        unsafe { qs_sender_set_video_profile(resumed, std::ptr::null(), mode.as_ptr(), 0, 0) },
+        QS_ERR_NULL_ARG
+    );
+    assert_eq!(
+        unsafe { qs_sender_set_video_profile(resumed, quality.as_ptr(), mode.as_ptr(), 54000, 60) },
+        QS_OK
+    );
+    // Drain the reliable control channel even if the next frame uses UDP.
+    assert_eq!(unsafe { qs_sender_ping(resumed, &mut rtt_us) }, QS_OK);
+
     let video2 = vec![0x77u8; 1500];
     assert_eq!(
         unsafe {
@@ -341,10 +363,16 @@ fn ffi_loopback_receiver_and_sender_stream_ping_and_resume() {
         1
     );
     let json = unsafe { CStr::from_ptr(stats.as_ptr()) }.to_bytes();
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(json).unwrap()["encoder"],
-        "software"
-    );
+    let stats: serde_json::Value = serde_json::from_slice(json).unwrap();
+    assert_eq!(stats["encoder"], "software");
+    assert_eq!(stats["video_quality"], "original");
+    assert_eq!(stats["video_bitrate_mode"], "vbr");
+    assert_eq!(stats["video_target_kbps"], 54000);
+    assert_eq!(stats["video_fps"], 60);
+    for key in ["video_sender", "video_receiver"] {
+        let address: std::net::SocketAddr = stats[key].as_str().unwrap().parse().unwrap();
+        assert!(address.ip().is_loopback() && address.port() > 0);
+    }
     assert_eq!(
         unsafe { std::slice::from_raw_parts(vframe2.data, vframe2.data_len) },
         video2.as_slice()

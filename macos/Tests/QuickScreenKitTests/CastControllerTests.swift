@@ -183,6 +183,8 @@ private final class SpyAudioCapturer: AudioCapturing, @unchecked Sendable {
     var isRunning = false
     var primaryTapActive = true
     var failAudioStart = false
+    var pauseThenFail = false
+    let startGate = AsyncStream<CheckedContinuation<Void, Never>>.makeStream()
     var emitPacket: (@Sendable (EncodedAudioPacket) -> Void)?
 
     var isPrimaryTapActive: Bool { primaryTapActive }
@@ -193,6 +195,11 @@ private final class SpyAudioCapturer: AudioCapturing, @unchecked Sendable {
         onAudioPacket: @escaping @Sendable (EncodedAudioPacket) -> Void
     ) async throws {
         startCalls.append((scope, muteLocalOutput))
+        if pauseThenFail {
+            pauseThenFail = false
+            await withCheckedContinuation { startGate.continuation.yield($0) }
+            throw TransportError.connectionLost
+        }
         if failAudioStart { throw TransportError.connectionLost }
         emitPacket = onAudioPacket
         isRunning = true
@@ -210,7 +217,58 @@ private final class SpyAudioCapturer: AudioCapturing, @unchecked Sendable {
     }
 }
 
+/// Suspend one send until the test explicitly releases it. The peer stream
+/// can then prove progress without relying on relative network delays.
+private actor MediaSendProbe {
+    let blockedID: UInt32?
+    private var hold: CheckedContinuation<Void, Never>?
+    private var released = false
+    private var startedCount = 0
+    private var delivered: [UInt32] = []
+    private var cancelled: [UInt32] = []
+
+    init(blocking id: UInt32? = nil) { blockedID = id }
+
+    func send(_ id: UInt32) async {
+        startedCount += 1
+        if id == blockedID && !released {
+            await withCheckedContinuation { hold = $0 }
+        }
+        if Task.isCancelled { cancelled.append(id) } else { delivered.append(id) }
+    }
+
+    func release() {
+        released = true
+        hold?.resume()
+        hold = nil
+    }
+
+    func expect(_ expected: [UInt32], held: Bool = false, cancelled expectedCancelled: [UInt32] = [],
+                file: StaticString = #filePath, line: UInt = #line) async throws {
+        let deadline = ContinuousClock.now + .seconds(1)
+        while (held && hold == nil || delivered.count < expected.count || cancelled.count < expectedCancelled.count)
+                && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(2))
+        }
+        XCTAssertEqual(hold != nil, held, file: file, line: line)
+        XCTAssertEqual(delivered, expected, file: file, line: line)
+        XCTAssertEqual(cancelled, expectedCancelled, file: file, line: line)
+        XCTAssertEqual(startedCount, expected.count + expectedCancelled.count + (held ? 1 : 0), file: file, line: line)
+    }
+}
+
 private final class FakeCastTransport: CastTransporting, @unchecked Sendable {
+    private let profileLock = NSLock()
+    private var profiles: [DirectVideoProfile] = []
+    var videoProfiles: [DirectVideoProfile] { profileLock.withLock { profiles } }
+    var blockProfile: MediaSendProbe?
+    func sendVideoProfile(_ profile: DirectVideoProfile) async {
+        let count = profileLock.withLock {
+            profiles.append(profile)
+            return profiles.count
+        }
+        if let blockProfile { await blockProfile.send(UInt32(count)) }
+    }
     var holdHandshake = false
     let pending = AsyncStream<CheckedContinuation<Void, Never>>.makeStream()
     var failAudioCommand = false
@@ -236,8 +294,11 @@ private final class FakeCastTransport: CastTransporting, @unchecked Sendable {
     var resumeDelay: Duration? = nil
     var switchModeCalls: [(mode: CastMode, width: Int, height: Int, fps: Int)] = []
     var setAudioCalls: [Bool] = []
+    var qualityCalls: [DirectAudioQuality] = []
     var sentVideoFrames: [EncodedVideoFrame] = []
     var videoSendDelay: Duration? = nil
+    var videoProbe: MediaSendProbe?
+    var audioProbe: MediaSendProbe?
     var sentAudioPackets: [EncodedAudioPacket] = []
     var disconnectReasons: [DisconnectReason] = []
     var lastConnectRequest: CastHandshakeRequest?
@@ -289,13 +350,19 @@ private final class FakeCastTransport: CastTransporting, @unchecked Sendable {
         if failAudioCommand { throw TransportError.connectionLost }
     }
 
+    func sendAudioQuality(_ quality: DirectAudioQuality) async throws {
+        qualityCalls.append(quality)
+    }
+
     func sendVideoFrame(_ frame: EncodedVideoFrame) async {
+        if let videoProbe { return await videoProbe.send(frame.frameID) }
         if let delay = videoSendDelay {
             try? await Task.sleep(for: delay)
         }
         sentVideoFrames.append(frame)
     }
     func sendAudioPacket(_ packet: EncodedAudioPacket) async {
+        if let audioProbe { return await audioProbe.send(packet.ptsMs) }
         sentAudioPackets.append(packet)
     }
 
@@ -788,6 +855,97 @@ final class CastControllerTests: XCTestCase {
         XCTAssertEqual(controller.selectedPreset, .hd1080p60)
     }
 
+    func testDirectVideoProfileFollowsEncoderHintAndResumeWithoutBlockingMedia() async throws {
+        let (controller, _, capture, _, transport) = makeController()
+        let block = MediaSendProbe(blocking: 1), video = MediaSendProbe()
+        transport.blockProfile = block
+        transport.videoProbe = video
+        transport.succeedResumeOnAttempt = 1
+        await controller.connect(to: sampleTV)
+        try await block.expect([], held: true)
+        let initial = try XCTUnwrap(transport.videoProfiles.first)
+        XCTAssertEqual(initial.quality, "hd")
+        XCTAssertEqual(initial.bitrateMode, "abr")
+        XCTAssertEqual(initial.targetKbps, UInt32(controller.telemetry.bitrateKbps))
+        XCTAssertEqual(initial.fps, 60)
+        var frame = EncodedVideoFrame(frameID: 9, ptsMs: 0, isKeyFrame: true,
+            encoder: .software, codec: .h264, annexBData: Data([1]))
+        frame.timing.fps = 24
+        frame.timing.targetKbps = 4_567
+        let send = try XCTUnwrap(capture.videoFrameHandlers.last)
+        send(frame)
+        try await video.expect([9])
+        await block.release()
+        try await block.expect([1, 2])
+        XCTAssertEqual(transport.videoProfiles.last?.targetKbps, 4567)
+        XCTAssertEqual(transport.videoProfiles.last?.fps, 24)
+        send(frame)
+        try await video.expect([9, 9])
+        controller.updateQualityTier(to: .ultra)
+        try await block.expect([1, 2, 3])
+        XCTAssertEqual(transport.videoProfiles.last?.quality, "original")
+        transport.emit(.bitrateHint(targetKbps: 8765))
+        try await block.expect([1, 2, 3, 4])
+        XCTAssertEqual(transport.videoProfiles.last?.targetKbps, 8765)
+        controller.updateQualityTier(to: .smooth)
+        try await block.expect([1, 2, 3, 4, 5])
+        let beforeResume = try XCTUnwrap(transport.videoProfiles.last)
+        XCTAssertEqual(beforeResume.quality, "smooth")
+        transport.emit(.connectionDropped)
+        try await block.expect([1, 2, 3, 4, 5, 6])
+        XCTAssertEqual(transport.videoProfiles.last?.quality, "smooth")
+        XCTAssertEqual(transport.videoProfiles.last?.fps, initial.fps)
+        XCTAssertEqual(transport.videoProfiles.last?.targetKbps, beforeResume.targetKbps)
+        await controller.disconnect()
+    }
+
+    func testAudioQualityIsAppliedOnConnectLiveChangeModeSwitchAndResume() async throws {
+        let (controller, _, _, audio, transport) = makeController()
+        transport.succeedResumeOnAttempt = 1
+        XCTAssertEqual(controller.audioQuality, .khz24)
+        await controller.updateAudioQuality(to: .khz16)
+        XCTAssertTrue(transport.qualityCalls.isEmpty)
+        controller.audioToTVEnabled = true
+        await controller.connect(to: sampleTV)
+        XCTAssertEqual(transport.qualityCalls, [.khz16])
+        await controller.updateAudioQuality(to: .khz32)
+        XCTAssertEqual(transport.qualityCalls, [.khz16, .khz32])
+        XCTAssertEqual(audio.startCalls.count, 1)
+        XCTAssertTrue(transport.setAudioCalls.isEmpty)
+        await controller.switchMode(to: .mirror)
+        XCTAssertEqual(transport.qualityCalls, [.khz16, .khz32, .khz32])
+        await controller.updateAudioQuality(to: .khz48)
+        transport.emit(.connectionDropped)
+        for _ in 0..<120 {
+            if transport.qualityCalls.count == 5, case .streaming = controller.state { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertEqual(transport.qualityCalls, [.khz16, .khz32, .khz32, .khz48, .khz48])
+        XCTAssertTrue(audio.isRunning)
+        await controller.disconnect()
+    }
+
+    func testAudioChoiceChangedDuringHandshakeReachesReceiverBeforeFirstPacket() async throws {
+        for enabled in [true, false] {
+            let (controller, _, _, audio, transport) = makeController()
+            controller.audioToTVEnabled = !enabled
+            transport.holdHandshake = true
+            let connecting = Task { await controller.connect(to: sampleTV) }
+            var iterator = transport.pending.stream.makeAsyncIterator()
+            let pending = await iterator.next()
+            let resume = try XCTUnwrap(pending)
+            XCTAssertEqual(transport.lastConnectRequest?.audioEnabled, !enabled)
+            await controller.setAudioToTV(enabled)
+            XCTAssertFalse(audio.isRunning)
+            resume.resume()
+            await connecting.value
+            XCTAssertEqual(transport.setAudioCalls, [enabled])
+            XCTAssertEqual(audio.isRunning, enabled)
+            XCTAssertEqual(audio.startCalls.count, enabled ? 1 : 0)
+            await controller.disconnect()
+        }
+    }
+
     func testAudioToTVDefaultsToDisabledOnFreshControllerAndConnect() async throws {
         let (controller, _, _, audio, transport) = makeController()
         XCTAssertFalse(controller.audioToTVEnabled)
@@ -803,6 +961,67 @@ final class CastControllerTests: XCTestCase {
         XCTAssertFalse(audio.isRunning)
         XCTAssertEqual(controller.audioShareStatus, .off)
 
+        await controller.disconnect()
+    }
+
+    func testOldAudioCallbacksStayMutedAfterNewTapStartsOnSameVideo() async throws {
+        let (controller, _, _, audio, transport) = makeController()
+        let probe = MediaSendProbe()
+        transport.audioProbe = probe
+        controller.audioToTVEnabled = true
+        await controller.connect(to: sampleTV)
+        let old = try XCTUnwrap(audio.emitPacket)
+        await controller.setAudioToTV(false)
+        await controller.setAudioToTV(true)
+        old(EncodedAudioPacket(ptsMs: 1, payload: Data([0])))
+        audio.emitPacket?(EncodedAudioPacket(ptsMs: 2, payload: Data([0])))
+        try await probe.expect([2])
+        await controller.disconnect()
+    }
+
+    func testOldAudioStartupFailureCannotSilenceReplacementTap() async throws {
+        let (controller, _, _, audio, transport) = makeController()
+        let probe = MediaSendProbe()
+        transport.audioProbe = probe
+        await controller.connect(to: sampleTV)
+        audio.pauseThenFail = true
+        let first = Task { await controller.setAudioToTV(true) }
+        var iterator = audio.startGate.stream.makeAsyncIterator()
+        let pending = await iterator.next()
+        await controller.setAudioToTV(false)
+        await controller.setAudioToTV(true)
+        pending?.resume()
+        await first.value
+        XCTAssertEqual(controller.audioShareStatus, .systemAudioActive(localMuted: true))
+        audio.emitPacket?(EncodedAudioPacket(ptsMs: 2, payload: Data([0])))
+        try await probe.expect([2])
+        await controller.disconnect()
+    }
+
+    func testSwitchAndReconnectPreserveSessionClockAndRestoreAudioBeforePackets() async throws {
+        let (controller, _, capture, audio, transport) = makeController()
+        controller.audioToTVEnabled = true
+        await controller.connect(to: sampleTV)
+        let origin = controller.sessionClock.currentOriginNanoseconds
+        await controller.switchMode(to: .mirror)
+        XCTAssertEqual(controller.sessionClock.currentOriginNanoseconds, origin)
+        transport.succeedResumeOnAttempt = 1
+        capture.pauseStart = true
+        transport.emit(.connectionDropped)
+        var iterator = capture.startGate.stream.makeAsyncIterator()
+        let paused = await iterator.next()
+        XCTAssertFalse(audio.isRunning, "Restore local sound while no receiver can play it")
+        await controller.setAudioToTV(false)
+        await controller.setAudioToTV(true)
+        XCTAssertFalse(audio.isRunning)
+        paused?.resume()
+        for _ in 0..<100 {
+            if case .streaming = controller.state { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertEqual(controller.sessionClock.currentOriginNanoseconds, origin)
+        XCTAssertTrue(audio.isRunning)
+        XCTAssertEqual(transport.setAudioCalls, [true])
         await controller.disconnect()
     }
 
@@ -1158,23 +1377,113 @@ extension CastControllerTests {
         XCTAssertEqual(controller.audioShareStatus, .off)
     }
 
+    func testMediaSendQueueAudioKeepsSendingInOrderWhileVideoIsBlocked() async throws {
+        let transport = FakeCastTransport()
+        let video = MediaSendProbe(blocking: 1), audio = MediaSendProbe()
+        transport.videoProbe = video
+        transport.audioProbe = audio
+        let queue = MediaSendQueue(transport: transport)
+        defer { queue.close() }
+        queue.enqueueVideo(EncodedVideoFrame(frameID: 1, ptsMs: 10, isKeyFrame: true, codec: .h265, annexBData: Data([1])))
+        try await video.expect([], held: true)
+        queue.enqueueVideo(EncodedVideoFrame(frameID: 2, ptsMs: 20, isKeyFrame: false, codec: .h265, annexBData: Data([2])))
+        for pts: UInt32 in 1...12 {
+            queue.enqueueAudio(EncodedAudioPacket(ptsMs: pts, payload: Data([3])))
+        }
+        try await audio.expect(Array(1...12))
+        try await video.expect([], held: true)
+        await video.release()
+        try await video.expect([1, 2])
+        XCTAssertEqual(queue.stats.droppedAudioPackets, 0)
+    }
+
     func testMediaSendQueueClearPendingAudioPreservesQueuedVideoFrames() async throws {
         let transport = FakeCastTransport()
-        transport.videoSendDelay = .milliseconds(30)
-        let queue = MediaSendQueue(transport: transport, maxVideoFrames: 8, maxAudioPackets: 32)
-
-        // Enqueue a slow video frame first so the drain loop is busy, then enqueue audio + more video
+        let video = MediaSendProbe(blocking: 1), audio = MediaSendProbe(blocking: 11)
+        transport.videoProbe = video
+        transport.audioProbe = audio
+        let queue = MediaSendQueue(transport: transport)
+        defer { queue.close() }
         queue.enqueueVideo(EncodedVideoFrame(frameID: 1, ptsMs: 10, isKeyFrame: true, codec: .h265, annexBData: Data([1, 2])))
-        try await Task.sleep(for: .milliseconds(5))
-        queue.enqueueAudio(EncodedAudioPacket(ptsMs: 11, payload: Data([9, 9])))
-        queue.enqueueAudio(EncodedAudioPacket(ptsMs: 12, payload: Data([8, 8])))
         queue.enqueueVideo(EncodedVideoFrame(frameID: 2, ptsMs: 20, isKeyFrame: false, codec: .h265, annexBData: Data([3, 4])))
+        queue.enqueueAudio(EncodedAudioPacket(ptsMs: 11, payload: Data([9, 9])))
+        try await video.expect([], held: true)
+        try await audio.expect([], held: true)
+        queue.enqueueAudio(EncodedAudioPacket(ptsMs: 12, payload: Data([8, 8])))
         queue.clearPendingAudio()
+        // A fresh audio capture must work even before the cancelled send returns.
+        queue.enqueueAudio(EncodedAudioPacket(ptsMs: 13, payload: Data([7])))
+        try await audio.expect([13], held: true)
+        await audio.release()
+        await video.release()
+        try await audio.expect([13], cancelled: [11])
+        try await video.expect([1, 2])
+    }
 
-        try await Task.sleep(for: .milliseconds(120))
-        XCTAssertEqual(transport.sentVideoFrames.map(\.frameID), [1, 2])
-        XCTAssertEqual(transport.sentAudioPackets.count, 0)
-        queue.close()
+    func testMediaSendQueueResetAndCloseInvalidateBothStreams() async throws {
+        for closeFirst in [false, true] {
+            let transport = FakeCastTransport()
+            let video = MediaSendProbe(blocking: 1), audio = MediaSendProbe(blocking: 1)
+            transport.videoProbe = video
+            transport.audioProbe = audio
+            let old = ActiveCaptureToken(opID: 1, generation: 1)
+            let new = ActiveCaptureToken(opID: 2, generation: 2)
+            let active = ActiveCaptureTokenBox(old)
+            let queue = MediaSendQueue(transport: transport, activeTokenBox: active)
+            defer { queue.close() }
+            func send(_ id: UInt32, _ token: ActiveCaptureToken?) {
+                queue.enqueueVideo(EncodedVideoFrame(frameID: id, ptsMs: id, isKeyFrame: true,
+                                                    codec: .h264, annexBData: Data([1])), token: token)
+                queue.enqueueAudio(EncodedAudioPacket(ptsMs: id, payload: Data([2])), token: token)
+            }
+            send(1, old)
+            try await video.expect([], held: true)
+            try await audio.expect([], held: true)
+            send(2, old)
+            if closeFirst {
+                queue.close()
+                send(3, old)
+                await video.release()
+                await audio.release()
+                try await video.expect([], cancelled: [1])
+                try await audio.expect([], cancelled: [1])
+            }
+            active.set(new)
+            queue.reset()
+            send(0, nil)
+            send(4, old)
+            send(5, new)
+            if !closeFirst {
+                try await video.expect([5], held: true)
+                try await audio.expect([5], held: true)
+                await video.release()
+                await audio.release()
+            }
+            send(6, new)
+            try await video.expect([5, 6], cancelled: [1])
+            try await audio.expect([5, 6], cancelled: [1])
+        }
+    }
+
+    func testMediaSendQueueAudioOverflowKeepsNewestPacketsInOrderWithoutBlockingVideo() async throws {
+        let transport = FakeCastTransport()
+        let video = MediaSendProbe(), audio = MediaSendProbe(blocking: 1)
+        transport.videoProbe = video
+        transport.audioProbe = audio
+        let queue = MediaSendQueue(transport: transport, maxAudioPackets: 3)
+        defer { queue.close() }
+        queue.enqueueAudio(EncodedAudioPacket(ptsMs: 1, payload: Data([1])))
+        try await audio.expect([], held: true)
+        for pts: UInt32 in 2...8 {
+            queue.enqueueAudio(EncodedAudioPacket(ptsMs: pts, payload: Data([2])))
+        }
+        queue.enqueueVideo(EncodedVideoFrame(frameID: 1, ptsMs: 10, isKeyFrame: true, codec: .h265, annexBData: Data([1])))
+        try await video.expect([1])
+        await audio.release()
+        try await audio.expect([1, 6, 7, 8])
+        XCTAssertEqual(queue.stats.droppedAudioPackets, 4)
+        queue.reset(resetStats: true)
+        XCTAssertEqual(queue.stats.droppedAudioPackets, 0)
     }
 
     func testCertMismatchSetsPendingVerificationAndConfirmRetrustUpdatesStoreAndReconnects() async throws {
@@ -2478,22 +2787,28 @@ extension CastControllerTests {
 
         // Also verify MediaSendQueue drops in-flight queued frames/audio whose token was invalidated
         let queueTransport = FakeCastTransport()
-        queueTransport.videoSendDelay = .milliseconds(40)
+        let video = MediaSendProbe(blocking: 1), audioProbe = MediaSendProbe(blocking: 1)
+        queueTransport.videoProbe = video
+        queueTransport.audioProbe = audioProbe
         let tokenBox = ActiveCaptureTokenBox(ActiveCaptureToken(opID: 1, generation: 1))
         let queue = MediaSendQueue(transport: queueTransport, activeTokenBox: tokenBox)
         let oldToken = ActiveCaptureToken(opID: 1, generation: 1)
         let newToken = ActiveCaptureToken(opID: 1, generation: 2)
 
         queue.enqueueVideo(EncodedVideoFrame(frameID: 1, ptsMs: 1, isKeyFrame: true, codec: .h264, annexBData: Data([1])), token: oldToken)
+        queue.enqueueAudio(EncodedAudioPacket(ptsMs: 1, payload: Data([1])), token: oldToken)
+        try await video.expect([], held: true)
+        try await audioProbe.expect([], held: true)
         queue.enqueueVideo(EncodedVideoFrame(frameID: 2, ptsMs: 2, isKeyFrame: false, codec: .h264, annexBData: Data([2])), token: oldToken)
         queue.enqueueAudio(EncodedAudioPacket(ptsMs: 2, payload: Data([9, 9])), token: oldToken)
-        // Rotate active token while frame 1 is still sending -> queued frame 2 & audio must be dropped before transport send!
+        // Both streams are already sending 1. Neither may submit 2 after token rotation.
         tokenBox.set(newToken)
         queue.enqueueVideo(EncodedVideoFrame(frameID: 3, ptsMs: 3, isKeyFrame: true, codec: .h264, annexBData: Data([3])), token: newToken)
-        try await Task.sleep(for: .milliseconds(120))
-        XCTAssertFalse(queueTransport.sentVideoFrames.map(\.frameID).contains(2), "Stale queued video frame must be dropped before send")
-        XCTAssertTrue(queueTransport.sentAudioPackets.isEmpty, "Stale queued audio packet must be dropped before send")
-        XCTAssertTrue(queueTransport.sentVideoFrames.map(\.frameID).contains(3))
+        queue.enqueueAudio(EncodedAudioPacket(ptsMs: 3, payload: Data([3])), token: newToken)
+        await video.release()
+        await audioProbe.release()
+        try await video.expect([1, 3])
+        try await audioProbe.expect([1, 3])
         queue.close()
 
         await controller.disconnect()

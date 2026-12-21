@@ -656,6 +656,36 @@ impl MfVideoEncoder {
         self.current_bitrate_kbps
     }
 
+    pub fn video_rate_readback(&self) -> Option<quickscreen_win_kit::VideoRateReadback> {
+        use windows::Win32::Media::MediaFoundation::{
+            eAVEncCommonRateControlMode_GlobalLowDelayVBR, eAVEncCommonRateControlMode_GlobalVBR,
+            eAVEncCommonRateControlMode_LowDelayVBR, eAVEncCommonRateControlMode_PeakConstrainedVBR,
+            eAVEncCommonRateControlMode_UnconstrainedVBR,
+        };
+        let api = self.codec_api.as_ref()?;
+        let read = |key: &GUID| unsafe {
+            api.GetValue(key).ok().and_then(|v| u32::try_from(&v).ok())
+        };
+        let bitrate_mode = read(&CODECAPI_AVEncCommonRateControlMode).map(|value| {
+            if value == eAVEncCommonRateControlMode_CBR.0 as u32 {
+                "cbr"
+            } else if [
+                eAVEncCommonRateControlMode_PeakConstrainedVBR,
+                eAVEncCommonRateControlMode_UnconstrainedVBR,
+                eAVEncCommonRateControlMode_LowDelayVBR,
+                eAVEncCommonRateControlMode_GlobalVBR,
+                eAVEncCommonRateControlMode_GlobalLowDelayVBR,
+            ].iter().any(|mode| mode.0 as u32 == value) {
+                "vbr"
+            } else {
+                "unknown"
+            }
+        });
+        let target_kbps = read(&CODECAPI_AVEncCommonMeanBitRate)
+            .map(|bps| bps / 1000).filter(|kbps| (1..=1_000_000).contains(kbps));
+        Some(quickscreen_win_kit::VideoRateReadback { bitrate_mode, target_kbps })
+    }
+
     pub fn set_sample_fps(&mut self, fps: u32) {
         self.sample_fps = fps.max(1);
     }

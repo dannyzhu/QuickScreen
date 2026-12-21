@@ -135,6 +135,7 @@ if [[ "$SKIP_RUST" -eq 0 ]]; then
 
   export CARGO_TARGET_DIR="$CORE_DIR/target-android"
 
+  export ANDROID_NDK_HOME="$NDK_DIR" ANDROID_PLATFORM="android-$ANDROID_MIN_API"
   export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK_BIN/aarch64-linux-android${ANDROID_MIN_API}-clang"
   export CARGO_TARGET_AARCH64_LINUX_ANDROID_AR="$NDK_BIN/llvm-ar"
   export CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS="-C link-arg=-Wl,-soname,libquickscreen_core.so -C link-arg=-Wl,-z,max-page-size=16384"

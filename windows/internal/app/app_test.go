@@ -469,3 +469,72 @@ func TestPerformanceOptIn(t *testing.T) {
 		t.Fatal("missing base directory")
 	}
 }
+
+func (b *fakeBackend) SetAudioQuality(hz uint32) {
+	b.calls = append(b.calls, "audioQuality")
+	b.snap.AudioQualityHz = hz
+}
+
+func TestAudioQualitySelectionWhileStreaming(t *testing.T) {
+	be := &fakeBackend{}
+	a := New(Snapshot{}, be, nil)
+	if a.audioQualityChoice != "24 kHz · 80 kbps（默认）" {
+		t.Fatalf("old snapshot needs the default, got %q", a.audioQualityChoice)
+	}
+	s, err := ParseSnapshot("{\"audioToTvEnabled\":true,\"audioQualityHz\":48000,\"sessionState\":{\"kind\":\"streaming\"}}")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.ApplySnapshot(s)
+	if a.audioQualityChoice != "48 kHz · 160 kbps" {
+		t.Fatal(a.audioQualityChoice)
+	}
+	for i, hz := range []uint32{16000, 24000, 32000, 48000} {
+		a.selectAudioQuality([]string{"16 kHz · 48 kbps", "24 kHz · 80 kbps（默认）", "32 kHz 等效 · 112 kbps", "48 kHz · 160 kbps"}[i])
+		if a.Snap.AudioQualityHz != hz || be.snap.AudioQualityHz != hz || !a.Snap.AudioToTvEnabled {
+			t.Fatal("unexpected quality / route", hz, be.snap.AudioQualityHz)
+		}
+	}
+	a.selectAudioQuality("invalid")
+	if len(be.calls) != 4 {
+		t.Fatal(be.calls)
+	}
+}
+
+func TestAudioQualityMenusWhileStreaming(t *testing.T) {
+	for _, tray := range []bool{false, true} {
+		snap := sampleSnapshot()
+		snap.SessionState = SessionState{Kind: "streaming", Session: &ActiveCastSession{
+			Device: snap.Devices[0], Codec: "h264", Mode: "mirror", Width: 1920, Height: 1080, FPS: 30,
+		}}
+		snap.SelectedMode = "mirror"
+		snap.AudioToTvEnabled = true
+		be := &fakeBackend{snap: snap}
+		host := &fakeHost{}
+		a := New(snap, be, host)
+		tt := ui.NewTesterWith(a.View, 912, 1100, ui.TesterOptions{})
+		if tray {
+			tt = ui.NewTesterWith(func(c *ui.Context) {
+				a.TrayView(c, host.OpenMain, a.OpenQuickConnectModal, host.Quit)
+			}, 336, 460, ui.TesterOptions{})
+		}
+		tt.Frame()
+		if err := tt.Click("24 kHz · 80 kbps（默认）"); err != nil {
+			t.Fatal(tray, err, tt.Texts())
+		}
+		tt.Frame()
+		if err := tt.Click("32 kHz 等效 · 112 kbps"); err != nil {
+			t.Fatal(tray, err, tt.Texts())
+		}
+		tt.Frame()
+		if be.snap.AudioQualityHz != 32000 || !tt.HasText("32 kHz 等效采用 48 kHz 编码，音频带宽限制为 16 kHz。") {
+			t.Fatalf("tray=%v, quality=%v, controls %v", tray, be.snap.AudioQualityHz, tt.Texts())
+		}
+		snap.AudioToTvEnabled = false
+		a.ApplySnapshot(snap)
+		tt.Frame()
+		if tt.HasText("音质（双声道）") {
+			t.Fatalf("tray=%v, disabled selector still visible", tray)
+		}
+	}
+}

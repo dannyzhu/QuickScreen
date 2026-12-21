@@ -32,6 +32,22 @@ func TestEngineDemoLifecycle(t *testing.T) {
 	if raw["audioToTvEnabled"] != false {
 		t.Fatalf("expected audioToTvEnabled default false, got %v", raw["audioToTvEnabled"])
 	}
+	if raw["audioQualityHz"] != float64(24000) {
+		t.Fatalf("unexpected default audio quality: %v", raw["audioQualityHz"])
+	}
+	for _, hz := range []uint32{16000, 32000, 48000, 24000} {
+		data, err := eng.SetAudioQuality(context.Background(), hz)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var state map[string]any
+		if err := json.Unmarshal([]byte(data), &state); err != nil {
+			t.Fatal(err)
+		}
+		if state["audioQualityHz"] != float64(hz) || state["audioToTvEnabled"] != false {
+			t.Fatalf("quality change did not preserve the audio route at %d", hz)
+		}
+	}
 
 	if raw["autoReduceResolution"] != false {
 		t.Fatalf("expected automatic downscaling off by default, got %v", raw["autoReduceResolution"])

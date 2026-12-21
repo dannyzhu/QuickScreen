@@ -10,7 +10,7 @@ export const STYLE_LIMITS = {
   panelMarginLeftDp: { min: 0, max: 96, defaultValue: 24 },
   panelMarginRightDp: { min: 0, max: 96, defaultValue: 32 },
   panelBgOpacityPct: { min: 0, max: 100, defaultValue: 78 },
-  qrSizeDp: { min: 24, max: 180, defaultValue: 84 },
+  qrSizeDp: { min: 24, max: 180, defaultValue: 30 },
 };
 
 export function clampInt(value, min, max, fallback) {

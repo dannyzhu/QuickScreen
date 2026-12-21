@@ -222,6 +222,7 @@ int32_t qs_receiver_get_cert_sha256(
 );
 /* Opt-in preflight. Poll returns bytes, 0 waiting, -1 inactive, -2 too small, -3 drain decoder (run_id set). */
 int32_t qs_receiver_set_diagnostic_id(QsReceiverHandle *handle, const char *device_id);
+int32_t qs_receiver_attach_diagnostic_decoder(QsReceiverHandle *handle);
 int32_t qs_receiver_enable_diagnostics(QsReceiverHandle *handle, int32_t enabled);
 int32_t qs_receiver_poll_diagnostic_frame(QsReceiverHandle *handle, uint64_t *run_id, uint8_t *out, size_t capacity);
 int32_t qs_receiver_report_diagnostic_decode(QsReceiverHandle *handle, uint64_t run_id, uint32_t decoded_frames, uint64_t decode_total_us, int32_t hardware);
@@ -386,6 +387,14 @@ int32_t qs_sender_switch_mode(
     uint32_t height,
     uint32_t fps
 );
+/* Notify the receiver on encoder changes. Use smooth/hd/original, abr/cbr/vbr.
+ * Unknown fields are "unknown" or 0. Older receivers ignore the extension. */
+int32_t qs_sender_set_video_profile(QsSenderHandle *handle, const char *quality,
+                                    const char *bitrate_mode, uint32_t target_kbps, uint32_t fps);
+
+/* Direct Opus profile in Hz: 16000, 24000 (default), 32000 equivalent, 48000.
+ * Capture and decoded PCM interfaces remain 48000 Hz stereo S16LE. */
+int32_t qs_sender_set_audio_quality(QsSenderHandle *handle, uint32_t sample_rate);
 int32_t qs_sender_set_audio(QsSenderHandle *handle, uint8_t enabled);
 int32_t qs_sender_ping(QsSenderHandle *handle, uint64_t *out_rtt_us);
 int32_t qs_sender_get_session_credentials(

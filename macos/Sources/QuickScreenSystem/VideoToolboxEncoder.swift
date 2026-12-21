@@ -36,6 +36,7 @@ public final class VideoToolboxEncoder: @unchecked Sendable {
     private var nextRefresh: UInt32 = 1
     private var frameCounter: UInt32 = 0
     private var isInvalidated = false
+    private var rateControls = Controls()
 
     public static func recommendedBitrateKbps(
         width: Int,
@@ -103,7 +104,7 @@ public final class VideoToolboxEncoder: @unchecked Sendable {
         VTSessionSetProperty(vtSession, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
         VTSessionSetProperty(vtSession, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: fps))
         VTSessionSetProperty(vtSession, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: fps * (max(safeWidth, safeHeight) > 1920 ? 4 : 2)))
-        Self.applyBitrateProperties(kbps: effectiveBitrateKbps, to: vtSession)
+        rateControls = Self.applyBitrateProperties(kbps: effectiveBitrateKbps, to: vtSession)
         let clampedQuality = max(0.2, min(1.0, quality))
         VTSessionSetProperty(vtSession, key: kVTCompressionPropertyKey_Quality, value: NSNumber(value: clampedQuality))
         VTSessionSetProperty(vtSession, key: kVTCompressionPropertyKey_ColorPrimaries, value: kCVImageBufferColorPrimaries_ITU_R_709_2)
@@ -145,7 +146,8 @@ public final class VideoToolboxEncoder: @unchecked Sendable {
         let vtSession = session
         lock.unlock()
         guard let vtSession else { return }
-        Self.applyBitrateProperties(kbps: max(500, kbps), to: vtSession)
+        let applied = Self.applyBitrateProperties(kbps: kbps, to: vtSession)
+        lock.withLock { rateControls = applied }
     }
 
     public func updateQuality(bitrateKbps: Int, quality: Float) {
@@ -153,34 +155,52 @@ public final class VideoToolboxEncoder: @unchecked Sendable {
         let vtSession = session
         lock.unlock()
         guard let vtSession else { return }
-        Self.applyBitrateProperties(kbps: max(500, bitrateKbps), to: vtSession)
+        let applied = Self.applyBitrateProperties(kbps: bitrateKbps, to: vtSession)
+        lock.withLock { rateControls = applied }
         let clampedQuality = max(0.2, min(1.0, quality))
         VTSessionSetProperty(vtSession, key: kVTCompressionPropertyKey_Quality, value: NSNumber(value: clampedQuality))
     }
 
-    private static func applyBitrateProperties(kbps: Int, to vtSession: VTCompressionSession) {
+    private static func applyBitrateProperties(kbps: Int, to vtSession: VTCompressionSession) -> Controls {
         let clampedKbps = max(500, kbps)
         let bitsPerSec = clampedKbps * 1000
         let bytesPerSec = Double(bitsPerSec) / 8.0
-        VTSessionSetProperty(vtSession, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: bitsPerSec))
+        var controls = Controls()
+        controls.setAverageBitrate(kbps: clampedKbps, session: vtSession)
         let dataRateLimits: [NSNumber] = [
             NSNumber(value: Int((bytesPerSec * 1.5).rounded())),
             NSNumber(value: 1.0)
         ]
         VTSessionSetProperty(vtSession, key: kVTCompressionPropertyKey_DataRateLimits, value: dataRateLimits as CFArray)
+        return controls
     }
 
     // Bit assignments match the Windows MFT adapter. A successful property
     // write and a matching readback are independent observations.
-    struct Controls {
+    struct Controls: Sendable {
         var requested: UInt32 = 0
         var accepted: UInt32 = 0
         var verified: UInt32 = 0
+        var targetKbps: UInt32 = 0
+
+        mutating func setAverageBitrate(kbps: Int, session: VTCompressionSession) {
+            let key = kVTCompressionPropertyKey_AverageBitRate
+            let requestedRate = NSNumber(value: kbps * 1000)
+            requested |= 1
+            targetKbps = UInt32(clamping: kbps)
+            if VTSessionSetProperty(session, key: key, value: requestedRate) == noErr { accepted |= 1 }
+            var actual: Unmanaged<CFTypeRef>?
+            if VTSessionCopyProperty(session, key: key, allocator: kCFAllocatorDefault, valueOut: &actual) == noErr,
+               let rate = actual?.takeRetainedValue() as? NSNumber, rate.intValue >= 1000 {
+                targetKbps = UInt32(clamping: rate.intValue / 1000)
+                if rate == requestedRate { verified |= 1 }
+            }
+        }
     }
 
-    func configureSoftware(fps: Int, bitrate: Int, burst: Int, gop: Int, minQP: Int, quality: Float) -> Controls {
+    func configureSoftware(fps: Int, bitrate: Int, burst: Int, gop: Int, minQP: Int, quality: Float) {
         var result = Controls()
-        guard let session = lock.withLock({ self.session }) else { return result }
+        guard let session = lock.withLock({ self.session }) else { return }
         func set(_ bit: UInt32, _ key: CFString, _ value: CFTypeRef) {
             result.requested |= bit
             if VTSessionSetProperty(session, key: key, value: value) == noErr { result.accepted |= bit }
@@ -191,7 +211,7 @@ public final class VideoToolboxEncoder: @unchecked Sendable {
                 result.verified |= bit
             }
         }
-        set(1, kVTCompressionPropertyKey_AverageBitRate, NSNumber(value: bitrate * 1000))
+        result.setAverageBitrate(kbps: bitrate, session: session)
         let limits = [NSNumber(value: burst), NSNumber(value: 1.0 / 3)] as CFArray
         set(2, kVTCompressionPropertyKey_DataRateLimits, limits)
         set(4, kVTCompressionPropertyKey_MaxKeyFrameInterval, NSNumber(value: gop))
@@ -206,7 +226,7 @@ public final class VideoToolboxEncoder: @unchecked Sendable {
             set(16, kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kCFBooleanTrue)
         }
         set(32, kVTCompressionPropertyKey_ExpectedFrameRate, NSNumber(value: fps))
-        return result
+        lock.withLock { rateControls = result }
     }
 
     public func encode(pixelBuffer: CVPixelBuffer, ptsMs: UInt32, captureStartNs: UInt64? = nil,
@@ -217,6 +237,8 @@ public final class VideoToolboxEncoder: @unchecked Sendable {
             throw VideoEncoderError.invalidated
         }
         let request = nextRefresh == 0 ? stages.refreshRequest : nextRefresh
+        // A later bitrate change must not relabel frames still in VideoToolbox.
+        let applied = rateControls
         nextRefresh = 0
         lock.unlock()
 
@@ -250,6 +272,10 @@ public final class VideoToolboxEncoder: @unchecked Sendable {
             let end = DispatchTime.now().uptimeNanoseconds
             for var frame in emitted {
                 frame.timing = stages
+                frame.timing.targetKbps = applied.targetKbps
+                frame.timing.controlsRequested = applied.requested
+                frame.timing.controlsAccepted = applied.accepted
+                frame.timing.controlsVerified = applied.verified
                 frame.timing.refreshRequest = request
                 frame.timing.width = UInt32(self.encodedWidth)
                 frame.timing.height = UInt32(self.encodedHeight)

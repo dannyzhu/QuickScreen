@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import QuickScreenSystem
 
 @MainActor
 public final class QuickScreenAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
@@ -73,12 +74,17 @@ public final class QuickScreenAppDelegate: NSObject, NSApplicationDelegate, NSWi
         return .terminateLater
     }
 
+    // The receiver has the same title, but owns its delegate for full-screen transitions.
+    static var mainWindow: NSWindow? {
+        guard let windows = NSApp?.windows else { return nil }
+        return windows.first { $0.identifier?.rawValue == "main" }
+            ?? windows.first { $0.title == "QuickScreen" && !($0.delegate is ReceiverWindow) }
+    }
+
     public func attachCloseInterceptionToMainWindow() {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
-            for window in NSApp.windows where window.title == "QuickScreen" {
-                window.delegate = self
-            }
+            Self.mainWindow?.delegate = self
         }
     }
 }

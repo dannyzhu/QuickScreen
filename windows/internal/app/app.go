@@ -54,6 +54,7 @@ type App struct {
 	mirrorResChoice     string
 	windowResChoice     string
 	audioCheckbox       bool
+	audioQualityChoice  string
 	dualAudioCheckbox   bool
 	trayOnlyCheckbox    bool
 	autoReduceCheckbox  bool
@@ -101,6 +102,7 @@ func (a *App) syncControlsFromSnapshot() {
 	a.mirrorResChoice = ResolutionPresetLabel(a.Snap.MirrorResolutionPreset)
 	a.windowResChoice = ResolutionPresetLabel(a.Snap.WindowResolutionPreset)
 	a.audioCheckbox = a.Snap.AudioToTvEnabled
+	a.audioQualityChoice = audioQualityLabel(a.Snap.AudioQualityHz)
 	a.dualAudioCheckbox = a.Snap.DualAudioEnabled
 	a.trayOnlyCheckbox = a.Snap.TrayOnlyMode
 	a.autoReduceCheckbox = a.Snap.AutoReduceResolution

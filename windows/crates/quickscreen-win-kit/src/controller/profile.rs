@@ -19,6 +19,7 @@ struct Options {
     aspect: Option<MirrorAspectMode>,
     tier: Option<StreamQualityTier>,
     audio: Option<bool>,
+    audio_quality_hz: Option<u32>,
     dual: Option<bool>,
     fps: Option<u32>,
     adaptive: Option<bool>,
@@ -34,6 +35,7 @@ impl Options {
             aspect: Some(g.mirror_aspect_mode),
             tier: Some(g.quality_tier),
             audio: Some(g.audio_to_tv_enabled),
+            audio_quality_hz: Some(g.audio_quality_hz),
             dual: Some(g.dual_audio_enabled),
             fps: Some(fps),
             adaptive: Some(adaptive),
@@ -48,6 +50,9 @@ impl Options {
         g.mirror_aspect_mode = self.aspect.unwrap_or(g.mirror_aspect_mode);
         g.quality_tier = self.tier.unwrap_or(g.quality_tier);
         g.audio_to_tv_enabled = self.audio.unwrap_or(g.audio_to_tv_enabled);
+        if let Some(hz @ (16_000 | 24_000 | 32_000 | 48_000)) = self.audio_quality_hz {
+            g.audio_quality_hz = hz;
+        }
         g.dual_audio_enabled = self.dual.unwrap_or(g.dual_audio_enabled);
         *fps = self.fps.unwrap_or(*fps);
         *adaptive = self.adaptive.unwrap_or(*adaptive);

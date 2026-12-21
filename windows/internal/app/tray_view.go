@@ -166,6 +166,9 @@ func (a *App) TrayView(c *ui.Context, openMain func(), openQuickCode func(), qui
 					a.Be.SetAudioToTv(a.audioCheckbox)
 				}
 			}
+			if a.Snap.AudioToTvEnabled {
+				a.audioQualityPicker(c, p, "tray-audio-quality")
+			}
 
 			ui.Box(c).Height(1).Background(p.Border)
 

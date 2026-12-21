@@ -153,6 +153,7 @@ mkdir -p "$STAGE_DIR/vdd"
 
 cp "$EXE_PATH" "$STAGE_DIR/QuickScreen.exe"
 cp "$DLL_PATH" "$STAGE_DIR/Qsengine.dll"
+cp "$ROOT_DIR/android-tv/app/src/main/assets/licenses/Opus.txt" "$STAGE_DIR/Opus.txt"
 if [[ -f "$WIN_OUT/icon.png" ]]; then
   cp "$WIN_OUT/icon.png" "$STAGE_DIR/icon.png"
 elif [[ -f "$WIN_DIR/resources/icon.png" ]]; then

@@ -37,7 +37,6 @@ final class CaptureEncoder: @unchecked Sendable {
     private var appliedFPS = 0
     private var appliedRate = 0
     private var appliedGOP = 0
-    private var controls = VideoToolboxEncoder.Controls()
 
     init(width: Int, height: Int, fps: Int, codec: VideoCodec, bitrateKbps: Int,
          quality: Float, onFrame: @escaping @Sendable (EncodedVideoFrame) -> Void,
@@ -139,7 +138,7 @@ final class CaptureEncoder: @unchecked Sendable {
                 stages.scaleUs = (DispatchTime.now().uptimeNanoseconds - start) / 1000
             }
             if appliedFPS != plan.fps || appliedRate != plan.bitrate || appliedGOP != plan.gop {
-                controls = encoder.configureSoftware(fps: plan.fps, bitrate: plan.bitrate,
+                encoder.configureSoftware(fps: plan.fps, bitrate: plan.bitrate,
                                                      burst: plan.burst, gop: plan.gop > 2 * plan.fps ? 12 * plan.fps : plan.gop, minQP: plan.minQP,
                                                      quality: quality)
                 appliedGOP = plan.gop
@@ -151,11 +150,7 @@ final class CaptureEncoder: @unchecked Sendable {
             stages.burstBytes = UInt32(plan.burst)
             stages.gopFrames = UInt32(plan.gop)
             stages.minQP = UInt32(plan.minQP)
-            stages.controlsRequested = controls.requested
-            stages.controlsAccepted = controls.accepted
-            stages.controlsVerified = controls.verified
         }
-        stages.targetKbps = UInt32(clamping: software ? appliedRate : feedback.bitrate)
         do {
             try encoder.encode(pixelBuffer: pixel, ptsMs: pending.pts, captureStartNs: pending.start, stages: stages)
             // Some software sessions ignore MaxFrameDelayCount and buffer

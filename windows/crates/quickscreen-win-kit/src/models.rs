@@ -1383,6 +1383,7 @@ pub struct UiAppStateSnapshot {
     pub quality_tier: StreamQualityTier,
     pub quality_detail_description: String,
     pub audio_to_tv_enabled: bool,
+    pub audio_quality_hz: u32,
     pub dual_audio_enabled: bool,
     pub audio_share_status: AudioShareStatus,
     pub vdd_status: VddDriverStatus,

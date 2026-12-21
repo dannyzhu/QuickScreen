@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{CStr, CString};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::os::raw::c_char;
@@ -475,11 +475,50 @@ pub struct QsSenderHandle {
     _private: [u8; 0],
 }
 
+// A slow video consumer must never back up audio. Session boundaries and
+// audio records are processed in the same broadcast order, even when the
+// platform polls control and audio from separate threads.
+#[derive(Default)]
+struct AudioInbox {
+    frames: Mutex<VecDeque<AssembledFrame>>,
+    ready: tokio::sync::Notify,
+}
+
+impl AudioInbox {
+    fn push(&self, frame: AssembledFrame) {
+        let Ok(mut pending) = self.frames.lock() else { return };
+        if pending.len() == 128 { pending.pop_front(); }
+        pending.push_back(frame);
+        drop(pending);
+        self.ready.notify_one();
+    }
+
+    fn clear(&self) {
+        if let Ok(mut pending) = self.frames.lock() { pending.clear(); }
+    }
+
+    async fn poll(&self, ms: u32, mut shutdown: watch::Receiver<bool>) -> Result<Option<AssembledFrame>, i32> {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(u64::from(ms));
+        loop {
+            if *shutdown.borrow() { return Err(QS_ERR_CLOSED); }
+            if let Some(frame) = self.frames.lock().map_err(|_| QS_ERR_CLOSED)?.pop_front() {
+                return Ok(Some(frame));
+            }
+            if ms == 0 { return Ok(None); }
+            tokio::select! {
+                _ = shutdown.changed() => return Err(QS_ERR_CLOSED),
+                _ = tokio::time::sleep_until(deadline) => return Ok(None),
+                _ = self.ready.notified() => {}
+            }
+        }
+    }
+}
+
 struct ReceiverEntry {
     cert_sha256: String,
     server: tokio::sync::RwLock<Option<ReceiverServer>>,
     video_rx: tokio::sync::Mutex<mpsc::Receiver<AssembledFrame>>,
-    audio_rx: tokio::sync::Mutex<mpsc::Receiver<AssembledFrame>>,
+    audio_rx: Arc<AudioInbox>,
     event_rx: tokio::sync::Mutex<mpsc::Receiver<String>>,
     media_pump_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     control_pump_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
@@ -1065,21 +1104,31 @@ pub unsafe extern "C" fn qs_receiver_start_with_tls(
     let mut media_events = server.subscribe_events();
     let mut control_events = server.subscribe_control_events();
     let (video_tx, video_rx) = mpsc::channel(128);
-    let (audio_tx, audio_rx) = mpsc::channel(128);
+    let audio_rx = Arc::new(AudioInbox::default());
+    let audio_tx = Arc::clone(&audio_rx);
     let (event_tx, event_rx) = mpsc::channel(256);
     let (shutdown_tx, _) = watch::channel(false);
 
     let media_pump_task = rt.spawn(async move {
+        let mut audio_enabled = false;
         loop {
             match media_events.recv().await {
                 Ok(ReceiverEvent::VideoFrame(f)) => {
                     let _ = video_tx.try_send(f);
                 }
-                Ok(ReceiverEvent::AudioFrame(f)) => {
-                    let _ = audio_tx.try_send(f);
+                Ok(ReceiverEvent::AudioFrame(f)) if audio_enabled => audio_tx.push(f),
+                Ok(ReceiverEvent::SessionConnected { audio_enabled: enabled, .. })
+                | Ok(ReceiverEvent::AudioToggled { enabled, .. }) => {
+                    audio_tx.clear();
+                    audio_enabled = enabled;
                 }
+                Ok(ReceiverEvent::SessionEnded { .. } | ReceiverEvent::ClientPreempted { .. }) => {
+                    audio_enabled = false;
+                    audio_tx.clear();
+                }
+                Ok(ReceiverEvent::ReconnectGraceStarted { .. } | ReceiverEvent::SessionResumed { .. })
+                | Err(broadcast::error::RecvError::Lagged(_)) => audio_tx.clear(),
                 Ok(_) => {}
-                Err(broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(broadcast::error::RecvError::Closed) => break,
             }
         }
@@ -1105,7 +1154,7 @@ pub unsafe extern "C" fn qs_receiver_start_with_tls(
         cert_sha256,
         server: tokio::sync::RwLock::new(Some(server)),
         video_rx: tokio::sync::Mutex::new(video_rx),
-        audio_rx: tokio::sync::Mutex::new(audio_rx),
+        audio_rx,
         event_rx: tokio::sync::Mutex::new(event_rx),
         media_pump_task: Mutex::new(Some(media_pump_task)),
         control_pump_task: Mutex::new(Some(control_pump_task)),
@@ -1316,32 +1365,7 @@ pub unsafe extern "C" fn qs_receiver_poll_audio_frame(
         Ok(e) => e,
         Err(rc) => return rc,
     };
-    let mut shutdown_rx = entry.shutdown_tx.subscribe();
-    let res = shared_runtime().block_on(async {
-        let mut rx = entry.audio_rx.lock().await;
-        if let Ok(frame) = rx.try_recv() {
-            return Ok(Some(frame));
-        }
-        if *shutdown_rx.borrow() {
-            return Err(QS_ERR_CLOSED);
-        }
-        tokio::select! {
-            _ = async {
-                while shutdown_rx.changed().await.is_ok() {
-                    if *shutdown_rx.borrow() {
-                        break;
-                    }
-                }
-            } => Err(QS_ERR_CLOSED),
-            res = tokio::time::timeout(Duration::from_millis(u64::from(timeout_ms)), rx.recv()) => {
-                match res {
-                    Ok(Some(frame)) => Ok(Some(frame)),
-                    Ok(None) => Err(QS_ERR_CLOSED),
-                    Err(_) => Ok(None),
-                }
-            }
-        }
-    });
+    let res = shared_runtime().block_on(entry.audio_rx.poll(timeout_ms, entry.shutdown_tx.subscribe()));
     match res {
         Ok(Some(frame)) => {
             *out_frame = QsMediaFrame::from_assembled(frame);
@@ -2320,6 +2344,57 @@ pub unsafe extern "C" fn qs_sender_set_audio(handle: *mut QsSenderHandle, enable
     })
 }
 
+/// Reports the active video encoder settings to a compatible receiver.
+///
+/// # Safety
+/// Pass a sender handle and valid NUL-terminated strings for both fields.
+#[no_mangle]
+pub unsafe extern "C" fn qs_sender_set_video_profile(
+    handle: *mut QsSenderHandle,
+    quality: *const c_char,
+    bitrate_mode: *const c_char,
+    target_kbps: u32,
+    fps: u32,
+) -> i32 {
+    let entry = match lookup_sender(handle) {
+        Ok(e) => e,
+        Err(rc) => return rc,
+    };
+    let quality = match cstr_to_str(quality) {
+        Ok(value) => value,
+        Err(rc) => return rc,
+    };
+    let mode = match cstr_to_str(bitrate_mode) {
+        Ok(value) => value,
+        Err(rc) => return rc,
+    };
+    shared_runtime().block_on(async {
+        let guard = entry.client.read().await;
+        let Some(client) = guard.as_ref() else { return QS_ERR_CLOSED };
+        match client.set_video_profile(quality, mode, target_kbps, fps).await {
+            Ok(()) => QS_OK,
+            Err(SessionError::Closed) => QS_ERR_CLOSED,
+            Err(_) => QS_ERR_INVALID_INPUT,
+        }
+    })
+}
+
+/// Selects the Direct encoder profile; legacy routes keep PCM.
+/// # Safety
+/// The handle must be a sender handle.
+#[no_mangle]
+pub unsafe extern "C" fn qs_sender_set_audio_quality(handle: *mut QsSenderHandle, sample_rate: u32) -> i32 {
+    let entry = match lookup_sender(handle) {
+        Ok(e) => e,
+        Err(rc) => return rc,
+    };
+    shared_runtime().block_on(async {
+        let guard = entry.client.read().await;
+        let Some(client) = guard.as_ref() else { return QS_ERR_CLOSED };
+        if client.set_audio_quality(sample_rate).await { QS_OK } else { QS_ERR_INVALID_INPUT }
+    })
+}
+
 /// Measures control-channel round-trip time in microseconds via `PING`/`PONG`.
 ///
 /// # Safety
@@ -2612,6 +2687,16 @@ pub unsafe extern "C" fn qs_receiver_set_diagnostic_id(
         return -1;
     }
     g.set_identity(id);
+    0
+}
+
+/// Advertise offscreen decode only when a media consumer has been installed.
+#[no_mangle]
+pub extern "C" fn qs_receiver_attach_diagnostic_decoder(handle: *mut QsReceiverHandle) -> i32 {
+    let Some(g) = diagnostic_gate(handle) else {
+        return -1;
+    };
+    g.attach_decoder();
     0
 }
 

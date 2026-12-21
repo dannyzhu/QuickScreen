@@ -129,6 +129,7 @@ impl VirtualDisplayBackend for MockVdd {
 }
 
 struct MockCapture {
+    rate_readback: Mutex<Option<quickscreen_win_kit::VideoRateReadback>>,
     review_pause: AtomicBool,
     review_started: tokio::sync::Notify,
     review_resume: tokio::sync::Notify,
@@ -142,6 +143,7 @@ struct MockCapture {
 impl MockCapture {
     fn new() -> Arc<Self> {
         Arc::new(Self {
+            rate_readback: Mutex::default(),
             review_pause: AtomicBool::new(false),
             review_started: tokio::sync::Notify::new(),
             review_resume: tokio::sync::Notify::new(),
@@ -156,6 +158,10 @@ impl MockCapture {
 
 #[async_trait]
 impl ScreenCaptureBackend for MockCapture {
+    fn video_rate_readback(&self) -> Option<quickscreen_win_kit::VideoRateReadback> {
+        *self.rate_readback.lock().unwrap()
+    }
+
     async fn start_capture(
         &self,
         target: CaptureTarget,
@@ -1627,4 +1633,146 @@ async fn probe_identity_mismatch_suspends_without_replacing_pin_or_preferences()
     c.record_probe_identity(&a, None, true);
     c.select_device(Some(a.id.clone()));
     assert_eq!(c.build_ui_snapshot().profile_status, "enabled");
+}
+
+#[tokio::test]
+async fn audio_quality_defaults_and_persists_only_for_selected_profile() {
+    let dir = TempDir::new().unwrap();
+    let coord = profile_coordinator(&dir);
+    let device = DiscoveredDevice::new("audio-room", "Room", "192.0.2.10");
+    coord.discovery.upsert(device.clone());
+    coord.select_device(Some(device.id.clone()));
+    coord.record_probe_identity(&device, Some(&"ab".repeat(32)), false);
+    assert_eq!(coord.build_ui_snapshot().audio_quality_hz, 24_000);
+    for hz in [16_000, 24_000, 32_000, 48_000] {
+        coord.controller.set_audio_quality(hz).await;
+        assert_eq!(coord.build_ui_snapshot().audio_quality_hz, hz);
+    }
+    coord.controller.set_audio_quality(44_100).await;
+    assert_eq!(coord.build_ui_snapshot().audio_quality_hz, 48_000);
+    coord.device_profile(&device.id, "save", 0, 0).unwrap();
+    drop(coord);
+    let coord = profile_coordinator(&dir);
+    assert_eq!(coord.build_ui_snapshot().audio_quality_hz, 24_000);
+    coord.discovery.upsert(device.clone());
+    coord.select_device(Some(device.id.clone()));
+    assert_eq!(coord.build_ui_snapshot().audio_quality_hz, 48_000);
+    assert!(!coord.build_ui_snapshot().audio_to_tv_enabled);
+    coord.select_device(None);
+    assert_eq!(coord.build_ui_snapshot().audio_quality_hz, 24_000);
+}
+
+#[tokio::test]
+async fn video_profile_tracks_encoder_updates_and_resume_without_new_pictures() {
+    async fn expect(server: &ReceiverServer, quality: &str, mode: &str, kbps: u32, fps: u32) {
+        let last = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let v = serde_json::to_value(server.session_stats().await.unwrap()).unwrap();
+                if v["video_quality"] == quality && v["video_bitrate_mode"] == mode
+                    && v["video_target_kbps"] == kbps && v["video_fps"] == fps { break }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await;
+        assert!(last.is_ok(), "Expected {quality} {mode} {kbps} kbps at {fps} fps");
+    }
+    let dir = TempDir::new().unwrap();
+    let certs = Arc::new(TrustedDeviceCertStore::with_path(dir.path().join("certs.json")));
+    let server = start_receiver(None, CorePreemptionPolicy::LastWins, Duration::from_secs(5), None).await;
+    let transport = Arc::new(CoreSenderTransport::new(certs.clone()));
+    let capture = MockCapture::new();
+    let controller = CastController::new(
+        MockVdd::installed(), capture.clone(), MockAudio::new(false), transport.clone(), Some(certs),
+        make_displays(), make_windows(), SessionMediaClock::new(),
+        CastControllerConfig { grace_tick_interval: Duration::from_millis(80), ..Default::default() },
+    );
+    controller.connect(device_for_server("profile", &server, "1920x1080@60")).await;
+    let config = capture.starts.lock().unwrap()[0].clone();
+    expect(&server, "hd", "abr", config.bitrate_kbps, config.fps).await;
+    let send = capture.last_on_frame.lock().unwrap().clone().unwrap();
+    let frame = EncodedVideoFrame {
+        frame_id: 3, pts_ms: 32, is_keyframe: false, is_codec_config: false,
+        encoder: quickscreen_win_kit::EncoderKind::Software,
+        timing: quickscreen_win_kit::FrameTiming {
+            target_kbps: 4567, fps: 24, controls_requested: 65, controls_verified: 65,
+            ..Default::default()
+        },
+        encoded_at: None, codec: config.codec, annex_b_data: vec![0, 0, 0, 1, 0x41],
+    };
+    send(frame.clone());
+    expect(&server, "hd", "cbr", 4567, 24).await;
+    *capture.rate_readback.lock().unwrap() = Some(quickscreen_win_kit::VideoRateReadback {
+        bitrate_mode: Some("vbr"), target_kbps: Some(4350),
+    });
+    send(frame);
+    expect(&server, "hd", "vbr", 4350, 24).await;
+    controller.update_quality_tier(StreamQualityTier::Ultra);
+    let requested = controller.snapshot().telemetry.bitrate_kbps;
+    expect(&server, "original", "vbr", requested, 24).await;
+    controller.update_quality_tier(StreamQualityTier::Smooth);
+    let smooth = controller.snapshot().telemetry.bitrate_kbps;
+    expect(&server, "smooth", "vbr", smooth, 24).await;
+    let mut events = server.subscribe_control_events();
+    transport.drop_connection_abruptly_for_test().await;
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while !matches!(events.recv().await, Ok(ReceiverEvent::SessionResumed { .. })) {}
+    }).await.unwrap();
+    expect(&server, "smooth", "abr", smooth, config.fps).await;
+    controller.disconnect().await;
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn audio_quality_applies_before_first_packet_live_and_after_resume() {
+    use quickscreen_win_kit::CastTransport;
+    let dir = TempDir::new().unwrap();
+    let certs = Arc::new(TrustedDeviceCertStore::with_path(dir.path().join("certs.json")));
+    let server = start_receiver(None, CorePreemptionPolicy::LastWins, Duration::from_secs(5), None).await;
+    let transport = Arc::new(CoreSenderTransport::new(certs.clone()));
+    let audio = MockAudio::new(false);
+    let controller = CastController::new(
+        MockVdd::installed(), MockCapture::new(), audio.clone(), transport.clone(), Some(certs),
+        make_displays(), make_windows(), SessionMediaClock::new(),
+        CastControllerConfig { grace_tick_interval: Duration::from_millis(80), ..Default::default() },
+    );
+    controller.set_audio_to_tv(true).await;
+    controller.set_audio_quality(16_000).await;
+    controller.connect(device_for_server("audio-tier", &server, "1920x1080@60")).await;
+    let session = server.session_stats().await.unwrap().session_id;
+    for (i, (hz, kbps)) in [(16_000, 48), (24_000, 80), (32_000, 112), (48_000, 160), (48_000, 160)]
+        .into_iter().enumerate()
+    {
+        if i == 4 {
+            let mut events = server.subscribe_control_events();
+            transport.drop_connection_abruptly_for_test().await;
+            tokio::time::timeout(Duration::from_secs(4), async {
+                while !matches!(events.recv().await, Ok(ReceiverEvent::SessionResumed { .. })) {}
+                while !matches!(controller.state(), CastSessionState::Streaming { .. }) {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.unwrap();
+        } else if i != 0 {
+            controller.set_audio_quality(hz).await;
+            assert_eq!(audio.started_scopes.lock().unwrap().len(), 1);
+        }
+        let before = server.session_stats().await.unwrap().audio.rx_audio_wire_frames;
+        transport.send_audio_packet(&EncodedAudioPacket {
+            pts_ms: i as u32 * 10,
+            sample_rate: 48_000,
+            channels: 2,
+            payload: vec![0x11; 1920],
+        }).await;
+        let stats = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let stats = server.session_stats().await.unwrap();
+                if stats.audio.rx_audio_wire_frames > before { break stats; }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.unwrap();
+        assert_eq!(stats.session_id, session);
+        assert_eq!(stats.audio.audio_sample_rate, hz, "round {i}");
+        assert_eq!(stats.audio.audio_target_kbps, kbps);
+        assert_eq!(stats.audio.audio_codec, "opus");
+    }
+    controller.disconnect().await;
+    server.shutdown().await;
 }

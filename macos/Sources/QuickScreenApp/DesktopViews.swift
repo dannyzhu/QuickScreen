@@ -1,39 +1,252 @@
+import CoreImage.CIFilterBuiltins
 import QuickScreenKit
 import QuickScreenSystem
 import SwiftUI
 
-struct DesktopReceiverView: View {
-    let receiver: DesktopReceiver
+struct ReceiverDisplayModePicker: View {
+    @Binding var selection: MacReceiver.DisplayMode
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            Label("接收服务", systemImage: "rectangle.inset.filled.and.person.filled")
-                .font(.title2.bold())
-            GroupBox {
-                VStack(alignment: .leading, spacing: 12) {
-                    Toggle("允许局域网设备检测这台 Mac", isOn: Binding(
-                        get: { receiver.enabled }, set: { _ in receiver.toggle() }
-                    ))
-                    .toggleStyle(.switch)
-                    .disabled(receiver.changing)
-                    Text(receiver.changing ? "正在切换…" : receiver.status)
-                        .foregroundStyle(.secondary).textSelection(.enabled)
-                    Divider()
-                    HStack {
-                        Button("在浏览器中打开设置") { receiver.settings() }
-                            .buttonStyle(.borderedProminent)
-                        Button("刷新状态") { receiver.refresh() }
-                            .disabled(!receiver.enabled)
-                    }
-                    .disabled(receiver.changing)
-                }.padding(12)
-            }
-            Text("本版接收服务仅支持网络诊断，暂不能接收普通投屏。每次启动默认关闭，锁屏、休眠或退出会停止服务。")
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+        Picker("窗口显示方式", selection: $selection) {
+            Text("窗口").tag(MacReceiver.DisplayMode.window)
+            Text("全屏").tag(MacReceiver.DisplayMode.fullscreen)
+            Text("画中画").tag(MacReceiver.DisplayMode.pip)
         }
-        .frame(width: 464)
-        .onAppear { receiver.refresh() }
+    }
+}
+
+struct DesktopReceiverView: View {
+    @Bindable var receiver: DesktopReceiver
+    private var session: MacReceivingSession { receiver.session }
+    private var config: MacReceiver.Settings { session.service.settings }
+    @State private var screens = NSScreen.screens
+    @State private var screenID: UInt32?
+    @State private var showingCode = false
+    @State private var copied = false
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 18) {
+                adaptiveRow {
+                    HStack(spacing: 14) {
+                        Image(systemName: "display.and.arrow.down")
+                            .font(.system(size: 28)).foregroundStyle(Color.accentColor)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(config.broadcastName).font(.title2.bold()).lineLimit(1)
+                            Text(receiver.status)
+                                .foregroundStyle(session.service.configurationInvalid || receiver.errorMessage != nil
+                                                 ? Color.orange : Color.secondary)
+                        }
+                    }
+                    Spacer(minLength: 0)
+                    Toggle("允许接收投屏", isOn: $receiver.requested)
+                        .toggleStyle(.switch)
+                }
+                GroupBox {
+                    VStack(alignment: .leading, spacing: 12) {
+                        if let d = session.service.endpoint {
+                            let address = DesktopReceiver.address(d)
+                            adaptiveRow {
+                                if let code = d.quickConnectCode {
+                                    Text(code).font(.title.monospaced().bold()).foregroundStyle(Color.accentColor)
+                                }
+                                HStack(spacing: 12) {
+                                    Text(verbatim: address).monospacedDigit()
+                                    Button(copied ? "已复制" : "复制地址") {
+                                        NSPasteboard.general.clearContents()
+                                        NSPasteboard.general.setString(address, forType: .string)
+                                        copied = true
+                                    }
+                                }
+                                Spacer(minLength: 0)
+                                if let pin = session.service.temporaryPin, session.source.isEmpty {
+                                    Text("PIN  " + pin).font(.headline.monospaced())
+                                }
+                            }.textSelection(.enabled)
+                            Divider()
+                        }
+                        adaptiveRow {
+                            health("Direct", true, session.enabled)
+                            Spacer(minLength: 0)
+                            health("AirPlay", config.airPlay, session.airReady)
+                            Spacer(minLength: 0)
+                            health("DLNA", config.dlna, session.dlnaReady)
+                        }
+                        if session.service.requiresPin {
+                            Text("启用 PIN 时仅允许 Direct 投屏。").font(.callout).foregroundStyle(.secondary)
+                        } else if config.airPlay && !session.air.isAvailable {
+                            Text("AirPlay 需要独立安装接收组件。").font(.callout).foregroundStyle(.secondary)
+                        }
+                    }.padding(12)
+                }
+                if !session.source.isEmpty { controls }
+                GroupBox {
+                    VStack(alignment: .leading, spacing: 12) {
+                        displaySettings
+                        if session.display.screenUnavailable {
+                            Text("指定显示器已断开，接收已停止。请选择显示器后重新开启。").foregroundStyle(.orange)
+                        }
+                        Divider()
+                        adaptiveRow {
+                            Menu("待机素材") {
+                                if session.service.wallpaperURLs.isEmpty {
+                                    Button("选择图片或轮播文件夹…") { receiver.chooseAsset() }
+                                } else {
+                                    Button("在 Web 设置管理轮播图片…") { receiver.settings() }
+                                }
+                                if session.service.logoURL == nil {
+                                    Button("选择标志…") { receiver.chooseAsset(logo: true) }
+                                } else {
+                                    Button("在 Web 设置管理标志…") { receiver.settings() }
+                                }
+                                if session.nativeLogo != nil {
+                                    Button("移除标志") { receiver.clearAsset(logo: true) }
+                                }
+                            }.fixedSize()
+                            if session.wallpaper != nil && session.service.wallpaperURLs.isEmpty { Button("恢复默认背景") { receiver.clearAsset() } }
+                            Spacer()
+                            if session.standbyHidden && config.showStandby {
+                                Button("重开待机画面") { session.showStandby() }
+                            }
+                            if let window = session.display.window {
+                                Button("前往接收画面") { window.makeKeyAndOrderFront(nil) }
+                            }
+                        }
+                    }.padding(12)
+                }
+                HStack {
+                    Button("在浏览器中打开设置") { receiver.settings() }.buttonStyle(.borderedProminent)
+                    Button("刷新状态") { receiver.refresh() }.disabled(!session.enabled)
+                }
+                Text("每次启动时，接收服务默认关闭。请仅在可信网络开启接收。锁屏或休眠将断开会话，解锁后恢复等待。")
+                    .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }.frame(maxWidth: 620).padding(.horizontal, 18).padding(.vertical, 22).frame(maxWidth: .infinity)
+        }
+        .onAppear { screenID = session.display.screenID }
+        .onChange(of: session.service.endpoint.map { DesktopReceiver.address($0) }) { _, _ in copied = false }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)) { _ in
+            screens = NSScreen.screens
+        }
+    }
+
+    private func adaptiveRow<Content: View>(@ViewBuilder content: () -> Content) -> some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 12, content: content)
+            VStack(alignment: .leading, spacing: 10, content: content)
+        }
+    }
+
+    private var displaySettings: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            adaptiveRow {
+                Toggle("显示待机画面", isOn: $receiver.showStandby)
+                    .toggleStyle(.switch)
+                    .disabled(session.service.configurationInvalid)
+                Spacer(minLength: 0)
+                Picker("显示器", selection: $screenID) {
+                    Text("当前主显示器").tag(UInt32?.none)
+                    ForEach(screens, id: \.self) { screen in
+                        Text(screen.localizedName).tag((screen.deviceDescription[.init("NSScreenNumber")] as? NSNumber)?.uint32Value)
+                    }
+                }
+                .frame(maxWidth: 260)
+                .onChange(of: screenID) { _, id in session.display.screenID = id }
+            }
+            Text(config.showStandby
+                 ? "投屏结束后回到待机画面，恢复下方选择的显示方式。"
+                 : "空闲时隐藏接收窗口，收到投屏后按下方选择的方式显示。")
+                .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            adaptiveRow {
+                Text("显示方式")
+                ReceiverDisplayModePicker(selection: $receiver.preferredDisplayMode)
+                    .labelsHidden().pickerStyle(.segmented)
+            }.disabled(session.service.configurationInvalid)
+            adaptiveRow {
+                Toggle("始终置顶", isOn: $receiver.alwaysOnTop)
+                Toggle("显示调试信息", isOn: $receiver.debug)
+            }
+            .toggleStyle(.checkbox)
+            .disabled(session.service.configurationInvalid)
+        }
+    }
+
+    private func health(_ name: String, _ allowed: Bool, _ running: Bool) -> some View {
+        let direct = name == "Direct"
+        let restricted = !direct && (session.service.requiresPin || session.service.connected && config.policy == .firstLocked)
+        let paused = restricted || session.service.sending || name == "AirPlay" && session.source == "DLNA" && config.policy == .firstLocked
+        let state = !allowed ? "已禁用" : !session.enabled ? "未开启" : paused ? "已暂停" : running ? "可用" : "不可用"
+        return HStack(spacing: 6) {
+            Circle().fill(state == "可用" ? Color.green : state == "不可用" ? .orange : .secondary).frame(width: 8, height: 8)
+            Text(name).bold()
+            Text(state).font(.callout).foregroundStyle(.secondary)
+        }
+    }
+
+    private var controls: some View {
+        GroupBox {
+            VStack(spacing: 12) {
+                HStack {
+                    Text(session.source).bold()
+                    if session.source == "Direct" {
+                        Text(verbatim: "\(session.service.width) × \(session.service.height) · \(session.service.codec.rawValue.uppercased())")
+                    }
+                    Spacer()
+                    Button(session.remote.isActive ? "撤销遥控" : "手机遥控") {
+                        if session.remote.isActive { session.remote.revoke() }
+                        else { receiver.grantRemote(); showingCode = session.remote.url != nil }
+                    }
+                    .popover(isPresented: $showingCode) {
+                        VStack {
+                            if let url = session.remote.url, let code = Self.qrCode(url) {
+                                Image(nsImage: code).interpolation(.none).resizable().frame(width: 196, height: 196).padding(12).background(.white)
+                                Text("可信局域网内扫码 · 90 秒内有效")
+                                Text("仅控制本次播放，最长 30 分钟。").foregroundStyle(.secondary)
+                            } else { Text(session.remote.isActive ? "已授权遥控" : "二维码已失效") }
+                        }.padding()
+                    }
+                    Button("结束接收", role: .destructive) { session.endSession() }
+                }
+                ReceiverMediaControls(session: session)
+            }.padding(12)
+        }
+    }
+
+    private static func qrCode(_ url: URL) -> NSImage? {
+        let filter = CIFilter.qrCodeGenerator()
+        filter.message = Data(url.absoluteString.utf8)
+        guard let image = filter.outputImage?.transformed(by: .init(scaleX: 6, y: 6)),
+              let cg = CIContext().createCGImage(image, from: image.extent) else { return nil }
+        return NSImage(cgImage: cg, size: .zero)
+    }
+}
+
+struct ReceiverMediaControls: View {
+    let session: MacReceivingSession
+    private var player: ReceiverPlayer { session.player }
+    var body: some View {
+        let state = session.controls
+        VStack {
+            HStack {
+                if state.isActive {
+                    Button(state.isPlaying ? "暂停" : "继续") { player.isPlaying ? player.pause() : player.resume() }
+                    if state.duration > 0 {
+                        Slider(value: Binding(get: { state.position }, set: { player.seek($0) }), in: 0...state.duration)
+                            .accessibilityLabel("播放进度")
+                        Text("\(Int(state.position)) / \(Int(state.duration)) 秒").monospacedDigit()
+                    }
+                }
+                Spacer()
+                Toggle("静音", isOn: Binding(get: { state.muted },
+                                           set: { player.muted = $0; session.playback.muted = $0 }))
+                Slider(value: Binding(get: { state.volume },
+                                      set: { player.volume = $0; session.playback.volume = $0 }), in: 0...1)
+                    .frame(width: 90).accessibilityLabel("音量")
+            }
+            if state.isActive {
+                Text("在播放画面上点按右键或按 ⌘K，可调整播放速度、视频轨道和字幕。")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
     }
 }
 
@@ -78,7 +291,7 @@ private extension CastPreferences {
         case .window: return window.displayTitle
         case .quality: return quality.displayTitle
         case .aspect: return aspect.displayTitle
-        case .audio: return !audio ? "仅本机" : (dualAudio ? "同时输出" : "接收端")
+        case .audio: return !audio ? "仅本机" : (dualAudio ? "同时输出" : "接收端") + " · " + audioQuality.displayTitle
         case .fixedFPS: return fixedFPS == 0 ? "自动" : "\(fixedFPS) fps"
         case .automatic: return automatic ? "允许" : "关闭"
         }

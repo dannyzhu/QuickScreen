@@ -4,6 +4,7 @@ import (
 	"context"
 	"log"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"quickscreen/internal/qsengine"
@@ -43,6 +44,7 @@ type Backend interface {
 	UpdateWindowResolutionPreset(preset string)
 	UpdateQualityTier(tier string)
 	SetAudioToTv(enabled bool)
+	SetAudioQuality(hz uint32)
 	SetDualAudio(enabled bool)
 
 	RefreshDisplays()
@@ -61,9 +63,11 @@ type EngineBackend struct {
 	eng      qsengine.Engine
 	dispatch func(func())
 
-	mu         sync.Mutex
-	onSnapshot func(Snapshot)
-	watchStop  context.CancelFunc
+	mu                  sync.Mutex
+	onSnapshot          func(Snapshot)
+	watchStop           context.CancelFunc
+	audioQualityMu      sync.Mutex
+	audioQualityRequest atomic.Uint64
 }
 
 // NewEngineBackend creates a Backend backed by a qsengine.Engine.
@@ -292,6 +296,21 @@ func (b *EngineBackend) SetAudioToTv(enabled bool) {
 	go func() {
 		raw, err := b.eng.SetAudioToTv(context.Background(), enabled)
 		b.publishJSON(raw, err)
+	}()
+}
+
+func (b *EngineBackend) SetAudioQuality(hz uint32) {
+	request := b.audioQualityRequest.Add(1)
+	go func() {
+		b.audioQualityMu.Lock()
+		defer b.audioQualityMu.Unlock()
+		if request != b.audioQualityRequest.Load() {
+			return
+		}
+		raw, err := b.eng.SetAudioQuality(context.Background(), hz)
+		if request == b.audioQualityRequest.Load() {
+			b.publishJSON(raw, err)
+		}
 	}()
 }
 

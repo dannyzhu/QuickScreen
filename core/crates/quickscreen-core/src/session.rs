@@ -1,3 +1,7 @@
+mod audio_channel;
+use audio_channel::AudioChannel;
+pub use audio_channel::AudioStats;
+
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -72,7 +76,22 @@ pub enum ControlMessage {
     Auth {
         pin_hmac: String,
     },
+    AudioOpen {
+        ticket: String,
+        #[serde(default)]
+        opus_10ms: bool,
+    },
+    AudioReady {
+        #[serde(default)]
+        opus_10ms: bool,
+        #[serde(default)]
+        udp_port: Option<u16>,
+    },
     Welcome {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        audio_ticket: Option<String>,
+        #[serde(default)]
+        video_profile: bool,
         session_id: String,
         session_token: String,
         selected_codec: String,
@@ -94,6 +113,7 @@ pub enum ControlMessage {
         height: u32,
         fps: u32,
     },
+    VideoProfile(VideoProfile),
     SetAudio {
         enabled: bool,
     },
@@ -125,6 +145,10 @@ pub enum ControlMessage {
         session_token: String,
     },
     ResumeOk {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        audio_ticket: Option<String>,
+        #[serde(default)]
+        video_profile: bool,
         udp_media_port: u16,
     },
     Bye {
@@ -132,8 +156,31 @@ pub enum ControlMessage {
     },
 }
 
+/// Optional diagnostics. No arbitrary sender text may reach the HUD.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VideoProfile {
+    quality: String,
+    bitrate_mode: String,
+    target_kbps: u32,
+    fps: u32,
+}
+
+impl VideoProfile {
+    fn valid(&self) -> bool {
+        matches!(
+            self.quality.as_str(),
+            "smooth" | "hd" | "original" | "unknown"
+        ) && matches!(
+            self.bitrate_mode.as_str(),
+            "abr" | "cbr" | "vbr" | "unknown"
+        ) && self.target_kbps <= 1_000_000
+            && self.fps <= 1_000
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WelcomeInfo {
+    pub video_profile: bool,
     pub session_id: String,
     pub session_token: String,
     pub selected_codec: String,
@@ -338,6 +385,22 @@ pub enum ReceiverEvent {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ReceiverSessionStats {
+    #[serde(flatten)]
+    pub audio: AudioStats,
+    #[serde(default)]
+    pub video_sender: Option<SocketAddr>,
+    #[serde(default)]
+    pub video_receiver: Option<SocketAddr>,
+    #[serde(default)]
+    pub video_limit_kbps: u32,
+    #[serde(default)]
+    pub video_quality: Option<String>,
+    #[serde(default)]
+    pub video_bitrate_mode: Option<String>,
+    #[serde(default)]
+    pub video_target_kbps: Option<u32>,
+    #[serde(default)]
+    pub video_fps: Option<u32>,
     pub session_id: String,
     pub client_id: String,
     pub client_name: String,
@@ -391,6 +454,14 @@ enum SessionPhase {
 }
 
 struct ActiveSession {
+    video_profile: Option<VideoProfile>,
+    tcp_peer: SocketAddr,
+    tcp_local: SocketAddr,
+    udp_local: SocketAddr,
+    initial_bitrate_kbps: u32,
+    audio: AudioStats,
+    audio_ticket: String,
+    audio_cancel: Option<oneshot::Sender<()>>,
     session_id: String,
     session_token: String,
     client_id: String,
@@ -423,6 +494,14 @@ struct ActiveSession {
 }
 
 impl ActiveSession {
+    fn record_shared_audio(&mut self, bytes: usize, sender: SocketAddr, receiver: SocketAddr) {
+        if self.audio_enabled {
+            self.audio.record("shared", false, bytes, sender, receiver);
+            self.rx_audio_bytes = self.rx_audio_bytes.saturating_add(bytes as u64);
+            self.rx_audio_frames = self.rx_audio_frames.saturating_add(1);
+        }
+    }
+
     fn record_video_frame(&mut self, frame: &AssembledFrame) {
         self.rx_video_bytes = self.rx_video_bytes.saturating_add(frame.data.len() as u64);
         self.rx_video_frames = self.rx_video_frames.saturating_add(1);
@@ -431,8 +510,35 @@ impl ActiveSession {
         }
     }
 
+    fn media_endpoints(&self) -> Option<(SocketAddr, SocketAddr)> {
+        if !matches!(self.phase, SessionPhase::Active { .. }) {
+            return None;
+        }
+        match self.transport {
+            TransportMode::Udp => Some((self.udp_peer?, self.udp_local)),
+            TransportMode::TcpFallback => Some((self.tcp_peer, self.tcp_local)),
+        }
+    }
+
     fn to_stats(&self) -> ReceiverSessionStats {
+        let (video_sender, video_receiver) = self.media_endpoints().unzip();
         ReceiverSessionStats {
+            video_sender,
+            video_receiver,
+            video_limit_kbps: self.initial_bitrate_kbps,
+            video_quality: self.video_profile.as_ref().map(|v| v.quality.clone()),
+            video_bitrate_mode: self.video_profile.as_ref().map(|v| v.bitrate_mode.clone()),
+            video_target_kbps: self
+                .video_profile
+                .as_ref()
+                .map(|v| v.target_kbps)
+                .filter(|&n| n > 0),
+            video_fps: self
+                .video_profile
+                .as_ref()
+                .map(|v| v.fps)
+                .filter(|&n| n > 0),
+            audio: self.audio.clone(),
             session_id: self.session_id.clone(),
             client_id: self.client_id.clone(),
             client_name: self.client_name.clone(),
@@ -670,11 +776,7 @@ impl ReceiverServer {
                                                         active.record_video_frame(frame);
                                                     }
                                                     PacketType::Audio => {
-                                                        active.rx_audio_bytes = active
-                                                            .rx_audio_bytes
-                                                            .saturating_add(frame.data.len() as u64);
-                                                        active.rx_audio_frames =
-                                                            active.rx_audio_frames.saturating_add(1);
+                                                        active.record_shared_audio(frame.data.len(), peer, active.udp_local);
                                                     }
                                                     _ => {}
                                                 }
@@ -952,12 +1054,32 @@ async fn handle_tcp_connection(
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     let tcp_raw_fd: i32 = -1;
     let peer_ip_str = peer_addr.ip().to_string();
+    let tcp_local = stream.get_ref().0.local_addr()?;
+    // Direct sends UDP to the same host as the control connection. A
+    // wildcard listener only tells us the bound port, not the selected IP.
+    let mut udp_local = config.udp_bind;
+    udp_local.set_port(udp_port);
+    if udp_local.ip().is_unspecified() {
+        udp_local.set_ip(tcp_local.ip());
+    }
 
     let first_msg = timeout(DEFAULT_CONNECT_TIMEOUT, read_control_msg(&mut stream))
         .await
         .map_err(|_| SessionError::Timeout)??;
 
     let (session_id, conn_id, mut ctrl_rx) = match first_msg {
+        ControlMessage::AudioOpen { ticket, opus_10ms } => {
+            return audio_channel::receive(
+                stream,
+                ticket,
+                opus_10ms,
+                peer_ip_str,
+                state,
+                event_tx,
+                shutdown_rx,
+            )
+            .await;
+        }
         ControlMessage::DiagnosticOpen { full } => {
             let pin = policy.read().await.pin.clone();
             let (gate, busy) = {
@@ -1071,6 +1193,7 @@ async fn handle_tcp_connection(
                         .unwrap_or_else(|| "h264".to_string())
                 });
 
+            let audio_ticket = random_hex(16);
             let (ctrl_tx, ctrl_rx) = mpsc::channel::<ControlMessage>(64);
             let session_id = format!("sess-{}", random_hex(6));
             let session_token = format!("tok_{}", random_hex(16));
@@ -1108,6 +1231,14 @@ async fn handle_tcp_connection(
                 let initial_rtt = query_tcp_rtt_ms(tcp_raw_fd);
                 guard.diagnostics.abort();
                 guard.active = Some(ActiveSession {
+                    video_profile: None,
+                    tcp_peer: peer_addr,
+                    tcp_local,
+                    udp_local,
+                    initial_bitrate_kbps: config.max_bitrate_kbps,
+                    audio: AudioStats::default(),
+                    audio_ticket: audio_ticket.clone(),
+                    audio_cancel: None,
                     session_id: session_id.clone(),
                     session_token: session_token.clone(),
                     client_id: client_id.clone(),
@@ -1163,6 +1294,8 @@ async fn handle_tcp_connection(
             if let Err(error) = write_control_msg(
                 &mut stream,
                 &ControlMessage::Welcome {
+                    audio_ticket: Some(audio_ticket),
+                    video_profile: true,
                     session_id: session_id.clone(),
                     session_token,
                     selected_codec: selected_codec.clone(),
@@ -1198,6 +1331,7 @@ async fn handle_tcp_connection(
             session_id,
             session_token,
         } => {
+            let audio_ticket = random_hex(16);
             let (ctrl_tx, ctrl_rx) = mpsc::channel::<ControlMessage>(64);
             let conn_id = {
                 let mut guard = state.lock().await;
@@ -1231,7 +1365,15 @@ async fn handle_tcp_connection(
                 let conn_id = guard.next_conn_id;
                 guard.next_conn_id += 1;
                 if let Some(active) = guard.active.as_mut() {
+                    active.audio_cancel = None;
+                    active.audio.clear_route();
+                    active.video_profile = None;
+                    active.audio_ticket = audio_ticket.clone();
                     active.client_ip = peer_ip_str.clone();
+                    active.tcp_peer = peer_addr;
+                    active.tcp_local = tcp_local;
+                    active.udp_local = udp_local;
+                    active.transport = TransportMode::Udp;
                     if let Some((rtt, jitter)) = query_tcp_rtt_ms(tcp_raw_fd) {
                         active.rtt_ms = Some(rtt);
                         active.rtt_jitter_ms = Some(jitter);
@@ -1250,6 +1392,8 @@ async fn handle_tcp_connection(
             if let Err(error) = write_control_msg(
                 &mut stream,
                 &ControlMessage::ResumeOk {
+                    audio_ticket: Some(audio_ticket),
+                    video_profile: true,
                     udp_media_port: udp_port,
                 },
             )
@@ -1375,12 +1519,24 @@ async fn handle_tcp_connection(
                                     },
                                 );
                             }
+                            ControlMessage::VideoProfile(profile) if profile.valid() => {
+                                let mut guard = state.lock().await;
+                                if let Some(active) = guard.active.as_mut() {
+                                    if matches!(active.phase, SessionPhase::Active { conn_id: cid } if cid == conn_id) {
+                                        active.video_profile = Some(profile);
+                                    }
+                                }
+                            }
                             ControlMessage::SetAudio { enabled } => {
                                 {
                                     let mut guard = state.lock().await;
                                     if let Some(active) = guard.active.as_mut() {
                                         if matches!(active.phase, SessionPhase::Active { conn_id: cid } if cid == conn_id) {
                                             active.audio_enabled = enabled;
+                                            if !enabled {
+                                                active.audio_cancel = None;
+                                                active.audio.clear_route();
+                                            }
                                         }
                                     }
                                 }
@@ -1469,11 +1625,7 @@ async fn handle_tcp_connection(
                                             active.record_video_frame(frame);
                                         }
                                         PacketType::Audio => {
-                                            active.rx_audio_bytes = active
-                                                .rx_audio_bytes
-                                                .saturating_add(frame.data.len() as u64);
-                                            active.rx_audio_frames =
-                                                active.rx_audio_frames.saturating_add(1);
+                                            active.record_shared_audio(frame.data.len(), peer_addr, tcp_local);
                                         }
                                         _ => {}
                                     }
@@ -1536,6 +1688,9 @@ async fn handle_tcp_connection(
                 let grace_gen = guard.next_grace_gen;
                 guard.next_grace_gen += 1;
                 if let Some(active) = guard.active.as_mut() {
+                    active.audio_cancel = None;
+                    active.audio.clear_route();
+                    active.video_profile = None;
                     active.phase = SessionPhase::ReconnectGrace { grace_gen };
                     active.ctrl_tx = None;
                     active.udp_peer = None;
@@ -1653,6 +1808,7 @@ type PendingReport = Arc<Mutex<Option<(u64, oneshot::Sender<ReceiverReport>)>>>;
 type PendingPongSlot = Arc<Mutex<Option<(u64, oneshot::Sender<u64>)>>>;
 
 pub struct SenderClient {
+    audio: Option<Mutex<AudioChannel>>,
     welcome: WelcomeInfo,
     transport_mode: TransportMode,
     server_cert_sha256: String,
@@ -1826,22 +1982,28 @@ impl SenderClient {
             }
         }
 
-        let welcome = match resp {
+        let (welcome, audio_ticket) = match resp {
             ControlMessage::Welcome {
+                video_profile,
+                audio_ticket,
                 session_id,
                 session_token,
                 selected_codec,
                 udp_media_port,
                 initial_bitrate_kbps,
                 grace_period_sec,
-            } => WelcomeInfo {
-                session_id,
-                session_token,
-                selected_codec,
-                udp_media_port,
-                initial_bitrate_kbps,
-                grace_period_sec,
-            },
+            } => (
+                WelcomeInfo {
+                    video_profile,
+                    session_id,
+                    session_token,
+                    selected_codec,
+                    udp_media_port,
+                    initial_bitrate_kbps,
+                    grace_period_sec,
+                },
+                audio_ticket,
+            ),
             ControlMessage::Reject {
                 code,
                 reason,
@@ -1861,7 +2023,8 @@ impl SenderClient {
 
         Self::finish_setup(
             stream,
-            tcp_addr.ip(),
+            tcp_addr,
+            audio_ticket,
             welcome,
             server_cert_sha256,
             config.force_tcp_fallback,
@@ -1919,29 +2082,35 @@ impl SenderClient {
         .await
         .map_err(|_| SessionError::Timeout)??;
 
-        let udp_media_port = match timeout(connect_timeout, read_control_msg(&mut stream))
-            .await
-            .map_err(|_| SessionError::Timeout)??
-        {
-            ControlMessage::ResumeOk { udp_media_port } => udp_media_port,
-            ControlMessage::Reject {
-                code,
-                reason,
-                current_caster,
-            } => {
-                return Err(SessionError::Rejected {
+        let (udp_media_port, audio_ticket, video_profile) =
+            match timeout(connect_timeout, read_control_msg(&mut stream))
+                .await
+                .map_err(|_| SessionError::Timeout)??
+            {
+                ControlMessage::ResumeOk {
+                    udp_media_port,
+                    audio_ticket,
+                    video_profile,
+                } => (udp_media_port, audio_ticket, video_profile),
+                ControlMessage::Reject {
                     code,
                     reason,
                     current_caster,
-                    server_cert_sha256,
-                });
-            }
-            other => {
-                return Err(SessionError::UnexpectedMessage(format!("{other:?}")));
-            }
-        };
+                } => {
+                    return Err(SessionError::Rejected {
+                        code,
+                        reason,
+                        current_caster,
+                        server_cert_sha256,
+                    });
+                }
+                other => {
+                    return Err(SessionError::UnexpectedMessage(format!("{other:?}")));
+                }
+            };
 
         let welcome = WelcomeInfo {
+            video_profile,
             session_id,
             session_token,
             selected_codec: "h264".into(),
@@ -1952,7 +2121,8 @@ impl SenderClient {
 
         Self::finish_setup(
             stream,
-            tcp_addr.ip(),
+            tcp_addr,
+            audio_ticket,
             welcome,
             server_cert_sha256,
             force_tcp_fallback,
@@ -1963,12 +2133,14 @@ impl SenderClient {
 
     async fn finish_setup(
         mut stream: tokio_rustls::client::TlsStream<TcpStream>,
-        server_ip: IpAddr,
+        server_addr: SocketAddr,
+        audio_ticket: Option<String>,
         welcome: WelcomeInfo,
         server_cert_sha256: String,
         force_tcp_fallback: bool,
         udp_probe_timeout: Duration,
     ) -> Result<Self, SessionError> {
+        let server_ip = server_addr.ip();
         let udp_target = SocketAddr::new(server_ip, welcome.udp_media_port);
         let (transport_mode, udp_socket) = if force_tcp_fallback {
             (TransportMode::TcpFallback, None)
@@ -2199,6 +2371,7 @@ impl SenderClient {
             }));
         }
         Ok(Self {
+            audio: audio_ticket.map(|ticket| Mutex::new(AudioChannel::new(server_addr, ticket))),
             recorder,
             pacer: Default::default(),
             welcome,
@@ -2319,6 +2492,20 @@ impl SenderClient {
         pts_ms: u32,
         payload: &[u8],
     ) -> Result<(), SessionError> {
+        if let Some(channel) = &self.audio {
+            if let Some(sent) = channel
+                .lock()
+                .await
+                .send(&self.server_cert_sha256, frame_id, pts_ms, payload)
+                .await
+            {
+                for size in sent {
+                    self.counts.sent(size, false, true);
+                }
+                return Ok(());
+            }
+        }
+        // Compatibility with previous receivers or a blocked audio connection.
         let packets = {
             let mut guard = self.packetizer.lock().await;
             guard.packetize_audio(frame_id, pts_ms, payload)?
@@ -2392,7 +2579,52 @@ impl SenderClient {
             .map_err(|_| SessionError::Closed)
     }
 
+    /// Send only on changes. The receiver must explicitly advertise support.
+    pub async fn set_video_profile(
+        &self,
+        quality: &str,
+        bitrate_mode: &str,
+        target_kbps: u32,
+        fps: u32,
+    ) -> Result<(), SessionError> {
+        let profile = VideoProfile {
+            quality: quality.into(),
+            bitrate_mode: bitrate_mode.into(),
+            target_kbps,
+            fps,
+        };
+        if !profile.valid() {
+            return Err(SessionError::UnexpectedMessage(
+                "invalid video profile".into(),
+            ));
+        }
+        if !self.welcome.video_profile {
+            return Ok(());
+        }
+        self.tcp_tx
+            .send(OutboundTcpFrame::control(ControlMessage::VideoProfile(
+                profile,
+            )))
+            .await
+            .map_err(|_| SessionError::Closed)
+    }
+
+    pub async fn set_audio_quality(&self, hz: u32) -> bool {
+        if !matches!(hz, 16000 | 24000 | 32000 | 48000) {
+            return false;
+        }
+        if let Some(channel) = &self.audio {
+            channel.lock().await.set_quality(hz);
+        }
+        true
+    }
+
     pub async fn set_audio(&self, enabled: bool) -> Result<(), SessionError> {
+        if !enabled {
+            if let Some(audio) = &self.audio {
+                audio.lock().await.disconnect();
+            }
+        }
         self.tcp_tx
             .send(OutboundTcpFrame::control(ControlMessage::SetAudio {
                 enabled,
@@ -2543,6 +2775,158 @@ mod stats_tests {
     use super::*;
 
     #[tokio::test]
+    async fn audio_channel_has_session_scope_and_legacy_fallback() {
+        let server = ReceiverServer::start(ReceiverConfig {
+            tcp_bind: "127.0.0.1:0".parse().unwrap(),
+            udp_bind: "127.0.0.1:0".parse().unwrap(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let addr = server.tcp_addr();
+        let mut events = server.subscribe_events();
+        let mut sender = SenderClient::connect(addr, SenderConfig::default())
+            .await
+            .unwrap();
+        let sid = sender.welcome.session_id.clone();
+        let token = sender.welcome.session_token.clone();
+        let cert = sender.server_cert_sha256.clone();
+        let first_ticket = server
+            .state
+            .lock()
+            .await
+            .active
+            .as_ref()
+            .unwrap()
+            .audio_ticket
+            .clone();
+        // Failed attachment must not displace an active sender.
+        let mut stale = AudioChannel::new(addr, "invalid".into());
+        assert!(stale.send(&cert, 1, 10, &[0; 4]).await.is_none());
+        async fn received(rx: &mut broadcast::Receiver<ReceiverEvent>) -> u32 {
+            loop {
+                if let ReceiverEvent::AudioFrame(frame) = rx.recv().await.unwrap() {
+                    break frame.frame_id;
+                }
+            }
+        }
+        let separate = sender.audio.take();
+        sender.send_audio_frame(2, 20, &[2; 4]).await.unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(1), received(&mut events))
+                .await
+                .unwrap(),
+            2
+        );
+        let shared = server.session_stats().await.unwrap();
+        assert_eq!(shared.audio.audio_transport, "shared");
+        assert!(shared.video_sender.is_some());
+        assert_eq!(shared.audio.audio_sender, shared.video_sender);
+        assert_eq!(shared.audio.audio_receiver, shared.video_receiver);
+        assert_eq!(shared.audio.audio_target_kbps, 1536);
+        sender.audio = separate;
+        sender.send_audio_frame(3, 30, &[3; 4]).await.unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(1), received(&mut events))
+                .await
+                .unwrap(),
+            3
+        );
+        let independent = server.session_stats().await.unwrap();
+        assert_eq!(independent.audio.audio_transport, "tls");
+        assert_ne!(independent.audio.audio_sender, shared.audio.audio_sender);
+        assert_eq!(independent.audio.audio_receiver, Some(addr));
+        sender.set_audio(false).await.unwrap();
+        sender.ping().await.unwrap();
+        assert!(server
+            .state
+            .lock()
+            .await
+            .active
+            .as_ref()
+            .unwrap()
+            .audio_cancel
+            .is_none());
+        sender.set_audio(true).await.unwrap();
+        sender.ping().await.unwrap();
+        sender.send_audio_frame(4, 40, &[4; 4]).await.unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(1), received(&mut events))
+                .await
+                .unwrap(),
+            4
+        );
+        sender.drop_abruptly();
+        let resumed = SenderClient::resume(addr, sid, token, true, Duration::from_millis(200))
+            .await
+            .unwrap();
+        let mut old = AudioChannel::new(addr, first_ticket);
+        assert!(old.send(&cert, 5, 50, &[5; 4]).await.is_none());
+        resumed.send_audio_frame(6, 60, &[6; 4]).await.unwrap();
+        assert_eq!(
+            timeout(Duration::from_secs(1), received(&mut events))
+                .await
+                .unwrap(),
+            6
+        );
+        resumed.bye("done").await.unwrap();
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn audio_does_not_wait_for_video_queue_or_packetizer() {
+        for force_tcp_fallback in [true, false] {
+            let receiver = ReceiverServer::start(ReceiverConfig {
+                tcp_bind: "127.0.0.1:0".parse().unwrap(),
+                udp_bind: "127.0.0.1:0".parse().unwrap(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+            let mut events = receiver.subscribe_events();
+            let mut sender = SenderClient::connect(
+                receiver.tcp_addr(),
+                SenderConfig {
+                    force_tcp_fallback,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            // Hold both possible bottlenecks for the entire audio transfer.
+            let (blocked, _unread) = mpsc::channel(1);
+            blocked
+                .try_send(OutboundTcpFrame::Media(vec![0], false))
+                .unwrap();
+            let original = std::mem::replace(&mut sender.tcp_tx, blocked);
+            let video = sender.packetizer.lock().await;
+            timeout(Duration::from_secs(1), async {
+                for id in 0..30 {
+                    let data = vec![id as u8; 1920];
+                    sender.send_audio_frame(id, id * 10, &data).await.unwrap();
+                    loop {
+                        if let ReceiverEvent::AudioFrame(frame) = events.recv().await.unwrap() {
+                            assert_eq!((frame.frame_id, frame.data.len()), (id, data.len()));
+                            break;
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("audio was blocked by video");
+            let stats = serde_json::to_value(receiver.session_stats().await.unwrap()).unwrap();
+            assert_eq!(stats["audio_transport"], "udp");
+            assert_eq!(stats["audio_codec"], "opus");
+            assert_eq!(stats["rx_audio_wire_frames"], 30);
+            assert!(stats["rx_audio_wire_bytes"].as_u64().unwrap() < 30 * 450);
+            drop(video);
+            sender.tcp_tx = original;
+            sender.bye("test").await.unwrap();
+            receiver.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
     #[ignore = "run alone with QS_REVIEW_FAIL_WELCOME=1"]
     async fn review_failed_welcome_releases_receiver() {
         let receiver = ReceiverServer::start(ReceiverConfig {
@@ -2683,6 +3067,82 @@ mod stats_tests {
     }
 
     #[tokio::test]
+    async fn video_profile_matches_tcp_session_and_clears_on_resume() {
+        let server = ReceiverServer::start(ReceiverConfig {
+            tcp_bind: "127.0.0.1:0".parse().unwrap(),
+            udp_bind: "0.0.0.0:0".parse().unwrap(),
+            max_bitrate_kbps: 48000,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let addr = server.tcp_addr();
+        let mut sender = SenderClient::connect(
+            addr,
+            SenderConfig {
+                force_tcp_fallback: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let sid = sender.welcome.session_id.clone();
+        let token = sender.welcome.session_token.clone();
+        sender
+            .set_video_profile("hd", "abr", 36000, 60)
+            .await
+            .unwrap();
+        sender.ping().await.unwrap();
+        let json = serde_json::to_value(server.session_stats().await.unwrap()).unwrap();
+        assert_eq!(json["video_quality"], "hd");
+        assert_eq!(json["video_bitrate_mode"], "abr");
+        assert_eq!(json["video_target_kbps"], 36000);
+        assert_eq!(json["video_fps"], 60);
+        assert_eq!(json["video_limit_kbps"], 48000);
+        assert_eq!(json["video_receiver"], addr.to_string());
+        assert!(json["video_sender"]
+            .as_str()
+            .unwrap()
+            .starts_with("127.0.0.1:"));
+        assert!(sender
+            .set_video_profile("private-name", "cbr", 1000, 30)
+            .await
+            .is_err());
+        sender.welcome.video_profile = false; // Old receivers do not advertise this extension.
+        sender
+            .set_video_profile("smooth", "vbr", 1000, 30)
+            .await
+            .unwrap();
+        sender.ping().await.unwrap();
+        assert_eq!(
+            server.session_stats().await.unwrap().video_target_kbps,
+            Some(36000)
+        );
+        sender.drop_abruptly();
+        let resumed = SenderClient::resume(addr, sid, token, false, Duration::from_millis(200))
+            .await
+            .unwrap();
+        resumed.ping().await.unwrap();
+        let stats = server.session_stats().await.unwrap();
+        assert!(stats.video_target_kbps.is_none());
+        assert_eq!(
+            stats.video_receiver,
+            Some(SocketAddr::new(addr.ip(), server.udp_addr().port()))
+        );
+        resumed
+            .set_video_profile("original", "cbr", 44000, 30)
+            .await
+            .unwrap();
+        resumed.ping().await.unwrap();
+        let stats = server.session_stats().await.unwrap();
+        assert_eq!(stats.video_target_kbps, Some(44000));
+        assert_eq!(stats.video_quality.as_deref(), Some("original"));
+        assert_eq!(stats.video_bitrate_mode.as_deref(), Some("cbr"));
+        resumed.bye("done").await.unwrap();
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn receiver_session_stats_tracks_client_ip_platform_transport_and_rx_bytes() {
         let receiver = ReceiverServer::start(ReceiverConfig {
             tcp_bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
@@ -2724,6 +3184,19 @@ mod stats_tests {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         let stats = stats.expect("expected active receiver session stats with video frame");
+        let json = serde_json::to_value(&stats).unwrap();
+        let udp_source = sender
+            .udp_socket
+            .as_ref()
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        assert_eq!(json["video_sender"], format!("127.0.0.1:{udp_source}"));
+        assert_eq!(json["video_receiver"], receiver.udp_addr().to_string());
+        assert!(json["audio_sender"].is_null());
+        assert_eq!(json["video_limit_kbps"], 40000);
+        assert!(json["video_target_kbps"].is_null());
         assert_eq!(stats.client_name, "Test-Win-PC");
         assert_eq!(stats.client_platform, "windows");
         assert_eq!(stats.client_ip, "127.0.0.1");

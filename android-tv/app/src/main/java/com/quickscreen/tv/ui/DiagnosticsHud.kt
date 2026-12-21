@@ -27,13 +27,17 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.quickscreen.tv.airplay.ExoVideoDiagnostics
@@ -45,7 +49,7 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.doubleOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.longOrNull
 import java.io.File
 import java.net.InetAddress
@@ -79,6 +83,8 @@ data class TvDiagnosticsSnapshot(
     val networkQualityLatencyLine: String? = null,
     val videoTracksLine: String? = null,
     val extraDetailLine: String? = null,
+    val directMedia: DirectMediaHud? = null,
+    val audioRows: List<Pair<String, String>> = emptyList(),
 )
 
 internal data class ProcStatCpuSample(
@@ -109,6 +115,8 @@ internal data class QsdReceiverStats(
     val rxAudioBytes: Long = 0L,
     val rxVideoFrames: Long = 0L,
     val rxAudioFrames: Long = 0L,
+    val media: DirectMediaStats? = null,
+    val audio: DirectAudioNetwork? = null,
     val rxPackets: Long = 0L,
     val nackSentPackets: Long = 0L,
     val forceIdrCount: Long = 0L,
@@ -127,26 +135,28 @@ internal fun parseQsdReceiverStatsJson(rawJson: String?): QsdReceiverStats? {
     if (rawJson.isNullOrBlank()) return null
     val obj = runCatching { diagnosticsJson.parseToJsonElement(rawJson).jsonObject }.getOrNull() ?: return null
     return QsdReceiverStats(
-        sessionId = obj["session_id"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-        clientName = obj["client_name"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-        clientIp = obj["client_ip"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-        clientPlatform = obj["client_platform"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-        transport = obj["transport"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-        encoder = (obj["encoder"] as? kotlinx.serialization.json.JsonPrimitive)?.contentOrNull,
-        selectedCodec = obj["selected_codec"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-        mode = obj["mode"]?.jsonPrimitive?.contentOrNull.orEmpty(),
-        width = obj["width"]?.jsonPrimitive?.intOrNull ?: 0,
-        height = obj["height"]?.jsonPrimitive?.intOrNull ?: 0,
-        targetFps = obj["target_fps"]?.jsonPrimitive?.intOrNull ?: 0,
-        rttMs = obj["rtt_ms"]?.jsonPrimitive?.doubleOrNull,
-        rttJitterMs = obj["rtt_jitter_ms"]?.jsonPrimitive?.doubleOrNull,
-        rxVideoBytes = obj["rx_video_bytes"]?.jsonPrimitive?.longOrNull ?: 0L,
-        rxAudioBytes = obj["rx_audio_bytes"]?.jsonPrimitive?.longOrNull ?: 0L,
-        rxVideoFrames = obj["rx_video_frames"]?.jsonPrimitive?.longOrNull ?: 0L,
-        rxAudioFrames = obj["rx_audio_frames"]?.jsonPrimitive?.longOrNull ?: 0L,
-        rxPackets = obj["rx_packets"]?.jsonPrimitive?.longOrNull ?: 0L,
-        nackSentPackets = obj["nack_sent_packets"]?.jsonPrimitive?.longOrNull ?: 0L,
-        forceIdrCount = obj["force_idr_count"]?.jsonPrimitive?.longOrNull ?: 0L,
+        sessionId = (obj["session_id"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
+        clientName = (obj["client_name"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
+        clientIp = (obj["client_ip"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
+        clientPlatform = (obj["client_platform"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
+        transport = (obj["transport"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
+        encoder = (obj["encoder"] as? JsonPrimitive)?.contentOrNull,
+        selectedCodec = (obj["selected_codec"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
+        mode = (obj["mode"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
+        width = (obj["width"] as? JsonPrimitive)?.intOrNull ?: 0,
+        height = (obj["height"] as? JsonPrimitive)?.intOrNull ?: 0,
+        targetFps = (obj["target_fps"] as? JsonPrimitive)?.intOrNull ?: 0,
+        rttMs = (obj["rtt_ms"] as? JsonPrimitive)?.doubleOrNull,
+        rttJitterMs = (obj["rtt_jitter_ms"] as? JsonPrimitive)?.doubleOrNull,
+        rxVideoBytes = (obj["rx_video_bytes"] as? JsonPrimitive)?.longOrNull ?: 0L,
+        rxAudioBytes = (obj["rx_audio_bytes"] as? JsonPrimitive)?.longOrNull ?: 0L,
+        rxVideoFrames = (obj["rx_video_frames"] as? JsonPrimitive)?.longOrNull ?: 0L,
+        rxAudioFrames = (obj["rx_audio_frames"] as? JsonPrimitive)?.longOrNull ?: 0L,
+        media = DirectMediaStats(obj),
+        audio = DirectAudioNetwork(obj),
+        rxPackets = (obj["rx_packets"] as? JsonPrimitive)?.longOrNull ?: 0L,
+        nackSentPackets = (obj["nack_sent_packets"] as? JsonPrimitive)?.longOrNull ?: 0L,
+        forceIdrCount = (obj["force_idr_count"] as? JsonPrimitive)?.longOrNull ?: 0L,
     )
 }
 
@@ -274,8 +284,8 @@ class TvDiagnosticsCollector(
     private var prevProcCpu: ProcSelfCpuSample? = null
     private var prevSampleWallMs: Long = 0L
     private var prevUidRxBytes: Long = -1L
-    private var prevQsdVideoBytes: Long = 0L
-    private var prevQsdAudioBytes: Long = 0L
+    private val directVideoRate = DirectVideoRate()
+    private val directAudioHud = DirectAudioHud()
     private var prevQsdNacks: Long = 0L
     private var prevAirPlayVideoBytes: Long = 0L
     private var prevAirPlayAudioBytes: Long = 0L
@@ -306,8 +316,7 @@ class TvDiagnosticsCollector(
 
         if (session.sessionId != lastTrackedSessionId) {
             lastTrackedSessionId = session.sessionId
-            prevQsdVideoBytes = 0L
-            prevQsdAudioBytes = 0L
+            directAudioHud.reset()
             prevQsdNacks = 0L
             prevAirPlayVideoBytes = 0L
             prevAirPlayAudioBytes = 0L
@@ -442,6 +451,8 @@ class TvDiagnosticsCollector(
                 session.state == CastState.CASTING_AP_VIDEO && it.isNotBlank()
             },
             extraDetailLine = snapshot?.extraDetailLine,
+            directMedia = snapshot?.directMedia,
+            audioRows = snapshot?.audioRows.orEmpty(),
         )
     }
 
@@ -452,6 +463,8 @@ class TvDiagnosticsCollector(
         val networkQualityTier: NetworkQualityTier,
         val networkQualityLatencyLine: String,
         val extraDetailLine: String? = null,
+        val directMedia: DirectMediaHud? = null,
+        val audioRows: List<Pair<String, String>> = emptyList(),
     )
 
     private fun buildQsdSection(
@@ -466,35 +479,18 @@ class TvDiagnosticsCollector(
         val qsd = parseQsdReceiverStatsJson(service.coreBridge.getSessionStatsJson())
             ?.takeIf { it.sessionId.isNotBlank() && it.sessionId == session.sessionId }
         val clientIp = qsd?.clientIp?.takeIf { it.isNotBlank() } ?: "--"
-        val transportLabel = when (qsd?.transport?.lowercase(Locale.US)) {
-            "udp" -> "UDP 0xA1"
-            "tcp_fallback" -> "TCP 兜底"
-            else -> "Direct TLS"
-        }
         val modeLabel = when (session.activeMode) {
             "extend" -> "扩展副屏"
             "app_window" -> "应用窗口"
             else -> "镜像屏幕"
         }
 
-        val vBytesDelta = if (qsd != null && qsd.rxVideoBytes >= prevQsdVideoBytes) {
-            qsd.rxVideoBytes - prevQsdVideoBytes
-        } else {
-            (decStats.inputBytes - prevDecoderInputBytes).coerceAtLeast(0L)
-        }
-        val aBytesDelta = if (qsd != null && qsd.rxAudioBytes >= prevQsdAudioBytes) {
-            qsd.rxAudioBytes - prevQsdAudioBytes
-        } else {
-            0L
-        }
         val nackDelta = if (qsd != null && qsd.nackSentPackets >= prevQsdNacks) {
             qsd.nackSentPackets - prevQsdNacks
         } else {
             0L
         }
         if (qsd != null) {
-            prevQsdVideoBytes = qsd.rxVideoBytes
-            prevQsdAudioBytes = qsd.rxAudioBytes
             prevQsdNacks = qsd.nackSentPackets
         }
 
@@ -506,8 +502,7 @@ class TvDiagnosticsCollector(
         prevDecoderDroppedFrames = decStats.droppedFrames
         prevDecoderInputBytes = decStats.inputBytes
 
-        val videoMbps = computeBitrateMbps(vBytesDelta, deltaMs)
-        val audioKbps = computeBitrateMbps(aBytesDelta, deltaMs) * 1_000.0
+        val videoRate = directVideoRate.sample(session, qsd, System.nanoTime() / 1_000_000L)
 
         val probedRtt = maybeProbeLanRtt(clientIp, nowMs)
         val effectiveRttMs = qsd?.rttMs ?: probedRtt.first
@@ -525,33 +520,36 @@ class TvDiagnosticsCollector(
         val streamW = decStats.outputWidth.takeIf { it > 0 } ?: session.videoWidth
         val streamH = decStats.outputHeight.takeIf { it > 0 } ?: session.videoHeight
         val codecStr = (session.videoCodec ?: qsd?.selectedCodec ?: "h265").uppercase(Locale.US)
-        val audioStr = if (session.audioEnabled) {
-            if (audioKbps > 1.0) String.format(Locale.US, "PCM 48kHz (%.0f kbps)", audioKbps) else "PCM 48kHz"
+        val audioRows = if (session.audioEnabled && session.state == CastState.CASTING_QSD) {
+            val output = service.audioSink.direct?.takeIf { it.session == session.sessionId && !it.closed }
+            directAudioHud.rows(qsd, output?.snapshot(), service.videoDecoder.directAudioAheadMs(), System.nanoTime() / 1_000_000L)
         } else {
-            "关闭"
+            directAudioHud.reset()
+            listOf("声音通道" to if (session.audioEnabled) "等待重连" else "已关闭")
         }
 
         val bwLabel = buildBandwidthLabel(wifiMetrics, null, uidRxMbps)
         val header = if (session.state == CastState.RECONNECT_GRACE) {
             "QuickScreen Direct · 断网保活重连 (${session.graceRemainingSec}s)"
         } else {
-            "QuickScreen Direct · $modeLabel · $transportLabel"
+            "QuickScreen Direct · $modeLabel"
         }
 
         return CastSectionResult(
             castHeaderLine = header,
             videoStreamLine = String.format(
                 Locale.US,
-                "%s %dx%d | 接收 %.1f / 渲染 %.1f fps | 丢帧 %d | 音频 %s",
+                "%s %dx%d | 接收 %.1f / 渲染 %.1f fps | 丢帧 %d",
                 "$codecStr · ${videoEncoderLabel(qsd?.encoder)}",
                 streamW,
                 streamH,
                 inFps,
                 outFps,
                 decStats.droppedFrames,
-                audioStr,
             ),
-            bitrateBandwidthLine = "视频码率 ${formatMbps(videoMbps)} | 带宽 $bwLabel",
+            directMedia = DirectMediaHud(session, qsd),
+            audioRows = audioRows,
+            bitrateBandwidthLine = "视频实收 $videoRate | 带宽 $bwLabel",
             networkQualityTier = quality,
             networkQualityLatencyLine = String.format(
                 Locale.US,
@@ -619,7 +617,8 @@ class TvDiagnosticsCollector(
         val bwLabel = buildBandwidthLabel(wifiMetrics, null, uidRxMbps)
 
         return CastSectionResult(
-            castHeaderLine = "AirPlay 屏幕镜像 · RTP",
+            castHeaderLine = "AirPlay 屏幕镜像 · 视频 TCP" +
+                if ((ap?.rxAudioBytes ?: 0L) > 0L) " · 音频 RAOP/RTP UDP" else "",
             videoStreamLine = String.format(
                 Locale.US,
                 "%s %dx%d | 接收 %.1f / 渲染 %.1f fps | 丢帧 %d | 音频 %.0f kbps",
@@ -680,15 +679,16 @@ class TvDiagnosticsCollector(
         val trackMbps = (exoDiag?.trackBitrateBps ?: 0).toDouble() / 1_000_000.0
         val abrMbps = (exoDiag?.estimatedBandwidthBps ?: 0L).toDouble() / 1_000_000.0
         val bitrateStr = if (trackMbps > 0.05) {
-            "${formatMbps(trackMbps)} (实时拉流 ${formatMbps(uidRxMbps)})"
+            formatMbps(trackMbps)
         } else {
-            formatMbps(uidRxMbps)
+            "未知"
         }
         val bwLabel = buildBandwidthLabel(wifiMetrics, abrMbps.takeIf { it > 0.05 }, uidRxMbps)
         val bufSec = (exoDiag?.bufferedMs ?: 0L) / 1_000.0
 
         return CastSectionResult(
-            castHeaderLine = if (isDlna) "DLNA 视频投屏 · HTTP" else "AirPlay 视频直投 · HLS/HTTP",
+            castHeaderLine = (if (isDlna) "DLNA 视频投屏" else "AirPlay 视频直投") +
+                " · " + (exoDiag?.mediaProtocol ?: "媒体协议未知"),
             videoStreamLine = String.format(
                 Locale.US,
                 "%s %dx%d %s | 输出 %.1f fps | 丢帧 +%d / 累计 %d | 缓冲 %.1fs",
@@ -701,11 +701,11 @@ class TvDiagnosticsCollector(
                 exoDiag?.droppedFrames ?: 0,
                 bufSec,
             ),
-            bitrateBandwidthLine = "码率 $bitrateStr | 带宽 $bwLabel",
+            bitrateBandwidthLine = "轨道标称 $bitrateStr | 带宽 $bwLabel",
             networkQualityTier = quality,
             networkQualityLatencyLine = String.format(
                 Locale.US,
-                "质量 %s | RTT %s | 抖动 %s | 帧处理偏移 %s",
+                "质量 %s | 控制端 RTT %s | 抖动 %s | 帧处理偏移 %s",
                 quality.label,
                 formatMs(rttMs),
                 formatMs(jitterMs),
@@ -734,7 +734,7 @@ class TvDiagnosticsCollector(
         val quality = evaluateNetworkQuality(false, rttMs, jitterMs, 0L, 0L, wifiMetrics.rssiDbm)
         val bwLabel = buildBandwidthLabel(wifiMetrics, null, uidRxMbps)
         return CastSectionResult(
-            castHeaderLine = "AirPlay 音频投屏 · RAOP",
+            castHeaderLine = "AirPlay 音频投屏 · RAOP/RTP UDP",
             videoStreamLine = "AirPlay 音频",
             bitrateBandwidthLine = "音频码率 ${formatMbps(audioMbps)} | 带宽 $bwLabel",
             networkQualityTier = quality,
@@ -1042,8 +1042,27 @@ class TvDiagnosticsCollector(
 @Composable
 fun DiagnosticsHudOverlay(
     snapshot: TvDiagnosticsSnapshot?,
+    session: CastSessionSnapshot,
     visible: Boolean,
     modifier: Modifier = Modifier,
+) {
+    val screen = LocalDensity.current
+    val hud = remember(screen.density, screen.fontScale) { diagnosticsHudDensity(screen) }
+    CompositionLocalProvider(LocalDensity provides hud) {
+        DiagnosticsHudPanel(snapshot, session, visible, modifier)
+    }
+}
+
+// Measure both dp and sp at the target size, keeping the user's font scale.
+internal fun diagnosticsHudDensity(screen: Density): Density =
+    Density(screen.density * 0.70f, screen.fontScale)
+
+@Composable
+private fun DiagnosticsHudPanel(
+    snapshot: TvDiagnosticsSnapshot?,
+    session: CastSessionSnapshot,
+    visible: Boolean,
+    modifier: Modifier,
 ) {
     AnimatedVisibility(
         visible = visible && snapshot != null,
@@ -1059,7 +1078,7 @@ fun DiagnosticsHudOverlay(
                 .background(Color(0xBF000000))
                 .border(1.dp, Color(0x33FFFFFF), RoundedCornerShape(10.dp))
                 .padding(horizontal = 12.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(3.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
@@ -1101,6 +1120,10 @@ fun DiagnosticsHudOverlay(
             data.videoStreamLine?.let { HudRow(label = "传入流", value = it, maxLines = 2) }
             data.videoTracksLine?.let { HudRow(label = "源→可用", value = it, maxLines = 3) }
             data.bitrateBandwidthLine?.let { HudRow(label = "码率带宽", value = it) }
+            data.directMedia?.rows(session, visible)?.forEach { (label, text) ->
+                HudRow(label = label, value = text, maxLines = Int.MAX_VALUE)
+            }
+            data.audioRows.forEach { (label, text) -> HudRow(label = label, value = text, maxLines = 2) }
             data.networkQualityLatencyLine?.let { HudRow(label = "质量延迟", value = it) }
             data.extraDetailLine?.let { HudRow(label = "传输统计", value = it) }
         }
@@ -1112,7 +1135,7 @@ private fun HudRow(
     label: String,
     value: String,
     highlight: Boolean = false,
-    maxLines: Int = 1,
+    maxLines: Int = 2,
 ) {
     Row(
         horizontalArrangement = Arrangement.spacedBy(6.dp),

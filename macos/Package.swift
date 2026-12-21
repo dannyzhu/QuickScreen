@@ -25,7 +25,8 @@ let package = Package(
         .target(
             name: "QuickScreenSystem",
             dependencies: ["QuickScreenKit", "CoreBridge"],
-            path: "Sources/QuickScreenSystem"
+            path: "Sources/QuickScreenSystem",
+            resources: [.process("StandbyAssets")]
         ),
         .target(
             name: "CQuickScreenCore",
@@ -52,6 +53,11 @@ let package = Package(
             name: "QuickScreenApp",
             dependencies: ["QuickScreenKit", "QuickScreenSystem", "CoreBridge"],
             path: "Sources/QuickScreenApp"
+        ),
+        .testTarget(
+            name: "QuickScreenAppTests",
+            dependencies: ["QuickScreenApp"],
+            path: "Tests/QuickScreenAppTests"
         ),
         .testTarget(
             name: "QuickScreenKitTests",

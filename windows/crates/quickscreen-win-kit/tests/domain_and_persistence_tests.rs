@@ -441,6 +441,7 @@ impl CastTransport for SlowTransport {
     async fn send_set_audio(&self, _: bool) -> Result<(), TransportError> {
         Ok(())
     }
+    async fn set_audio_quality(&self, _: &str, _: u32) {}
     async fn send_video_frame(&self, frame: &EncodedVideoFrame) {
         tokio::time::sleep(self.delay).await;
         self.video_sent.lock().unwrap().push(frame.frame_id);
@@ -449,6 +450,32 @@ impl CastTransport for SlowTransport {
         self.audio_sent.lock().unwrap().push(packet.pts_ms);
     }
     async fn disconnect(&self, _: DisconnectReason) {}
+}
+
+#[tokio::test]
+async fn direct_audio_fifo_continues_during_slow_video() {
+    let transport = Arc::new(SlowTransport {
+        video_sent: Default::default(),
+        audio_sent: Default::default(),
+        delay: Duration::from_secs(3),
+    });
+    let queue = MediaSendQueue::new(transport.clone(), 8, 32, None, Arc::new(|| {}));
+    queue.enqueue_video(EncodedVideoFrame {
+        frame_id: 1, pts_ms: 0, is_keyframe: true, is_codec_config: false,
+        encoder: quickscreen_win_kit::EncoderKind::Software,
+        timing: Default::default(), encoded_at: None,
+        codec: VideoCodec::H264, annex_b_data: vec![1],
+    }, None);
+    tokio::task::yield_now().await;
+    for pts_ms in 0..20 {
+        queue.enqueue_audio(EncodedAudioPacket {
+            pts_ms, sample_rate: 48_000, channels: 2, payload: vec![1, 2, 3, 4],
+        }, None);
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(transport.video_sent.lock().unwrap().is_empty());
+    assert_eq!(*transport.audio_sent.lock().unwrap(), (0..20).collect::<Vec<_>>());
+    queue.close();
 }
 
 #[tokio::test]
@@ -625,6 +652,7 @@ fn test_ui_app_state_snapshot_json_schema() {
             .into(),
         audio_to_tv_enabled: false,
         dual_audio_enabled: false,
+        audio_quality_hz: 24_000,
         audio_share_status: AudioShareStatus::Off,
         vdd_status: VddDriverStatus::NotInstalled,
         physical_displays: vec![PhysicalDisplayInfo {

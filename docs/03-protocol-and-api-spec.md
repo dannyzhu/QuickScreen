@@ -156,6 +156,38 @@ sequenceDiagram
 | **被新设备抢占（含 AirPlay 接管 Direct）** | 接收端在 `last_wins` 策略下向旧发送端发 `PREEMPTED { by_client_name }` 后关闭旧连接 | `{"type":"preempted","by_client_name":"..."}`（**禁止**再发 `connection_lost`） | **0 次** | 旧发送端立即释放采集/音频/副屏并提示被谁接管，回到 `IDLE`；电视端无缝切至新会话 |
 | **意外网络闪断 / TCP 异常 EOF** | 未收到 `BYE` 或 `PREEMPTED` 即发生连接中断或心跳超时 | `{"type":"connection_lost"}` | 在宽限期内重试 | 电视端进入 `RECONNECT_GRACE`（15 秒单调倒计时），发送端在 15 秒内使用 `RESUME_SESSION { session_id, session_token }` 恢复（收到 `RESUME_OK` 后立刻取消倒计时）；超时未恢复则电视端回 `IDLE` 并轮换动态 PIN |
 
+### Direct 独立音频通道
+
+发送端仅在开启音频并收到 WELCOME 或 RESUME_OK 的 `audio_ticket` 后建立独立 TLS 连接。AUDIO_OPEN 携带票据和可选的 `opus_10ms`。在验证来源 IP、活动会话、音频开关和票据后，AUDIO_READY 返回协商结果及可选的 `udp_port`。双方均接受 Opus 时使用 10 ms 双声道帧。短于一帧的首个回调可直接作为 PCM 发送。旧版仅支持独立 TLS 时保持 PCM。更早的无票据对端使用 3.2 节的共享传输。
+
+每个独立音频记录以三个大端 u32 开头，依次为带标志的有效载荷字节数、帧号和毫秒 PTS。长度字段最高位标识 Opus，第 30–29 位按顺序编码 16、24、32 等效和 48 kHz。PCM 长度上限为 48000 字节，Opus 上限为 1100 字节。解码接口始终输出 48 kHz 双声道 S16LE。
+
+发送端先用 TLS 送音频，同时发送空载荷 UDP 探测。UDP 使用独立端口。每次音频连接从 TLS 导出单向密钥，使用 ChaCha20-Poly1305 保护记录，报文尾部附加 64 位大端计数器。接收端验证来源、认证标签及重放窗口。TLS 上的 0 表示探测确认，其他反馈为帧号对 255 取余后加 1。反馈仅用于判断通道是否可用。探测成功后优先使用 UDP，持续无反馈则在原 TLS 上补送短尾并重新探测。视频的 TCP 回退不改变该协商。禁用音频、抢占或重连时原音频通道失效。
+
+音频统计中 `rx_audio_wire_bytes` 仅含收到的音频有效载荷，排除头部及反馈。 `rx_audio_bytes` 记录送往播放端的 PCM，可能包含丢包补偿。 `audio_jitter_buffer_ms` 是有缺口时的最大重排等待时间。播放设备的动态缓冲另计。
+
+### Direct 音视频链路诊断
+
+接收端在 `WELCOME` 和 `RESUME_OK` 中用 `video_profile: true` 声明支持编码参数上报。发送端只在对端支持时，通过已有 TLS 控制通道发送 `VIDEO_PROFILE`，在首次配置、编码参数变化及重连时更新。该消息仅用于显示，接收端不据此调整编码或分配带宽。
+
+```json
+{"type":"VIDEO_PROFILE","quality":"hd","bitrate_mode":"abr","target_kbps":36000,"fps":60}
+```
+
+`quality` 取 `smooth`、`hd`、`original` 或 `unknown`。`bitrate_mode` 取 `abr`、`cbr`、`vbr` 或 `unknown`。目标码率、目标帧率为零表示未知。接收端只接受当前会话的枚举及范围内数值，重连时清空旧参数。
+
+`qs_receiver_get_stats_json` 在活动会话中提供以下可选字段。
+
+| 字段 | 含义 |
+| --- | --- |
+| `video_sender`、`video_receiver` | 视频源和目的套接字地址，`transport` 区分 UDP 与 TCP/TLS 回退 |
+| `audio_sender`、`audio_receiver` | 最近收到音频数据的源和目的地址，`audio_transport` 取 `udp`、`tls` 或 `shared`，共享通道沿用视频协议 |
+| `video_quality`、`video_bitrate_mode`、`video_target_kbps`、`video_fps` | 当前发送端上报的编码参数 |
+| `video_limit_kbps` | 初始协商建议值，可能与正在使用的编码目标不同 |
+| `rx_video_bytes`、`rx_audio_wire_bytes` | 按时间差换算实收视频和音频有效载荷速率，不含外层协议开销 |
+
+地址格式为 `IPv4:端口` 或 `[IPv6]:端口`。独立音频以实际数据包更新路径，探测包不计入。旧版缺失参数时保留未知，禁止用默认端口或手机控制连接补全。
+
 ### 3.2 低延迟媒体传输通道（UDP `9871` / TCP 交错回退）
 
 #### 16 字节二进制包头（Big-Endian）
@@ -173,7 +205,7 @@ sequenceDiagram
 | `15` | `frag_total_lo` | `u8` | 当前帧总分片数低 8 位；完整 12 位值 `frag_total = ((frag_hi & 0x0F) << 8) | frag_total_lo`（最大 `4095` 分片） |
 
 - **音频载荷格式（`pkt_type = 0x02`）**：
-  - 实际线级音频载荷为未压缩 **48 kHz、16-bit 有符号小端序双声道交错 PCM（`PCM16`, `L/R` interleaved）**，码率 `192,000 B/s`（`1536 kbps`），典型分包粒度 `10ms = 1,920 bytes` 或 `20ms = 3,840 bytes`，由电视端 `LowLatencyAudioSink`（`AudioTrack` `ENCODING_PCM_16BIT` / `CHANNEL_OUT_STEREO` / `48000Hz`）直接零转码低延迟播放。
+  - 共享媒体通道兼容模式的线级音频载荷为未压缩 **48 kHz、16-bit 有符号小端序双声道交错 PCM（`PCM16`, `L/R` interleaved）**，码率 `192,000 B/s`（`1536 kbps`），典型分包粒度 `10ms = 1,920 bytes` 或 `20ms = 3,840 bytes`，由电视端 `LowLatencyAudioSink`（`AudioTrack` `ENCODING_PCM_16BIT` / `CHANNEL_OUT_STEREO` / `48000Hz`）直接零转码低延迟播放。
 - **12 位分片扩展与 8 位兼容样例**：
   - 单包最大媒体载荷 `1200 bytes`；12 位分片支持单帧最多 **`4095` 个分片**，单帧理论上限 **`4,914,000 bytes`（约 `4.9 MB`）**，可无压力承载 4K60 高码率 IDR 关键帧。
   - **8 位兼容场景（`<= 306,000 bytes` / `<= 255` 分片）**：例如 `306,000 bytes`（`255` 分片），`frag_hi = 0x00`，`frag_total_lo = 0xFF`，`frag_idx_lo = 0x00..0xFE`，与早期将 Byte 3 置 `0x00` 的 8 位编码逐字节一致。

@@ -3,6 +3,7 @@ package com.quickscreen.tv.media
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
+import android.media.PlaybackParams
 import android.os.Build
 import kotlin.math.abs
 
@@ -31,14 +32,18 @@ internal fun evaluateLipSyncDecision(audioPtsMs: Long, videoPtsMs: Long): LipSyn
 
 /**
  * Low-latency 16-bit Stereo PCM audio sink shared by AirPlay RAOP (44.1kHz) and QuickScreen Direct (48kHz).
- * Performs gentle PTS lip-sync against the active video decoder without muting streams when audio starts late.
+ * RAOP keeps its legacy lip-sync. Direct writes continuously and is the timing master.
  */
 class LowLatencyAudioSink(
     defaultSampleRateHz: Int = 48_000,
     private val videoPtsMsProvider: () -> Long = { 0L },
 ) {
     private val lock = Any()
-    private var track: AudioTrack? = null
+    private var track: PcmOutput? = null
+    internal var outputFactory: (Int) -> PcmOutput = { createOutput(it, lowLatency = true) }
+    internal var fallbackFactory: (Int) -> PcmOutput = { createOutput(it, lowLatency = false) }
+    @Volatile internal var direct: DirectAudioStream? = null
+        private set
     private var currentSampleRateHz: Int = defaultSampleRateHz
     private var silenceChunk = ByteArray(defaultSampleRateHz / 100 * 4) // 10ms stereo 16-bit PCM
 
@@ -49,12 +54,39 @@ class LowLatencyAudioSink(
     internal var startInvocationCountForTest: Int = 0
 
     fun start(sampleRateHz: Int = currentSampleRateHz) = synchronized(lock) {
+        startLocked(sampleRateHz, null)
+    }
+
+    internal fun startDirect(session: String) = synchronized(lock) {
+        startLocked(48_000, session)
+    }
+
+    internal fun stopDirect() = synchronized(lock) {
+        if (direct != null) stopLocked()
+    }
+
+    internal fun directPositionMs(): Long? = direct?.positionMs()
+
+    private fun startLocked(sampleRateHz: Int, session: String?) {
         startInvocationCountForTest += 1
-        if (track != null && currentSampleRateHz == sampleRateHz) return@synchronized
+        if (track != null && currentSampleRateHz == sampleRateHz && session == direct?.session) return
         stopLocked()
         currentSampleRateHz = sampleRateHz
         silenceChunk = ByteArray(sampleRateHz / 100 * 4)
 
+        var fallback = false
+        val output = try {
+            outputFactory(sampleRateHz)
+        } catch (failure: RuntimeException) {
+            if (session == null) throw failure
+            fallback = true
+            fallbackFactory(sampleRateHz)
+        }
+        track = output
+        if (session != null) direct = DirectAudioStream(session, output, fallback)
+    }
+
+    private fun createOutput(sampleRateHz: Int, lowLatency: Boolean): PcmOutput {
         val minBuf = AudioTrack.getMinBufferSize(
             sampleRateHz,
             AudioFormat.CHANNEL_OUT_STEREO,
@@ -77,38 +109,63 @@ class LowLatencyAudioSink(
             .setTransferMode(AudioTrack.MODE_STREAM)
             .setBufferSizeInBytes(maxOf(minBuf, silenceChunk.size * 4))
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        if (lowLatency && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
         }
 
-        track = builder.build().also { it.play() }
+        val audio = builder.build()
+        try {
+            audio.play()
+            check(audio.playState == AudioTrack.PLAYSTATE_PLAYING)
+        } catch (failure: RuntimeException) {
+            audio.release()
+            throw failure
+        }
+        return object : PcmOutput {
+            override val playbackHead get() = audio.playbackHeadPosition
+            override val underruns get() = audio.underrunCount
+            override fun setSpeed(speed: Float): Boolean = runCatching {
+                // Request time stretching, never a pitch-changing sample-rate
+                // adjustment or Android's mute-on-unsupported fallback.
+                val params = PlaybackParams().allowDefaults().setPitch(1f).setSpeed(speed)
+                if (speed != 1f) params.setAudioFallbackMode(PlaybackParams.AUDIO_FALLBACK_MODE_FAIL)
+                audio.playbackParams = params
+                val actual = audio.playbackParams
+                abs(actual.speed - speed) < 0.005f && abs(actual.pitch - 1f) < 0.005f
+            }.getOrDefault(false)
+            override fun write(data: ByteArray, offset: Int, size: Int, blocking: Boolean) =
+                audio.write(data, offset, size, if (blocking) AudioTrack.WRITE_BLOCKING else AudioTrack.WRITE_NON_BLOCKING)
+            override fun volume(mute: Boolean) { audio.setVolume(if (mute) 0f else 1f) }
+            override fun flush() { audio.pause(); audio.flush(); audio.play() }
+            override fun stop() {
+                runCatching { audio.pause() }
+                runCatching { audio.flush() }
+                runCatching { audio.release() }
+            }
+        }
     }
 
     fun writePcm(pcm16Stereo: ByteArray, audioPtsMs: Long = 0L) {
-        val activeTrack = synchronized(lock) { track } ?: return
+        val activeTrack = synchronized(lock) { if (direct == null) track else null } ?: return
         val videoPts = videoPtsMsProvider()
         when (evaluateLipSyncDecision(audioPtsMs, videoPts)) {
             LipSyncDecision.DROP_LAGGING_AUDIO -> return
             LipSyncDecision.PREPEND_SILENCE_FOR_EARLY_AUDIO -> {
-                activeTrack.write(silenceChunk, 0, silenceChunk.size, AudioTrack.WRITE_NON_BLOCKING)
+                activeTrack.write(silenceChunk, 0, silenceChunk.size, false)
             }
             LipSyncDecision.PLAY_DIRECT -> Unit
         }
-        activeTrack.write(pcm16Stereo, 0, pcm16Stereo.size, AudioTrack.WRITE_BLOCKING)
+        activeTrack.write(pcm16Stereo, 0, pcm16Stereo.size, true)
     }
 
     fun flush() = synchronized(lock) {
-        track?.let { t ->
-            runCatching {
-                t.pause()
-                t.flush()
-                t.play()
-            }
-        }
+        if (direct == null) runCatching { track?.flush() }
+        Unit
     }
 
     fun setMuted(muted: Boolean) = synchronized(lock) {
-        track?.setVolume(if (muted) 0f else 1f)
+        track?.volume(muted)
+        direct?.muted = muted
     }
 
     fun stop() = synchronized(lock) {
@@ -116,11 +173,9 @@ class LowLatencyAudioSink(
     }
 
     private fun stopLocked() {
-        track?.let { t ->
-            runCatching { t.pause() }
-            runCatching { t.flush() }
-            runCatching { t.release() }
-        }
+        direct?.close()
+        direct = null
+        track?.stop()
         track = null
     }
 }

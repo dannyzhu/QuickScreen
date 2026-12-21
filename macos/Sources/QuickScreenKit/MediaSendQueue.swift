@@ -34,8 +34,8 @@ public final class ActiveCaptureTokenBox: @unchecked Sendable {
     }
 }
 
-/// Bounded, strictly-ordered media send queue preventing unbounded unstructured `Task`
-/// spawning under network backpressure.
+/// One bounded FIFO and at most one active drain per stream. Waiting for a
+/// video write must never delay the next audio packet.
 ///
 /// Capacities:
 /// - Video: max 8 frames (discards broken reference chains on overflow and requests `FORCE_IDR`)
@@ -46,11 +46,6 @@ public final class MediaSendQueue: @unchecked Sendable {
         public let droppedAudioPackets: Int
     }
 
-    private enum QueueItem: Sendable {
-        case video(EncodedVideoFrame, ActiveCaptureToken?)
-        case audio(EncodedAudioPacket, ActiveCaptureToken?)
-    }
-
     public let maxVideoFrames: Int
     public let maxAudioPackets: Int
 
@@ -59,11 +54,12 @@ public final class MediaSendQueue: @unchecked Sendable {
     private let onVideoFrameDropped: @Sendable () -> Void
 
     private let lock = NSLock()
-    private var generation: UInt64 = 0
+    private var videoGeneration: UInt64 = 0
+    private var audioGeneration: UInt64 = 0
     private var videoQueue: [(frame: EncodedVideoFrame, token: ActiveCaptureToken?)] = []
     private var audioQueue: [(packet: EncodedAudioPacket, token: ActiveCaptureToken?)] = []
-    private var isDraining = false
-    private var drainTask: Task<Void, Never>?
+    private var videoTask: Task<Void, Never>?
+    private var audioTask: Task<Void, Never>?
     private var droppedVideoFrames = 0
     private var droppedAudioPackets = 0
     private var isClosed = false
@@ -103,16 +99,9 @@ public final class MediaSendQueue: @unchecked Sendable {
     }
 
     public func enqueueVideo(_ frame: EncodedVideoFrame, token: ActiveCaptureToken? = nil) {
-        if let token, let activeTokenBox, !activeTokenBox.matches(token) {
-            return
-        }
-
         var didDrop = false
-        var shouldStartDrain = false
-        var activeGen: UInt64 = 0
-
         lock.withLock {
-            guard !isClosed else { return }
+            guard !isClosed, accepts(token) else { return }
             if videoQueue.count >= maxVideoFrames {
                 // Once a reference is lost, dependent pictures cannot be decoded.
                 let count = videoQueue.count
@@ -143,134 +132,112 @@ public final class MediaSendQueue: @unchecked Sendable {
             var stamped = frame
             stamped.timing.queueDrops = UInt64(droppedVideoFrames)
             videoQueue.append((stamped, token))
-            if !isDraining {
-                isDraining = true
-                shouldStartDrain = true
-                activeGen = generation
+            if videoTask == nil {
+                let generation = videoGeneration
+                videoTask = Task(priority: .userInitiated) { [weak self, transport] in
+                    while !Task.isCancelled, let item = self?.nextVideo(generation) {
+                        guard self?.accepts(item.token) == true, !Task.isCancelled else { continue }
+                        await transport.sendVideoFrame(item.frame)
+                    }
+                }
             }
         }
 
-        if didDrop {
+        if didDrop && accepts(token) {
             onVideoFrameDropped()
-        }
-        if shouldStartDrain {
-            startDrainLoop(generation: activeGen)
         }
     }
 
     public func enqueueAudio(_ packet: EncodedAudioPacket, token: ActiveCaptureToken? = nil) {
-        if let token, let activeTokenBox, !activeTokenBox.matches(token) {
-            return
-        }
-
-        var shouldStartDrain = false
-        var activeGen: UInt64 = 0
-
         lock.withLock {
-            guard !isClosed else { return }
+            guard !isClosed, accepts(token) else { return }
             if audioQueue.count >= maxAudioPackets {
                 audioQueue.removeFirst()
                 droppedAudioPackets += 1
             }
             audioQueue.append((packet, token))
-            if !isDraining {
-                isDraining = true
-                shouldStartDrain = true
-                activeGen = generation
+            if audioTask == nil {
+                let generation = audioGeneration
+                audioTask = Task(priority: .high) { [weak self, transport] in
+                    while !Task.isCancelled, let item = self?.nextAudio(generation) {
+                        guard self?.accepts(item.token) == true, !Task.isCancelled else { continue }
+                        await transport.sendAudioPacket(item.packet)
+                    }
+                }
             }
         }
-
-        if shouldStartDrain {
-            startDrainLoop(generation: activeGen)
-        }
     }
 
-    /// Flushes all pending audio packets immediately without dropping queued video frames.
-    public func clearPendingAudio() {
+    private func accepts(_ token: ActiveCaptureToken?) -> Bool {
+        guard let activeTokenBox else { return true }
+        guard let token else { return false }
+        return activeTokenBox.matches(token)
+    }
+
+    // Installation, dequeue and idle transitions share the enqueue lock. An
+    // obsolete worker must not clear its successor's task or consume its data.
+    private func nextVideo(_ generation: UInt64) -> (frame: EncodedVideoFrame, token: ActiveCaptureToken?)? {
         lock.withLock {
-            audioQueue.removeAll(keepingCapacity: true)
+            guard videoGeneration == generation else { return nil }
+            guard !videoQueue.isEmpty else {
+                videoTask = nil
+                return nil
+            }
+            return videoQueue.removeFirst()
         }
     }
 
-    /// Flushes all pending frames/packets and advances generation so in-flight items are discarded.
+    private func nextAudio(_ generation: UInt64) -> (packet: EncodedAudioPacket, token: ActiveCaptureToken?)? {
+        lock.withLock {
+            guard audioGeneration == generation else { return nil }
+            guard !audioQueue.isEmpty else {
+                audioTask = nil
+                return nil
+            }
+            return audioQueue.removeFirst()
+        }
+    }
+
+    /// Cancel the old capture's audio work without disturbing video.
+    public func clearPendingAudio() {
+        let previous = lock.withLock { invalidateAudioLocked(keepCapacity: true) }
+        previous?.cancel()
+    }
+
+    private func invalidateAudioLocked(keepCapacity: Bool) -> Task<Void, Never>? {
+        audioGeneration &+= 1
+        audioQueue.removeAll(keepingCapacity: keepCapacity)
+        defer { audioTask = nil }
+        return audioTask
+    }
+
+    /// Discard both streams and start a new generation for the next capture.
     public func reset(resetStats: Bool = false) {
-        let taskToCancel: Task<Void, Never>? = lock.withLock {
-            generation &+= 1
+        invalidate(closing: false, resetStats: resetStats)
+    }
+
+    /// Reject further input until an explicit reset.
+    public func close() {
+        invalidate(closing: true, resetStats: false)
+    }
+
+    private func invalidate(closing: Bool, resetStats: Bool) {
+        let previous = lock.withLock {
+            videoGeneration &+= 1
             waitingForKeyframeSince = nil
-            videoQueue.removeAll(keepingCapacity: true)
-            audioQueue.removeAll(keepingCapacity: true)
-            isDraining = false
-            isClosed = false
+            videoQueue.removeAll(keepingCapacity: !closing)
+            isClosed = closing
             if resetStats {
                 droppedVideoFrames = 0
                 droppedAudioPackets = 0
             }
-            let prev = drainTask
-            drainTask = nil
-            return prev
+            let tasks = (video: videoTask, audio: invalidateAudioLocked(keepCapacity: !closing))
+            videoTask = nil
+            return tasks
         }
-        taskToCancel?.cancel()
-    }
-
-    /// Permanently closes the queue and cancels any active drain task.
-    public func close() {
-        let taskToCancel: Task<Void, Never>? = lock.withLock {
-            generation &+= 1
-            waitingForKeyframeSince = nil
-            isClosed = true
-            videoQueue.removeAll()
-            audioQueue.removeAll()
-            isDraining = false
-            let prev = drainTask
-            drainTask = nil
-            return prev
-        }
-        taskToCancel?.cancel()
-    }
-
-    private func startDrainLoop(generation expectedGen: UInt64) {
-        let task = Task(priority: .userInitiated) { [weak self] in
-            guard let self else { return }
-            while !Task.isCancelled {
-                let nextItem: QueueItem? = self.lock.withLock {
-                    guard self.generation == expectedGen, !self.isClosed else { return nil }
-                    // Prioritize audio packets (small, latency sensitive) while keeping FIFO per stream
-                    if !self.audioQueue.isEmpty {
-                        let entry = self.audioQueue.removeFirst()
-                        return .audio(entry.packet, entry.token)
-                    }
-                    if !self.videoQueue.isEmpty {
-                        let entry = self.videoQueue.removeFirst()
-                        return .video(entry.frame, entry.token)
-                    }
-                    self.isDraining = false
-                    self.drainTask = nil
-                    return nil
-                }
-
-                guard let item = nextItem else { return }
-                switch item {
-                case .video(let frame, let token):
-                    if let token, let box = self.activeTokenBox, !box.matches(token) {
-                        continue
-                    }
-                    await self.transport.sendVideoFrame(frame)
-                case .audio(let packet, let token):
-                    if let token, let box = self.activeTokenBox, !box.matches(token) {
-                        continue
-                    }
-                    await self.transport.sendAudioPacket(packet)
-                }
-            }
-        }
-
-        lock.withLock {
-            if generation == expectedGen && isDraining {
-                drainTask = task
-            } else {
-                task.cancel()
-            }
-        }
+        // Cancellation handlers may call back into the queue.
+        previous.audio?.cancel()
+        previous.video?.cancel()
     }
 
     deinit {

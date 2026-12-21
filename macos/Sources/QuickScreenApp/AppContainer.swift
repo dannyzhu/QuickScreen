@@ -43,7 +43,8 @@ public final class AppContainer {
     }
 
     private var workspaceObservers: [NSObjectProtocol] = []
-    private var distributedObserver: NSObjectProtocol?
+    private var distributedObservers: [NSObjectProtocol] = []
+    private var suspensionReasons: Set<String> = []
     private var offlineProbeTask: Task<Void, Never>?
 
     public init() {
@@ -92,6 +93,11 @@ public final class AppContainer {
                 }
             }
         }
+        receiver.session.endpointChanged = { [weak self] in self?.discovery.excludeReceiver($0) }
+        receiver.session.display.onControls = { [weak self] in
+            self?.showReceiver = true
+            self?.openMainWindow()
+        }
         installSystemLifecycleObservers()
         discovery.startBonjourScan()
         startOfflineFavoritesProbeLoop()
@@ -127,6 +133,10 @@ public final class AppContainer {
 
     public func connect(to device: DiscoveredDevice) async {
         uiAlertMessage = nil
+        guard discovery.accepts(device) else {
+            uiAlertMessage = "不能投屏到本机。"
+            return
+        }
         let token = intentCoordinator.advanceIntent()
         intentCoordinator.selectedDeviceID = device.id
         guard await sender.prepare(device) else {
@@ -138,7 +148,7 @@ public final class AppContainer {
             openWindowPicker(autoStartCast: true, targetDeviceID: device.id)
             return
         }
-        await receiver.prepareToSend()
+        guard await receiver.prepareToSend() else { return }
         guard token == intentCoordinator.connectIntentGeneration else {
             receiver.setSending(castController.activeTargetDevice != nil)
             return
@@ -176,10 +186,22 @@ public final class AppContainer {
         }
     }
 
+    func openManagement(_ device: DiscoveredDevice) async {
+        let endpoint = ResolvedEndpoint(host: device.host, port: device.port, source: .bonjour)
+        guard QuickConnectResolver.parseIPv4Octets(device.host) != nil,
+              let metadata = await Self.fetchBootstrapMetadata(for: endpoint, webPort: device.webPort),
+              let url = metadata.managementURL(for: device),
+              discovery.resolveLockedDevice(id: device.id)?.host == device.host,
+              NSWorkspace.shared.open(url) else {
+            uiAlertMessage = "此设备未开放远程管理，或设备信息已变化。"
+            return
+        }
+    }
+
     private static func fetchBootstrapMetadata(for endpoint: ResolvedEndpoint, webPort: UInt16? = nil) async -> BootstrapProbeMetadata? {
-        if endpoint.port == 9970, webPort == nil,
-           let fallback = await fetchBootstrapMetadata(for: endpoint, webPort: 10080),
-           fallback.diagnostics_only == true { return fallback }
+        if (9970...9973).contains(endpoint.port), webPort == nil,
+           let fallback = await fetchBootstrapMetadata(for: endpoint, webPort: endpoint.port + 110),
+           fallback.diagnostics_only == true || fallback.web_port == endpoint.port + 110 { return fallback }
         guard let url = URL(string: "http://\(endpoint.host):\(webPort ?? 9980)/api/v1/bootstrap") else {
             return nil
         }
@@ -199,7 +221,7 @@ public final class AppContainer {
 
         guard let (data, response) = try? await session.data(for: request),
               let http = response as? HTTPURLResponse,
-              (200...299).contains(http.statusCode),
+              http.url == url, (200...299).contains(http.statusCode),
               let parsed = try? JSONDecoder().decode(BootstrapProbeMetadata.self, from: data) else {
             return nil
         }
@@ -218,48 +240,47 @@ public final class AppContainer {
 
     public func openMainWindow() {
         NSApp?.activate(ignoringOtherApps: true)
-        if let window = NSApp?.windows.first(where: { $0.identifier?.rawValue == "main" || $0.title == "QuickScreen" }) {
-            window.makeKeyAndOrderFront(nil)
-        }
+        QuickScreenAppDelegate.mainWindow?.makeKeyAndOrderFront(nil)
     }
 
-    private func suspendServices() async {
+    private func suspendServices(_ reason: String) async {
+        let first = suspensionReasons.isEmpty
+        suspensionReasons.insert(reason)
+        guard first else { return }
+        receiver.sleep()
         sender.cancel()
         await intentCoordinator.handleSystemSleepOrScreenLock()
-        await receiver.shutdown()
+    }
+
+    private func resumeServices(_ reason: String) {
+        guard suspensionReasons.remove(reason) != nil, suspensionReasons.isEmpty else { return }
+        receiver.wake()
     }
 
     private func installSystemLifecycleObservers() {
-        let sleepObs = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.willSleepNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                await self?.suspendServices()
-            }
+        let center = NSWorkspace.shared.notificationCenter
+        for (reason, pause, resume) in [
+            ("system", NSWorkspace.willSleepNotification, NSWorkspace.didWakeNotification),
+            ("display", NSWorkspace.screensDidSleepNotification, NSWorkspace.screensDidWakeNotification),
+            ("session", NSWorkspace.sessionDidResignActiveNotification, NSWorkspace.sessionDidBecomeActiveNotification)
+        ] {
+            workspaceObservers.append(center.addObserver(forName: pause, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in await self?.suspendServices(reason) }
+            })
+            workspaceObservers.append(center.addObserver(forName: resume, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in self?.resumeServices(reason) }
+            })
         }
-        workspaceObservers.append(sleepObs)
-
-        let screenSleepObs = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.screensDidSleepNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                await self?.suspendServices()
-            }
-        }
-        workspaceObservers.append(screenSleepObs)
-
-        distributedObserver = DistributedNotificationCenter.default().addObserver(
-            forName: Notification.Name("com.apple.screenIsLocked"),
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                await self?.suspendServices()
-            }
+        let distributed = DistributedNotificationCenter.default()
+        for (name, locked) in [("com.apple.screenIsLocked", true), ("com.apple.screenIsUnlocked", false)] {
+            distributedObservers.append(distributed.addObserver(
+                forName: Notification.Name(name), object: nil, queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor in
+                    if locked { await self?.suspendServices("lock") }
+                    else { self?.resumeServices("lock") }
+                }
+            })
         }
     }
 
@@ -324,7 +345,7 @@ public final class AppContainer {
         for obs in workspaceObservers {
             NSWorkspace.shared.notificationCenter.removeObserver(obs)
         }
-        if let distributedObserver {
+        for distributedObserver in distributedObservers {
             DistributedNotificationCenter.default().removeObserver(distributedObserver)
         }
     }

@@ -4,6 +4,25 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class WallpaperGlTest {
+    @Test fun emptyImmersiveGalleryUsesLocalPhotosWithoutMixingThemIntoUploads() {
+        val config = com.quickscreen.tv.config.QuickScreenConfig()
+        val assets = java.io.File("../..", "macos/Sources/QuickScreenSystem/StandbyAssets")
+        val cache = java.nio.file.Files.createTempDirectory("qs-wallpapers").toFile()
+        try {
+            val stock = prepareStandbyPhotos(cache) { assets.resolve(it).inputStream() }
+            assertEquals(listOf("alpine.jpg", "coast.jpg", "dunes.jpg"), stock.map { it.file })
+            assertTrue(stock.all { resolveWallpaperSlideSpec(it.file, cache).localFile != null })
+            assertTrue(useGlWallpaper("immersive", true, stock.map { it.file }, 0x30000))
+            val legacy = com.quickscreen.tv.config.WallpaperItem("default", "builtin://aurora-grid")
+            val custom = com.quickscreen.tv.config.WallpaperItem("mine", "media/custom.jpg")
+            assertEquals(stock, standbySlides(config.display.layout, emptyList(), stock))
+            assertEquals(stock, standbySlides("immersive", listOf(legacy), stock))
+            assertEquals(listOf(custom), standbySlides("immersive", listOf(legacy, custom), stock))
+            assertTrue(standbySlides("split", emptyList(), stock).isEmpty())
+            assertTrue(standbySlides("guide", emptyList(), stock).isEmpty())
+        } finally { cache.deleteRecursively() }
+    }
+
     @Test fun hdrRequiresCapableDisplayPlanAndGainButNotUhdOrMotion() {
         fun eligible(enabled: Boolean = true, gain: Boolean = true, sdk: Int = 34, low: Boolean = false,
                      gles: Int = 0x30000, layout: String = "immersive", width: Int = 1920) =

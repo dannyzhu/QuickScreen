@@ -1,4 +1,5 @@
 import CoreMedia
+import CoreAudio
 import CoreVideo
 import ScreenCaptureKit
 import XCTest
@@ -99,6 +100,22 @@ final class ScreenCaptureAndEncoderTests: XCTestCase {
         XCTAssertGreaterThan(frame.timing.encodeUs, 0)
         XCTAssertGreaterThan(frame.timing.pipelineSkips, 0)
         XCTAssertLessThan(collected.allFrames.count, 50)
+    }
+
+    func testEncoderReportsAppliedAverageBitrateForEachSubmittedPicture() throws {
+        let collector = FrameCollector()
+        let encoder = try VideoToolboxEncoder(width: 640, height: 360, fps: 30, codec: .h264,
+                                              bitrateKbps: 2600, onFrame: collector.append)
+        defer { encoder.invalidate() }
+        let picture = try makeTestNV12PixelBuffer(width: 640, height: 360, lumaFill: 55)
+        try encoder.encode(pixelBuffer: picture, ptsMs: 0)
+        encoder.updateBitrate(kbps: 1700)
+        try encoder.encode(pixelBuffer: picture, ptsMs: 33)
+        encoder.flush()
+        let timings = collector.allFrames.filter { !$0.isCodecConfig }.map(\.timing)
+        XCTAssertEqual(timings.map(\.targetKbps), [2600, 1700])
+        XCTAssertEqual(timings.map(\.fps), [30, 30])
+        XCTAssertTrue(timings.allSatisfy { ($0.controlsAccepted | $0.controlsVerified) & 1 != 0 })
     }
 
     func testVideoToolboxEncoderH264ProducesAnnexBAndHonorsForceKeyFrame() throws {
@@ -234,6 +251,39 @@ final class ScreenCaptureAndEncoderTests: XCTestCase {
 
         XCTAssertEqual(videoPts, 10_000)
         XCTAssertEqual(audioPts, 10_000, "Delayed audio must share video session clock origin so PTS delta is 0ms")
+    }
+
+    func testCapturePTSUsesFirstHostSampleDespiteDifferentCallbackDelays() {
+        let fakeNow = FakeMonotonicClock(initialNanoseconds: 1_000_000_000)
+        let clock = SessionMediaClock(nowProvider: { fakeNow.now })
+        let screen = ScreenCaptureEngine(sessionClock: clock)
+        var input = AudioTimeStamp()
+        input.mFlags = .hostTimeValid
+        input.mHostTime = AudioConvertNanosToHostTime(1_250_000_000)
+        fakeNow.advance(milliseconds: 282)
+        let audioPTS = CoreAudioProcessTapBackend.capturePTS(input, frames: 960, clock: clock)
+        XCTAssertEqual(audioPTS, 250)
+        fakeNow.advance(milliseconds: 85)
+        let screenPTS = screen.capturePTS(CMTime(value: 75, timescale: 60))
+        XCTAssertEqual(screenPTS, audioPTS)
+        XCTAssertEqual(screenPTS, 250)
+    }
+
+    func testMissingOrUnrelatedHostTimestampsUseBoundedCaptureFallback() {
+        let fakeNow = FakeMonotonicClock(initialNanoseconds: 1_000_000_000)
+        let clock = SessionMediaClock(nowProvider: { fakeNow.now })
+        let screen = ScreenCaptureEngine(sessionClock: clock)
+        var input = AudioTimeStamp()
+        input.mHostTime = AudioConvertNanosToHostTime(1_005_000_000)
+        fakeNow.advance(milliseconds: 100)
+        // A missing timestamp describes a 20 ms buffer ending at callback time.
+        XCTAssertEqual(CoreAudioProcessTapBackend.capturePTS(input, frames: 960, clock: clock), 80)
+        XCTAssertEqual(screen.capturePTS(.invalid, audioFrames: 960), 80)
+        XCTAssertEqual(screen.capturePTS(.indefinite), 100)
+        XCTAssertEqual(screen.capturePTS(CMTime(value: 8, timescale: 1)), 100)
+        XCTAssertEqual(screen.capturePTS(.zero), 100)
+        clock.reset()
+        XCTAssertEqual(CoreAudioProcessTapBackend.capturePTS(input, frames: 960, clock: clock), 0)
     }
 
     func testStreamConfigurationMatchesLowLatencyNV12Spec() {

@@ -234,7 +234,8 @@ class AppLogicTest {
         assertEquals(ConfigBounds.PANEL_MARGIN_LEFT_DEFAULT, defaults.panelMarginLeftDp)
         assertEquals(ConfigBounds.PANEL_MARGIN_RIGHT_DEFAULT, defaults.panelMarginRightDp)
         assertEquals(ConfigBounds.PANEL_BG_OPACITY_DEFAULT, defaults.panelBgOpacityPct)
-        assertEquals(ConfigBounds.QR_SIZE_DP_DEFAULT, defaults.qrSizeDp)
+        assertEquals(30, ConfigBounds.QR_SIZE_DP_DEFAULT)
+        assertEquals(30, defaults.qrSizeDp)
         assertTrue(defaults.qrShowText)
 
         val configured = QuickScreenUiState(
