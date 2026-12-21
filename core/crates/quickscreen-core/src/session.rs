@@ -1,4 +1,6 @@
 mod audio_channel;
+mod display;
+pub use display::{DisplayState, DisplayTarget};
 use audio_channel::AudioChannel;
 pub use audio_channel::AudioStats;
 
@@ -90,6 +92,8 @@ pub enum ControlMessage {
     Welcome {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         audio_ticket: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display: Option<DisplayState>,
         #[serde(default)]
         video_profile: bool,
         session_id: String,
@@ -113,6 +117,8 @@ pub enum ControlMessage {
         height: u32,
         fps: u32,
     },
+    DisplayState(DisplayState),
+    SelectDisplay { id: String },
     VideoProfile(VideoProfile),
     SetAudio {
         enabled: bool,
@@ -147,6 +153,8 @@ pub enum ControlMessage {
     ResumeOk {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         audio_ticket: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display: Option<DisplayState>,
         #[serde(default)]
         video_profile: bool,
         udp_media_port: u16,
@@ -355,6 +363,10 @@ pub enum ReceiverEvent {
     },
     VideoFrame(AssembledFrame),
     AudioFrame(AssembledFrame),
+    SelectDisplay {
+        session_id: String,
+        id: String,
+    },
     ModeSwitched {
         session_id: String,
         mode: CastMode,
@@ -487,6 +499,7 @@ struct ActiveSession {
     force_idr_count: u64,
     phase: SessionPhase,
     ctrl_tx: Option<mpsc::Sender<ControlMessage>>,
+    display_tx: watch::Sender<Option<DisplayState>>,
     assembler: FrameAssembler,
     diagnostic_start: std::time::Instant,
     decoder_sample: Option<(std::time::Instant, DecoderSample)>,
@@ -601,6 +614,7 @@ fn query_tcp_rtt_ms(_fd: i32) -> Option<(f64, f64)> {
 }
 
 struct ServerState {
+    display: Option<DisplayState>,
     diagnostics: Arc<crate::quality::Gate>,
     next_conn_id: u64,
     next_grace_gen: u64,
@@ -678,6 +692,7 @@ impl ReceiverServer {
         let diagnostics = Arc::new(crate::quality::Gate::default());
         let state = Arc::new(Mutex::new(ServerState {
             diagnostics: diagnostics.clone(),
+            display: None,
             next_conn_id: 1,
             next_grace_gen: 1,
             active: None,
@@ -1067,6 +1082,9 @@ async fn handle_tcp_connection(
         .await
         .map_err(|_| SessionError::Timeout)??;
 
+    // Coalesce hotplug bursts separately from the control queue. Replacing the
+    // active connection (including RESUME) also replaces its private subscriber.
+    let (display_tx, mut display_rx) = watch::channel(None);
     let (session_id, conn_id, mut ctrl_rx) = match first_msg {
         ControlMessage::AudioOpen { ticket, opus_10ms } => {
             return audio_channel::receive(
@@ -1199,7 +1217,7 @@ async fn handle_tcp_connection(
             let session_token = format!("tok_{}", random_hex(16));
 
             let current_policy = policy.read().await.preemption_policy;
-            let (conn_id, displaced_tx_and_name) = {
+            let (conn_id, displaced_tx_and_name, display) = {
                 let mut guard = state.lock().await;
                 if current_policy == PreemptionPolicy::FirstLocked {
                     let locked_by = guard
@@ -1264,12 +1282,13 @@ async fn handle_tcp_connection(
                     force_idr_count: 0,
                     phase: SessionPhase::Active { conn_id },
                     ctrl_tx: Some(ctrl_tx),
+                    display_tx,
                     assembler: FrameAssembler::new(),
                     diagnostic_start: std::time::Instant::now(),
                     decoder_sample: None,
                     udp_peer: None,
                 });
-                (conn_id, displaced)
+                (conn_id, displaced, guard.display.clone())
             };
 
             if let Some((old_tx, displaced_name)) = displaced_tx_and_name {
@@ -1295,6 +1314,7 @@ async fn handle_tcp_connection(
                 &mut stream,
                 &ControlMessage::Welcome {
                     audio_ticket: Some(audio_ticket),
+                    display,
                     video_profile: true,
                     session_id: session_id.clone(),
                     session_token,
@@ -1333,7 +1353,7 @@ async fn handle_tcp_connection(
         } => {
             let audio_ticket = random_hex(16);
             let (ctrl_tx, ctrl_rx) = mpsc::channel::<ControlMessage>(64);
-            let conn_id = {
+            let (conn_id, display) = {
                 let mut guard = state.lock().await;
                 let valid = match guard.active.as_ref() {
                     Some(active) => {
@@ -1380,19 +1400,21 @@ async fn handle_tcp_connection(
                     }
                     active.phase = SessionPhase::Active { conn_id };
                     active.ctrl_tx = Some(ctrl_tx);
+                    active.display_tx = display_tx;
                     active.assembler = FrameAssembler::new();
                     active.diagnostic_start = std::time::Instant::now();
                     active.decoder_sample = None;
                     active.encoder = EncoderKind::Unknown;
                     active.udp_peer = None;
                 }
-                conn_id
+                (conn_id, guard.display.clone())
             };
 
             if let Err(error) = write_control_msg(
                 &mut stream,
                 &ControlMessage::ResumeOk {
                     audio_ticket: Some(audio_ticket),
+                    display,
                     video_profile: true,
                     udp_media_port: udp_port,
                 },
@@ -1431,7 +1453,18 @@ async fn handle_tcp_connection(
 
     let writer_task = tokio::spawn(async move {
         let mut term_done_tx = Some(term_done_tx);
-        while let Some(msg) = ctrl_rx.recv().await {
+        loop {
+            let msg = tokio::select! {
+                biased;
+                msg = ctrl_rx.recv() => match msg {
+                    Some(msg) => msg,
+                    None => break,
+                },
+                Ok(()) = display_rx.changed() => {
+                    let Some(display) = display_rx.borrow_and_update().clone() else { continue };
+                    ControlMessage::DisplayState(display)
+                }
+            };
             let term_reason = match &msg {
                 ControlMessage::Preempted { .. } => Some("preempted".to_string()),
                 ControlMessage::Bye { reason } => Some(reason.clone()),
@@ -1492,6 +1525,15 @@ async fn handle_tcp_connection(
                                         transport,
                                     },
                                 );
+                            }
+                            ControlMessage::SelectDisplay { id } => {
+                                let guard = state.lock().await;
+                                if guard.active.as_ref().is_some_and(|active| {
+                                    matches!(active.phase, SessionPhase::Active { conn_id: cid } if cid == conn_id)
+                                }) && guard.display.as_ref().is_some_and(|display| display.permits(&id)) {
+                                    emit_control_event(&event_tx, &control_event_tx,
+                                        ReceiverEvent::SelectDisplay { session_id: session_id.clone(), id });
+                                }
                             }
                             ControlMessage::SwitchMode { mode, width, height, fps } => {
                                 {
@@ -1808,6 +1850,7 @@ type PendingReport = Arc<Mutex<Option<(u64, oneshot::Sender<ReceiverReport>)>>>;
 type PendingPongSlot = Arc<Mutex<Option<(u64, oneshot::Sender<u64>)>>>;
 
 pub struct SenderClient {
+    display: watch::Receiver<Option<DisplayState>>,
     audio: Option<Mutex<AudioChannel>>,
     welcome: WelcomeInfo,
     transport_mode: TransportMode,
@@ -1982,8 +2025,9 @@ impl SenderClient {
             }
         }
 
-        let (welcome, audio_ticket) = match resp {
+        let (welcome, audio_ticket, display) = match resp {
             ControlMessage::Welcome {
+                display,
                 video_profile,
                 audio_ticket,
                 session_id,
@@ -2003,6 +2047,7 @@ impl SenderClient {
                     grace_period_sec,
                 },
                 audio_ticket,
+                display,
             ),
             ControlMessage::Reject {
                 code,
@@ -2025,6 +2070,7 @@ impl SenderClient {
             stream,
             tcp_addr,
             audio_ticket,
+            display,
             welcome,
             server_cert_sha256,
             config.force_tcp_fallback,
@@ -2082,7 +2128,7 @@ impl SenderClient {
         .await
         .map_err(|_| SessionError::Timeout)??;
 
-        let (udp_media_port, audio_ticket, video_profile) =
+        let (udp_media_port, audio_ticket, video_profile, display) =
             match timeout(connect_timeout, read_control_msg(&mut stream))
                 .await
                 .map_err(|_| SessionError::Timeout)??
@@ -2091,7 +2137,8 @@ impl SenderClient {
                     udp_media_port,
                     audio_ticket,
                     video_profile,
-                } => (udp_media_port, audio_ticket, video_profile),
+                    display,
+                } => (udp_media_port, audio_ticket, video_profile, display),
                 ControlMessage::Reject {
                     code,
                     reason,
@@ -2123,6 +2170,7 @@ impl SenderClient {
             stream,
             tcp_addr,
             audio_ticket,
+            display,
             welcome,
             server_cert_sha256,
             force_tcp_fallback,
@@ -2131,10 +2179,12 @@ impl SenderClient {
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn finish_setup(
         mut stream: tokio_rustls::client::TlsStream<TcpStream>,
         server_addr: SocketAddr,
         audio_ticket: Option<String>,
+        display: Option<DisplayState>,
         welcome: WelcomeInfo,
         server_cert_sha256: String,
         force_tcp_fallback: bool,
@@ -2213,6 +2263,7 @@ impl SenderClient {
             }
         }));
 
+        let (display_tx, display) = watch::channel(display.filter(DisplayState::valid));
         // TCP reader task
         {
             let event_tx = event_tx.clone();
@@ -2235,6 +2286,9 @@ impl SenderClient {
                         continue;
                     };
                     match msg {
+                        ControlMessage::DisplayState(display) if !was_preempted && display.valid() => {
+                            display_tx.send_replace(Some(display));
+                        }
                         ControlMessage::DiagnosticsReport { id, report } => {
                             let mut pending = pending_report.lock().await;
                             if pending
@@ -2255,10 +2309,12 @@ impl SenderClient {
                             }
                         }
                         ControlMessage::Preempted { by_client_name } => {
+                            display_tx.send_replace(None);
                             was_preempted = true;
                             let _ = event_tx.send(SenderEvent::Preempted { by_client_name });
                         }
                         ControlMessage::Bye { reason } => {
+                            display_tx.send_replace(None);
                             was_terminated = true;
                             if !was_preempted {
                                 let _ = event_tx.send(SenderEvent::TerminatedByHost { reason });
@@ -2294,6 +2350,7 @@ impl SenderClient {
                     }
                 }
                 if !was_preempted && !was_terminated {
+                    display_tx.send_replace(None);
                     let _ = event_tx.send(SenderEvent::Disconnected);
                 }
             }));
@@ -2371,6 +2428,7 @@ impl SenderClient {
             }));
         }
         Ok(Self {
+            display,
             audio: audio_ticket.map(|ticket| Mutex::new(AudioChannel::new(server_addr, ticket))),
             recorder,
             pacer: Default::default(),

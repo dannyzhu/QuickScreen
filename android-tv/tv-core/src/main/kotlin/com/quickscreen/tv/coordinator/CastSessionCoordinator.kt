@@ -151,6 +151,20 @@ class CastSessionCoordinator(
     private var config: QuickScreenConfig = initialConfig.clamped()
     private var currentSupportedCodecs: List<String> = normalizeSupportedCodecs(supportedCodecs)
         .ifEmpty { DEFAULT_SUPPORTED_CODECS }
+    private var outputPixels: String? = null
+    fun displayPixels(): String? = synchronized(lock) { outputPixels }
+
+    fun updateDisplayPixels(width: Int, height: Int, hz: Int) {
+        if (width !in 1..32768 || height !in 1..32768 || hz !in 1..1000) return
+        synchronized(lock) {
+            val pixels = "${width}x${height}@$hz"
+            if (outputPixels != pixels) {
+                outputPixels = pixels
+                publishMdnsIfNeeded()
+            }
+        }
+    }
+
     private var currentMaxResolution: String = maxResolution
     private var currentCodecCapabilities: String = codecCapabilities.trim()
     private var nextMediaGeneration: Long = 0L
@@ -1185,6 +1199,7 @@ class CastSessionCoordinator(
             "preempt" to if (config.security.preemptionPolicy == "first_locked") "lock" else "last",
             "ver" to appVersion,
         )
+        outputPixels?.let { txt["display_px"] = it }
         if (currentCodecCapabilities.isNotBlank()) {
             txt["codec_caps"] = currentCodecCapabilities
         }

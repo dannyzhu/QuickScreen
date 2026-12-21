@@ -331,6 +331,15 @@ pub type TransportEventCallback = Arc<dyn Fn(TransportEvent) + Send + Sync>;
 
 #[async_trait]
 pub trait CastTransport: Send + Sync {
+    async fn select_display(&self, _session_id: &str, _id: &str) -> Result<(), TransportError> {
+        Err(TransportError::ConnectionLost)
+    }
+    async fn display_state(
+        &self,
+        _session_id: &str,
+    ) -> Option<quickscreen_core::session::DisplayState> {
+        None
+    }
     async fn connect(
         &self,
         device: &DiscoveredDevice,

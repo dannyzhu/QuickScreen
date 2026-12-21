@@ -248,6 +248,16 @@ private final class MirrorRaceFakeTransport: CastTransporting, @unchecked Sendab
 }
 
 final class VirtualDisplayManagerTests: XCTestCase {
+    func testMatchedDisplayCreatesNonStandardModeAndHiDPIBacking() throws {
+        let target = DisplayTarget(id:"uw", width:5120,height:2160,logicalWidth:3200,logicalHeight:1350,hz:60)
+        let config = VirtualDisplayConfiguration.make(deviceID:"id", name:"Screen", preset:try XCTUnwrap(target.fit()).preset)
+        XCTAssertEqual(config.settings.targetBackingWidth,6400)
+        XCTAssertEqual(config.settings.targetBackingHeight,2700)
+        XCTAssertEqual(config.settings.targetLogicalWidth,3200)
+        XCTAssertEqual(config.settings.targetLogicalHeight,1350)
+        XCTAssertEqual(config.sizeInMillimeters.width / config.sizeInMillimeters.height, 5120.0 / 2160, accuracy:0.001)
+    }
+
     func testDeterministicSerialNumberHashFromDeviceID() {
         let s1 = VirtualDisplayConfiguration.serialNumber(forDeviceID: "qs-8f4a21c9")
         let s2 = VirtualDisplayConfiguration.serialNumber(forDeviceID: "qs-8f4a21c9")
@@ -473,17 +483,25 @@ final class VirtualDisplayManagerTests: XCTestCase {
             return lastMode
         }
 
+        let targets = [
+            DisplayTarget(id:"uw",width:5120,height:2160,logicalWidth:3200,logicalHeight:1350,hz:60),
+            DisplayTarget(id:"p",width:2160,height:3840,logicalWidth:1080,logicalHeight:1920,hz:60),
+            DisplayTarget(id:"m",width:3456,height:2234,logicalWidth:1728,logicalHeight:1117,hz:120)
+        ]
         let transitions: [(preset: VirtualDisplayPreset, applyUpdate: Bool)] = [
             (.hd1080p60, false),
             (.uhd4K60, true),
             (.uhd4KHiDPI, true),
             (.uhd4K2KHiDPI, true),
+            (try XCTUnwrap(targets[0].fit()).preset, true),
+            (try XCTUnwrap(targets[1].fit()).preset, true),
+            (try XCTUnwrap(targets[2].fit()).preset, true),
             (.hd1080p60, true)
         ]
 
         for step in transitions {
             if step.applyUpdate {
-                try manager.updatePreset(step.preset)
+                do { try manager.updatePreset(step.preset) } catch { return XCTFail("Mode \(step.preset) failed: \(error)") }
             }
             let mode = pumpAndReadCurrentMode(
                 expectedLogicalW: step.preset.logicalWidth,

@@ -385,6 +385,7 @@ class QuickScreenForegroundService : Service() {
             videoDecoder = videoDecoder,
             audioSink = audioSink,
         )
+        publishOutputPixels(displayCaps.output)
         coreBridge.setSupportedCodecs(displayCaps.supportedCodecs)
 
         val cfg = configRepository.current
@@ -762,8 +763,15 @@ class QuickScreenForegroundService : Service() {
 
     fun currentDisplaySpec(): Triple<Int, Int, Int> = detectTvDisplaySpec()
 
+    private fun publishOutputPixels(output: Triple<Int, Int, Int>) {
+        val (w, h, hz) = output
+        if (::coordinator.isInitialized) coordinator.updateDisplayPixels(w, h, hz)
+        if (::coreBridge.isInitialized) coreBridge.setDisplayPixels(w, h, hz)
+    }
+
     fun refreshDisplayResolution() {
         val caps = detectTvDisplayCapabilities()
+        publishOutputPixels(caps.output)
         val (w, h, fps) = caps.displaySpec
         if (::coordinator.isInitialized) {
             coordinator.updateMaxResolution(w, h, fps)
@@ -810,6 +818,7 @@ class QuickScreenForegroundService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     private data class TvDisplayCapabilities(
+        val output: Triple<Int, Int, Int>,
         val displaySpec: Triple<Int, Int, Int>,
         val codecCaps: String,
         val supportedCodecs: List<String>,
@@ -850,7 +859,19 @@ class QuickScreenForegroundService : Service() {
         )
         val unified = perCodec["h265"] ?: perCodec["h264"] ?: perCodec.values.firstOrNull()
             ?: Triple(longEdge, shortEdge, fps)
+        // Current HDMI mode can differ from the best supported mode and the UI surface.
+        @Suppress("DEPRECATION")
+        val output = runCatching {
+            val display = wm?.defaultDisplay ?: return@runCatching null
+            val mode = display.mode
+            val rotated = display.rotation == android.view.Surface.ROTATION_90 ||
+                display.rotation == android.view.Surface.ROTATION_270
+            val rate = mode.refreshRate.roundToInt().coerceIn(1, 1000)
+            if (rotated) Triple(mode.physicalHeight, mode.physicalWidth, rate)
+            else Triple(mode.physicalWidth, mode.physicalHeight, rate)
+        }.getOrNull() ?: Triple(w, h, fps)
         return TvDisplayCapabilities(
+            output = output,
             displaySpec = unified,
             codecCaps = formatCodecCapabilities(perCodec),
             supportedCodecs = resolveSupportedCodecOrder(perCodec),

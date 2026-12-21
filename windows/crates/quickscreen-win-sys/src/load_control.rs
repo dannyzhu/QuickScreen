@@ -88,14 +88,13 @@ impl SoftwareLoad {
         );
         c.fps = self.state.fps;
         c.bitrate_kbps = self.state.bitrate_kbps;
-        if self.state.reduced != 0 {
-            let (w, h) = if c.width < c.height {
-                (1080, 1920)
-            } else {
-                (1920, 1080)
+        let short_edge = c.width.min(c.height);
+        if self.state.reduced != 0 && short_edge > 1080 {
+            let scale = |dimension: u32| {
+                (f64::from(dimension) * 540. / f64::from(short_edge)).round() as u32 * 2
             };
-            c.width = c.width.min(w);
-            c.height = c.height.min(h);
+            c.width = scale(c.width);
+            c.height = scale(c.height);
         }
         c
     }
@@ -209,6 +208,28 @@ mod tests {
         }
         let c = load.step(&p, 3000, false, 0, 0);
         assert_eq!((c.width, c.height, c.bitrate_kbps), (3840, 2160, 3000));
+    }
+
+    #[test]
+    fn software_fallback_keeps_short_edge_and_desktop_aspect() {
+        for (width, height, expected) in [
+            (3440, 1440, (2580, 1080)),
+            (1440, 3440, (1080, 2580)),
+            (2560, 1600, (1728, 1080)),
+            (3840, 1080, (3840, 1080)),
+        ] {
+            let mut load = SoftwareLoad::default();
+            let source = VideoCaptureConfig {
+                width,
+                height,
+                ..preset()
+            };
+            for _ in 0..200 {
+                load.step(&source, 2500, true, 120000, 0);
+            }
+            let c = load.step(&source, 2500, true, 0, 0);
+            assert_eq!((c.width, c.height), expected);
+        }
     }
 
     #[test]

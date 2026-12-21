@@ -20,6 +20,7 @@ public struct BootstrapProbeMetadata: Sendable, Equatable, Decodable {
     public let diagnostics_only: Bool?
     public let device_id: String?
     public let room_name: String?
+    public let display_px: String?
     public let max_res: String?
     public let codec_caps: String?
     public let supported_codecs: [String]?
@@ -33,6 +34,7 @@ public struct BootstrapProbeMetadata: Sendable, Equatable, Decodable {
         diagnostics_only: Bool? = nil,
         device_id: String? = nil,
         room_name: String? = nil,
+        display_px: String? = nil,
         max_res: String? = nil,
         codec_caps: String? = nil,
         supported_codecs: [String]? = nil,
@@ -45,6 +47,7 @@ public struct BootstrapProbeMetadata: Sendable, Equatable, Decodable {
         self.diagnostics_only = diagnostics_only
         self.device_id = device_id
         self.room_name = room_name
+        self.display_px = display_px
         self.max_res = max_res
         self.codec_caps = codec_caps
         self.supported_codecs = supported_codecs
@@ -99,6 +102,7 @@ public struct BootstrapProbeMetadata: Sendable, Equatable, Decodable {
             port: endpoint.port,
             webPort: parsed.web_port,
             supportedCodecs: parsedCodecs.isEmpty ? [.h265, .h264] : parsedCodecs,
+            displayPixels: parsed.display_px,
             maxResolution: parsed.diagnostics_only == true ? "未提供播放" : maxRes,
             codecCapabilities: trimmedCodecCaps,
             isBusy: parsed.cast_state?.uppercased() == "BUSY"
@@ -112,6 +116,7 @@ public struct BootstrapProbeMetadata: Sendable, Equatable, Decodable {
                 port: probeDevice.port,
                 webPort: probeDevice.webPort,
                 supportedCodecs: probeDevice.effectiveSupportedCodecs,
+                displayPixels: parsed.display_px,
                 maxResolution: probeDevice.maxResolution,
                 codecCapabilities: probeDevice.codecCapabilities
             )
@@ -144,6 +149,7 @@ public struct BootstrapProbeMetadata: Sendable, Equatable, Decodable {
             port: base.port,
             webPort: base.webPort ?? record.webPort,
             supportedCodecs: base.supportedCodecs,
+            displayPixels: parsed.display_px,
             maxResolution: base.maxResolution,
             codecCapabilities: base.codecCapabilities,
             isBusy: isBusy,

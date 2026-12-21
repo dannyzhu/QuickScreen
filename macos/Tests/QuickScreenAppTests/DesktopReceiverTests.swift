@@ -5,6 +5,63 @@ import QuickScreenSystem
 @testable import QuickScreenApp
 
 @MainActor final class DesktopReceiverTests: XCTestCase {
+    func testMatchedResolutionMenuIncludesBothHiDPIModesAndNative() async throws {
+        let app = AppContainer()
+        let device = DiscoveredDevice(id: "mini", roomName: "Screen", host: "localhost", displayPixels: "5120x2880@60")
+        let target = try XCTUnwrap(device.displayHint)
+        for compact in [false, true] {
+            let controls = DesktopFitControls(controller: app.castController, device: device, target: target,
+                                             compact: compact)
+            let width: CGFloat = compact ? 302 : 390
+            let host = NSHostingView(rootView: controls.frame(width: width).background(Color(nsColor: .windowBackgroundColor)))
+            XCTAssertEqual(host.fittingSize.width, width, accuracy: 1)
+            XCTAssertGreaterThan(host.fittingSize.height, 20)
+            if let path = ProcessInfo.processInfo.environment["QS_DESKTOP_FIT_PREVIEW"] {
+                host.frame.size = host.fittingSize
+                host.layoutSubtreeIfNeeded()
+                let bitmap = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+                host.cacheDisplay(in: host.bounds, to: bitmap)
+                let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+                try png.write(to: URL(fileURLWithPath: path + (compact ? "-menu.png" : "-main.png")))
+            }
+            let labels = controls.resolutions.map(\.title)
+            XCTAssertTrue(labels.contains { $0.contains("HiDPI") && $0.contains("1920×1080") }, "\(labels)")
+            XCTAssertTrue(labels.contains { $0.contains("HiDPI") && $0.contains("2560×1440") })
+            XCTAssertTrue(labels.contains { $0.contains("原生") && $0.contains("3840×2160") })
+            XCTAssertTrue(labels.contains { $0.contains("低延迟") })
+            XCTAssertTrue(labels.contains { $0.contains("均衡") })
+            XCTAssertFalse(labels.contains { $0.contains(",") })
+            let retina = try XCTUnwrap(controls.resolutions.first { $0.title.contains("HiDPI") && $0.scale == 200 })
+            await controls.select(retina)
+            XCTAssertEqual(app.castController.desktopScale, 200)
+            XCTAssertEqual(controls.activeFit?.logicalWidth, 1920)
+            XCTAssertEqual(controls.selection, retina.id)
+            let balanced = try XCTUnwrap(controls.resolutions.first { $0.shortEdge == 1440 })
+            await controls.select(balanced)
+            XCTAssertEqual(app.castController.desktopFit(for: device)?.height, 1440)
+            XCTAssertEqual(app.castController.desktopScale, 200)
+            await controls.select(retina)
+            XCTAssertEqual(app.castController.desktopFit(for: device)?.height, 2160)
+        }
+    }
+
+    func testHiDPIMenuFollowsUltrawidePortraitAndDecoderLimit() throws {
+        let app = AppContainer()
+        for (hint, cap, expected) in [("5120x2160@60", "3840x2160@60", "1920×810"),
+                                      ("2160x3840@60", "3840x2160@60", "1080×1920"),
+                                      ("5120x2880@60", "1920x1080@60", "960×540")] {
+            let screen = DiscoveredDevice(id: "screen", roomName: "Screen", host: "localhost",
+                                          displayPixels: hint, maxResolution: cap)
+            let controls = DesktopFitControls(controller: app.castController, device: screen,
+                                             target: try XCTUnwrap(screen.displayHint), compact: false)
+            let retina = try XCTUnwrap(controls.resolutions.first { $0.scale == 200 })
+            XCTAssertTrue(retina.title.contains(expected))
+            if cap == "1920x1080@60" {
+                XCTAssertFalse(controls.resolutions.contains { $0.title.contains("4K") || $0.shortEdge == 1440 })
+            }
+        }
+    }
+
     func testDirectAudioQualityPickerFitsMenuAndExplainsEquivalentRate() {
         _ = NSApplication.shared
         var heights: [DirectAudioQuality: CGFloat] = [:]
@@ -340,6 +397,66 @@ import QuickScreenSystem
         }
         let short = height(for: 220)
         XCTAssertEqual(height(for: 540) - short, 320, accuracy: 1)
+    }
+
+    func testClosingStandbyUnchecksMainAndMenuWithoutStoppingReception() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let receiver = DesktopReceiver(directory: folder)
+        defer { receiver.session.stop() }
+        let main = DesktopReceiverView(receiver: receiver)
+        let panel = ReceiverQuickPanel(receiver: receiver, openSettings: {})
+        main.$receiver.showStandby.wrappedValue = true
+        receiver.alwaysOnTop = true
+        try receiver.session.start(host: "127.0.0.1", port: 0)
+        let endpoint = try XCTUnwrap(receiver.session.service.endpoint)
+        for mode in [MacReceiver.DisplayMode.window, .pip] {
+            receiver.preferredDisplayMode = mode
+            let window = try XCTUnwrap(receiver.session.display.window)
+            XCTAssertTrue(panel.$receiver.showStandby.wrappedValue)
+            window.performClose(nil)
+            XCTAssertNil(receiver.session.display.window)
+            XCTAssertFalse(main.$receiver.showStandby.wrappedValue)
+            XCTAssertFalse(panel.$receiver.showStandby.wrappedValue)
+            XCTAssertTrue(panel.$receiver.requested.wrappedValue)
+            XCTAssertEqual(receiver.session.service.endpoint?.port, endpoint.port)
+            let saved = DesktopReceiver(directory: folder)
+            XCTAssertFalse(saved.showStandby)
+            XCTAssertEqual(saved.preferredDisplayMode, mode)
+            XCTAssertTrue(saved.alwaysOnTop)
+            receiver.refresh()
+            XCTAssertNil(receiver.session.display.window)
+            let toggle = mode == .window ? panel.$receiver.showStandby : main.$receiver.showStandby
+            toggle.wrappedValue = true
+            XCTAssertTrue(panel.$receiver.showStandby.wrappedValue)
+            XCTAssertNotNil(receiver.session.display.window)
+            XCTAssertTrue(main.$receiver.showStandby.wrappedValue)
+        }
+        receiver.session.pauseForLock()
+        XCTAssertNil(receiver.session.display.window)
+        XCTAssertTrue(panel.$receiver.showStandby.wrappedValue)
+    }
+
+    func testClosingStandbyWithUnwritableSettingsStillHidesUntilReenabled() throws {
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let receiver = DesktopReceiver(directory: folder)
+        defer { receiver.session.stop() }
+        receiver.showStandby = true
+        try receiver.session.start(host: "127.0.0.1", port: 0)
+        let file = folder.appendingPathComponent("settings.json")
+        try FileManager.default.removeItem(at: file)
+        try FileManager.default.createDirectory(at: file, withIntermediateDirectories: false)
+        try XCTUnwrap(receiver.session.display.window).performClose(nil)
+        receiver.refresh()
+        XCTAssertTrue(receiver.enabled)
+        XCTAssertFalse(receiver.showStandby)
+        XCTAssertNil(receiver.session.display.window)
+        XCTAssertNotNil(receiver.errorMessage)
+        try FileManager.default.removeItem(at: file)
+        receiver.showStandby = true
+        XCTAssertNotNil(receiver.session.display.window)
+        XCTAssertNil(receiver.errorMessage)
     }
 
     func testReceiverQuickPanelSharesDisplaySettingsAndServiceState() async throws {

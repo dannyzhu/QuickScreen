@@ -174,6 +174,9 @@ extension MacReceiver {
               <label class="field"><span data-en="Standby screen">待机画面</span>
                 <select id="presentation"><option value="silent" data-en="Silent standby">静默等待</option><option value="standby" data-en="Always show standby">常驻展示</option></select>
               </label>
+              <label class="field"><span data-en="Output display">目标显示器</span>
+                <select id="outputScreen"><option value="auto" data-en="Follow receiver window">自动跟随接收窗口</option><option value="primary" data-en="System primary display">系统主显示器</option></select>
+              </label>
               <label class="field"><span data-en="Default display mode">默认显示方式</span>
                 <select id="displayMode"><option value="window" data-en="Window">窗口</option><option value="fullscreen" data-en="Full screen">全屏</option><option value="pip" data-en="Picture in Picture">画中画</option></select>
               </label>
@@ -238,6 +241,7 @@ extension MacReceiver {
               <label class="field"><span data-en="Picture size">画面比例</span>
                 <select id="aspect"><option value="fit" data-en="Fit">完整显示</option><option value="fill" data-en="Fill &amp; crop">裁切填满</option><option value="stretch" data-en="Stretch">拉伸</option></select>
               </label>
+              <label class="switch-row"><span data-en="Allow connected Direct senders to select the output display for this session">允许已连接的发送端选择本次投屏的目标显示器</span><input type="checkbox" id="allowDisplaySelection"></label>
               <label class="switch-row"><span data-en="Always on top">窗口置顶</span><input type="checkbox" id="alwaysOnTop"></label>
               <label class="switch-row"><span data-en="Keep display awake during standby or casting">待机画面可见或接收时保持屏幕常亮</span><input id="keepScreenOn" type="checkbox"></label>
               <p class="muted" data-en="Silent standby allows normal sleep. System locking still applies.">静默等待不阻止休眠，常亮不影响系统锁屏。</p>

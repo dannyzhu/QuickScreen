@@ -237,6 +237,7 @@ class WebAdminServer(
                             quickCode = QuickConnectCode.encodeOrNull(lanIp, activeControlPort),
                             maxWallpaperWidth = maxWallpaperWidthProvider(),
                             maxWallpaperHeight = maxWallpaperHeightProvider(),
+                            displayPixels = coordinator.displayPixels(),
                             maxRes = coordinator.maxResolution(),
                             codecCaps = coordinator.codecCapabilities(),
                             supportedCodecs = coordinator.supportedCodecsList(),

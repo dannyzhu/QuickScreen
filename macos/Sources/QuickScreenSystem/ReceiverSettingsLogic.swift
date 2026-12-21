@@ -277,7 +277,7 @@ extension MacReceiver {
           render();
         }
       };
-      const displayFields = ['presentation', 'displayMode', 'alwaysOnTop'];
+      const displayFields = ['presentation', 'displayMode', 'alwaysOnTop', 'allowDisplaySelection', 'outputScreen'];
       const fields = ['name', 'policy', 'airPlay', 'dlna', ...displayFields, 'aspect', 'volume', 'muted',
         ...templateKeys, 'diagnostics', 'dynamicPin', 'debug', 'keepScreenOn', 'controlPort', 'webPort', 'oledPixelShift', 'customBroadcastName', 'showWifiHint', 'wifiSsid'];
       let saving = false, statusPending = false, message = '', debugState = 'idle';
@@ -334,7 +334,23 @@ extension MacReceiver {
         else
           el.value = saved[key];
       }
+      function screenOptions(data) {
+        const el = id('outputScreen'), previous = el.value;
+        const options = data.localScreens || [];
+        const missing = [...new Set([previous, data.outputScreen])].filter(key =>
+          key && key !== 'auto' && key !== 'primary' && !options.some(item => item.id === key));
+        const signature = JSON.stringify([options, missing]);
+        if (el.dataset.screens === signature) return;
+        el.dataset.screens = signature;
+        while (el.options.length > 2) el.remove(2);
+        for (const item of options) el.add(new Option(item.label, item.id));
+        for (const key of missing)
+          el.add(new Option(tr('指定显示器已断开', 'Display disconnected'), key));
+        el.value = previous;
+      }
       function syncDisplay(data) {
+        screenOptions(data);
+        saved.localScreens = data.localScreens;
         // Keep independent edits, but let Reset restore the latest desktop values.
         for (const key of displayFields) {
           const edited = value(key) !== saved[key];
@@ -347,6 +363,7 @@ extension MacReceiver {
         id("showQR").checked = !saved?.hideStandbyQr;
         if (!saved)
           return;
+        screenOptions(saved);
         for (const key of fields)
           restoreField(key);
         clearSecret();

@@ -517,11 +517,24 @@ impl Engine for NativeEngine {
     }
 
     fn update_extend_preset(&self, _ctx: &Context, preset: String) -> Result<String, Error> {
-        let parsed = parse_extend_preset(&preset)?;
         let coord = self.coord()?;
-        self.rt.block_on(async {
-            coord.controller.update_extend_preset(parsed).await;
-        });
+        if let Some(id) = preset.strip_prefix("receiver:") {
+            self.rt
+                .block_on(coord.request_display(id))
+                .map_err(Error::other)?;
+        } else if let Some(options) = preset.strip_prefix("display:") {
+            let (tier, scale) = options
+                .split_once(':')
+                .and_then(|(t, s)| Some((t.parse().ok()?, s.parse().ok()?)))
+                .ok_or_else(|| Error::other("invalid display options"))?;
+            self.rt
+                .block_on(coord.set_display_options(tier, scale))
+                .map_err(Error::other)?;
+        } else {
+            let parsed = parse_extend_preset(&preset)?;
+            self.rt
+                .block_on(coord.controller.update_extend_preset(parsed));
+        }
         Ok(self.snapshot_json(&coord))
     }
 

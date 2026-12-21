@@ -64,6 +64,8 @@ public final class MacReceiver {
         public var dynamicPin = false
         public var debug = false
         public var alwaysOnTop = false
+        public var outputScreen = "auto"
+        public var allowDisplaySelection = false
         public var muted = false
         public var volume = 100
         public var wallpaper4K = true
@@ -119,6 +121,7 @@ public final class MacReceiver {
     public var requiresPin: Bool { settings.dynamicPin || settings.pin != nil }
     private var currentPin: String? { settings.dynamicPin ? temporaryPin : settings.pin }
     public private(set) var configurationInvalid = false
+    public private(set) var standbySaveFailed = false
 
     private func rotatePin() {
         temporaryPin = settings.dynamicPin ? String(format: "%04d", Int.random(in: 0...9999)) : nil
@@ -158,6 +161,8 @@ public final class MacReceiver {
             throw CocoaError(.validationMissingMandatoryProperty)
         }
         guard ["silent","fullscreen","standby"].contains(value.presentation),
+              value.outputScreen == "auto" || value.outputScreen == "primary" ||
+                  (value.outputScreen.count == 32 && value.outputScreen.allSatisfy(\.isHexDigit)),
               ["none", "pan", "breathe", "both"].contains(value.wallpaperMotion),
               ["classic", "minimal", "meeting"].contains(value.template),
               ["fit", "fill", "stretch"].contains(value.aspect),
@@ -188,12 +193,28 @@ public final class MacReceiver {
                                                  attributes: [.posixPermissions: 0o700])
         try JSONEncoder().encode(value).write(to: directory.appendingPathComponent("settings.json"), options: .atomic)
         configurationInvalid = false
+        standbySaveFailed = false
         let rotate = settings.dynamicPin != value.dynamicPin
         settings = value
         if rotate, endpoint != nil { rotatePin() }
         applySettings()
         onSettings?()
         updateDiagnostics()
+    }
+
+    func dismissStandby() {
+        guard settings.showStandby else { return }
+        var next = settings
+        next.showStandby = false
+        do {
+            guard !configurationInvalid else { throw CocoaError(.fileReadCorruptFile) }
+            try save(next)
+        } catch {
+            // Respect the close even if the preference cannot be persisted.
+            standbySaveFailed = true
+            settings = next
+            onSettings?()
+        }
     }
 
     var onPrivacyStop: (() -> Void)?
@@ -264,6 +285,8 @@ public final class MacReceiver {
                 config["wallpaperIDs"] = self.media.wallpaperIDs
                 config["stockIDs"] = self.hasLocalWallpaper ? [] : ReceiverMedia.landscapePhotos.map(\.lastPathComponent)
                 config["guideURL"] = self.guideURL?.absoluteString ?? ""
+                // This list belongs only to authenticated, loopback-only settings.
+                config["localScreens"] = localScreens
                 config["activeControlPort"] = self.endpoint?.port ?? 0
                 config["activeWebPort"] = self.endpoint?.webPort ?? 0
                 config["enabled"] = self.endpoint != nil
@@ -328,7 +351,19 @@ public final class MacReceiver {
         setExternal(false)
     }
 
+    var localScreens: [[String: String]] = []
+    private(set) var displayState = DisplayState(current: nil)
+    var onSelectDisplay: ((String) -> Void)?
+
+    func updateDisplayState(_ state: DisplayState) {
+        guard state != displayState else { return }
+        displayState = state
+        if let json = try? JSONEncoder().encode(state) { direct?.setDisplayStateJSON(json) }
+        advertise()
+    }
+
     private func advertise() {
+        endpoint?.displayPixels = displayState.current.map { "\($0.width)x\($0.height)@\($0.hz)" }
         endpoint?.isBusy = busy
         announcement.update(endpoint)
     }
@@ -357,7 +392,8 @@ public final class MacReceiver {
         guard !configurationInvalid else { throw CocoaError(.fileReadCorruptFile) }
         rotatePin()
         let rx = try RustDirectReceiver(bindIP: host, tcpPort: port, pin: currentPin, preemptionPolicy: settings.policy, identityDirectory: directory)
-        guard let fingerprint = rx.certSha256 else { rx.stop(); throw CoreFFIError.receiverStartFailed }
+        guard let json = try? JSONEncoder().encode(displayState), rx.setDisplayStateJSON(json),
+              let fingerprint = rx.certSha256 else { rx.stop(); throw CoreFFIError.receiverStartFailed }
         let api = try ReceiverHTTP(host: host, port: webPort) { [weak self] req in
             guard let self, let d = self.endpoint else { return .init(404) }
             if req.line == "GET /guide HTTP/1.1" {
@@ -367,7 +403,7 @@ public final class MacReceiver {
                 return .init(200, page, mime: "text/html")
             }
             guard req.line == "GET /api/v1/bootstrap HTTP/1.1" else { return .init(404) }
-            let payload: [String: Any] = [
+            var payload: [String: Any] = [
                 "device_id": d.id, "room_name": self.settings.broadcastName, "lan_ip": d.host,
                 "control_port": d.port, "web_port": d.webPort ?? 0, "app_version": d.appVersion,
                 "cast_state": self.sending ? "BUSY" : (self.connected || self.external) ? "CASTING" : "IDLE",
@@ -375,6 +411,7 @@ public final class MacReceiver {
                 "diagnostics_supported": true, "diagnostics_v1": self.settings.diagnostics && !self.busy,
                 "diagnostics_pin_required": d.requiresPin, "platform": "macos"
             ]
+            payload["display_px"] = d.displayPixels
             return .init(200, (try? JSONSerialization.data(withJSONObject: payload)) ?? Data())
         }
         bootstrap = api
@@ -401,6 +438,7 @@ public final class MacReceiver {
 
     private struct Event: Decodable {
         let type: String
+        let id: String?
         let session_id, selected_codec, mode: String?
         let width, height: Int?
         let audio_enabled, enabled: Bool?
@@ -426,6 +464,9 @@ public final class MacReceiver {
             mode = e.mode ?? mode
             width = e.width ?? width
             height = e.height ?? height
+        case "select_display":
+            if !reconnecting, settings.allowDisplaySelection, let id = e.id,
+               displayState.choices.contains(where: { $0.id == id }) { onSelectDisplay?(id) }
         case "audio_changed":
             let enabled = e.enabled == true
             if enabled != audioEnabled {

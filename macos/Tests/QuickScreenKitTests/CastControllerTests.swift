@@ -4,6 +4,7 @@ import XCTest
 private final class SpyVirtualDisplayManager: VirtualDisplayManaging, @unchecked Sendable {
     var createdCalls: [(deviceID: String, name: String, preset: VirtualDisplayPreset)] = []
     var hardwareMirrorsStarted: [(physicalDisplayID: UInt32, deviceID: String, name: String)] = []
+    var rejectNextMode = false
     var updatedPresets: [VirtualDisplayPreset] = []
     var destroyCount = 0
     var asyncDestroyCount = 0
@@ -54,6 +55,7 @@ private final class SpyVirtualDisplayManager: VirtualDisplayManaging, @unchecked
     }
 
     func updatePreset(_ preset: VirtualDisplayPreset) throws {
+        if rejectNextMode { rejectNextMode = false; throw TransportError.connectionFailed("unsupported mode") }
         updatedPresets.append(preset)
         if let current = activeDisplay {
             activeDisplay = VirtualDisplayHandle(
@@ -258,6 +260,10 @@ private actor MediaSendProbe {
 }
 
 private final class FakeCastTransport: CastTransporting, @unchecked Sendable {
+    var output: DisplayState?
+    var requests = [String]()
+    func displayStateJSON() -> Data? { output.flatMap { try? JSONEncoder().encode($0) } }
+    func selectDisplay(id: String) async throws { requests.append(id) }
     private let profileLock = NSLock()
     private var profiles: [DirectVideoProfile] = []
     var videoProfiles: [DirectVideoProfile] { profileLock.withLock { profiles } }
@@ -443,6 +449,85 @@ final class CastControllerTests: XCTestCase {
             graceTickInterval: tickInterval
         )
         return (controller, vdisplay, capture, audio, transport)
+    }
+
+    func testRejectedRemoteModePreservesWorkingDesktopAndConnection() async throws {
+        let (controller, manager, capture, audio, wire) = makeController()
+        let wide = DisplayTarget(id:"wide",width:3440,height:1440,logicalWidth:3440,logicalHeight:1440,hz:60)
+        let tall = DisplayTarget(id:"tall",width:2160,height:3840,logicalWidth:1080,logicalHeight:1920,hz:60)
+        wire.output = DisplayState(current:wide)
+        controller.audioToTVEnabled = true
+        await controller.connect(to:sampleTV)
+        manager.rejectNextMode = true
+        wire.output = DisplayState(current:tall)
+        await controller.refreshRemoteDisplay()
+        XCTAssertTrue(controller.isCasting)
+        XCTAssertEqual(manager.activeDisplay?.preset.pixelWidth,3440)
+        XCTAssertEqual(capture.startedDisplays.last?.height,1440)
+        XCTAssertEqual(audio.startMuteStates,[true])
+        XCTAssertNotNil(controller.lastError)
+        await controller.disconnect()
+    }
+
+    func testHiDPIPresetSurvivesDisplayHandshakeAndLiveScaleChanges() async throws {
+        let (controller, display, capture, audio, wire) = makeController()
+        // Legacy preset chosen before the receiver supplies its real display.
+        await controller.updateExtendPreset(to: .uhd4KHiDPI)
+        wire.output = DisplayState(current: DisplayTarget(id: "mini", width: 5120, height: 2880,
+                                                         logicalWidth: 2560, logicalHeight: 1440, hz: 60))
+        controller.audioToTVEnabled = true
+        await controller.connect(to: sampleTV)
+        XCTAssertEqual(controller.desktopScale, 200)
+        XCTAssertEqual(display.activeDisplay?.preset.logicalWidth, 1920)
+        for (scale, logical, backing) in [(200, 1920, 3840), (150, 2560, 5120), (100, 3840, 3840)] {
+            await controller.updateDesktop(shortEdge: 0, scale: scale)
+            let mode = try XCTUnwrap(display.activeDisplay?.preset)
+            XCTAssertEqual(mode.isHiDPI, scale != 100)
+            XCTAssertEqual(mode.logicalWidth, logical)
+            XCTAssertEqual(mode.backingPixelWidth, backing)
+            XCTAssertEqual(capture.startedDisplays.last?.width, 3840)
+            XCTAssertEqual(capture.startedDisplays.last?.height, 2160)
+        }
+        XCTAssertEqual(audio.startMuteStates, [true])
+        await controller.disconnect()
+    }
+
+    func testAuthenticatedScreenOverridesDiscoveryAndSwitchesWithoutAudioRestart() async throws {
+        let (controller, vdisplay, capture, audio, wire) = makeController()
+        let wide = DisplayTarget(id:"wide",width:3440,height:1440,logicalWidth:3440,logicalHeight:1440,hz:60)
+        let tall = DisplayTarget(id:"tall",width:2160,height:3840,logicalWidth:1080,logicalHeight:1920,hz:60)
+        var device = sampleTV
+        device.displayPixels = "2560x1600@60"
+        wire.output = DisplayState(current:wide)
+        controller.audioToTVEnabled = true
+        await controller.connect(to:device)
+        XCTAssertEqual(wire.lastConnectRequest?.width,2560)
+        XCTAssertEqual(vdisplay.createdCalls.first?.preset.pixelWidth,3440)
+        XCTAssertEqual(capture.startedDisplays.last?.height,1440)
+        await controller.selectRemoteDisplay("tall")
+        XCTAssertTrue(wire.requests.isEmpty)
+        wire.output = DisplayState(current:wide,choices:[wide,tall])
+        await controller.refreshRemoteDisplay()
+        await controller.selectRemoteDisplay("tall")
+        XCTAssertEqual(wire.requests,["tall"])
+        XCTAssertTrue(vdisplay.updatedPresets.isEmpty)
+        wire.output = DisplayState(current:nil,choices:[tall])
+        await controller.refreshRemoteDisplay()
+        XCTAssertNil(controller.desktopFit(for:device))
+        XCTAssertTrue(vdisplay.updatedPresets.isEmpty)
+        XCTAssertTrue(controller.isCasting)
+        wire.output = DisplayState(current:tall,choices:[wide,tall])
+        await controller.refreshRemoteDisplay()
+        XCTAssertEqual(vdisplay.updatedPresets.last?.pixelHeight,3840)
+        XCTAssertEqual(capture.startedDisplays.last?.width,2160)
+        XCTAssertEqual(capture.startedDisplays.last?.height,3840)
+        XCTAssertEqual(audio.startMuteStates,[true])
+        await controller.updateDesktop(shortEdge:1080, scale:100)
+        XCTAssertEqual(vdisplay.updatedPresets.last?.logicalHeight,1920)
+        XCTAssertEqual(capture.startedDisplays.last?.width,1080)
+        XCTAssertEqual(audio.startMuteStates,[true])
+        await controller.disconnect()
+        XCTAssertNil(controller.remoteDisplay)
     }
 
     func testExtendMode4KHiDPICreatesVirtualDisplayCapturesAndMutesLocalAudio() async throws {

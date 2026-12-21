@@ -20,6 +20,16 @@ private final class FrameCollector: @unchecked Sendable {
 }
 
 final class ScreenCaptureAndEncoderTests: XCTestCase {
+    func testAdaptiveEncodingKeepsShortEdgeAndOrientation() {
+        let wide = CaptureEncoder.reducedDimensions(width:3440,height:1440)
+        XCTAssertEqual(wide.width,2580)
+        XCTAssertEqual(wide.height,1080)
+        let tall = CaptureEncoder.reducedDimensions(width:2160,height:3840)
+        XCTAssertEqual(tall.width,1080)
+        XCTAssertEqual(tall.height,1920)
+        XCTAssertEqual(CaptureEncoder.reducedDimensions(width:3840,height:1080).width,3840)
+    }
+
     private func makeTestNV12PixelBuffer(width: Int, height: Int, lumaFill: UInt8) throws -> CVPixelBuffer {
         var pixelBuffer: CVPixelBuffer?
         let attrs: [CFString: Any] = [

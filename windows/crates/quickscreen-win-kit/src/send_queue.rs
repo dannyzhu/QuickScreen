@@ -237,6 +237,13 @@ impl MediaSendQueue {
 
     }
 
+    pub fn clear_pending_video(&self) {
+        let mut guard = self.inner.lock().unwrap();
+        guard.video.cancel();
+        guard.video_queue.clear();
+        guard.awaiting_idr = None;
+    }
+
     pub fn clear_pending_audio(&self) {
         let mut guard = self.inner.lock().unwrap();
         guard.audio_queue.clear();

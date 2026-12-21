@@ -3,6 +3,8 @@ pub mod cert_store;
 pub mod clock;
 pub mod controller;
 pub mod discovery;
+pub mod display_matching;
+pub use display_matching::*;
 pub mod favorites;
 pub mod models;
 pub mod send_queue;

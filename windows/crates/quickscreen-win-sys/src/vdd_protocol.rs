@@ -118,6 +118,37 @@ impl DisplayModeCandidate {
     }
 }
 
+/// Prefer an exact aspect ratio, then the largest resolution that fits,
+/// then the closest refresh. Never stretch a desktop to fit another shape.
+pub fn best_extended_mode(
+    candidates: &[DisplayModeCandidate],
+    width: u32,
+    height: u32,
+    hz: u32,
+) -> Option<DisplayModeCandidate> {
+    candidates
+        .iter()
+        .copied()
+        .filter(|m| {
+            m.bits_per_pixel == 32
+                && m.width >= 240
+                && m.height >= 240
+                && m.width <= width
+                && m.height <= height
+                && m.refresh_hz >= 24
+        })
+        .min_by_key(|m| {
+            let x = m.width as f64 * height as f64;
+            let y = m.height as f64 * width as f64;
+            let deviation = ((x - y).abs() / x.max(y) * 1000.).round() as u32;
+            (
+                deviation.saturating_sub(3),
+                std::cmp::Reverse(m.width as u64 * m.height as u64),
+                m.refresh_hz.abs_diff(hz),
+            )
+        })
+}
+
 /// Selects the highest native 16:9 display mode within `(max_width, max_height)` (if specified),
 /// preferring 32-bit color, highest pixel count, and refresh rate closest to 60 Hz (preferring >= 60 Hz).
 ///
@@ -175,6 +206,25 @@ pub fn relative_scale(percent: u32, min: i32, max: i32) -> Option<i32> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn unsupported_virtual_sizes_prefer_same_shape_over_4k_and_keep_portrait() {
+        let mode = |width, height| DisplayModeCandidate {
+            width,
+            height,
+            refresh_hz: 60,
+            bits_per_pixel: 32,
+        };
+        let modes = [
+            mode(3840, 2160),
+            mode(1920, 1080),
+            mode(1920, 1200),
+            mode(1080, 1920),
+        ];
+        assert_eq!(best_extended_mode(&modes, 2560, 1600, 60), Some(modes[2]));
+        assert_eq!(best_extended_mode(&modes, 2160, 3840, 60), Some(modes[3]));
+        assert_eq!(best_extended_mode(&modes, 3840, 2160, 60), Some(modes[0]));
+    }
+
     #[test]
     fn distinct_4k_presets_respect_supported_scaling_range() {
         assert_eq!(super::relative_scale(100, -2, 2), Some(-2));

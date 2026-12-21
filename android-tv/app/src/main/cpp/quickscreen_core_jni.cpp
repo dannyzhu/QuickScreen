@@ -340,6 +340,28 @@ Java_com_quickscreen_tv_airplay_QuickScreenCoreBridge_nativeUpdatePolicy(
 }
 
 JNIEXPORT jint JNICALL
+Java_com_quickscreen_tv_airplay_QuickScreenCoreBridge_nativeSetDisplayState(
+    JNIEnv *env,
+    jobject /*thiz*/,
+    jlong handlePtr,
+    jstring stateJson
+) {
+#ifdef HAVE_QUICKSCREEN_CORE
+    auto *handle = reinterpret_cast<QsReceiverHandle *>(handlePtr);
+    if (!handle) return QS_ERR_NULL_ARG;
+    if (!stateJson) return QS_ERR_NULL_ARG;
+    std::string json = jstringToStd(env, stateJson);
+    if (json.empty()) return QS_ERR_INVALID_INPUT;
+    return qs_receiver_set_display_state(handle, json.c_str());
+#else
+    (void)env;
+    (void)handlePtr;
+    (void)stateJson;
+    return QS_ERR_IO;
+#endif
+}
+
+JNIEXPORT jint JNICALL
 Java_com_quickscreen_tv_airplay_QuickScreenCoreBridge_nativeSetSupportedCodecs(
     JNIEnv *env,
     jobject /*thiz*/,

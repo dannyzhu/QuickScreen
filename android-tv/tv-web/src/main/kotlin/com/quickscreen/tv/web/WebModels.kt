@@ -73,6 +73,7 @@ data class BootstrapResponse(
     @SerialName("quick_code") val quickCode: String? = null,
     @SerialName("max_wallpaper_width") val maxWallpaperWidth: Int = 3840,
     @SerialName("max_wallpaper_height") val maxWallpaperHeight: Int = 2160,
+    @SerialName("display_px") val displayPixels: String? = null,
     @SerialName("max_res") val maxRes: String = "1920x1080@60",
     @SerialName("codec_caps") val codecCaps: String = "",
     @SerialName("supported_codecs") val supportedCodecs: List<String> = emptyList(),

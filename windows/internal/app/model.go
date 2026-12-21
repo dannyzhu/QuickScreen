@@ -176,6 +176,7 @@ func (status VddStatus) canExtend() bool {
 
 // Snapshot mirrors quickscreen_win_kit::UiAppStateSnapshot.
 type Snapshot struct {
+	DisplayMatch                   *DisplayMatch            `json:"displayMatch"`
 	DiagnosticTarget               *DiscoveredDevice        `json:"diagnosticTarget"`
 	ProfileStatus                  string                   `json:"profileStatus"`
 	ProfileNotice                  string                   `json:"profileNotice"`

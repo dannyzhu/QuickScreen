@@ -442,7 +442,7 @@ dependencies = [
 
 [[package]]
 name = "quickscreen-win-kit"
-version = "1.1.46"
+version = "1.1.53"
 dependencies = [
  "async-trait",
  "mdns-sd",
@@ -457,7 +457,7 @@ dependencies = [
 
 [[package]]
 name = "quickscreen-win-sys"
-version = "1.1.46"
+version = "1.1.53"
 dependencies = [
  "async-trait",
  "base64",

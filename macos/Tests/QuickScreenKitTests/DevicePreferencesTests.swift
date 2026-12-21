@@ -13,6 +13,22 @@ final class DevicePreferencesTests: XCTestCase {
         DiscoveredDevice(id: id, roomName: "Common room", host: host)
     }
 
+    func testMonitorProfilesFollowVerifiedDeviceAndMonitorAcrossRestart() throws {
+        let file = storage()
+        let receiver = makeDevice("receiver")
+        let owner = try XCTUnwrap(DevicePreferenceIdentity(receiver, verifiedFingerprint:"A1"))
+        let changed = try XCTUnwrap(DevicePreferenceIdentity(receiver, verifiedFingerprint:"B2"))
+        let prefs = DevicePreferences(url:file)
+        let pref = DesktopPreference(shortEdge:1080, scale:150, quality:.high)
+        try prefs.saveScreen(pref, for:owner, displayID:"panel")
+        let restored = DevicePreferences(url:file)
+        XCTAssertEqual(restored.screen(for:owner,displayID:"panel"),pref)
+        XCTAssertNil(restored.screen(for:owner,displayID:"other"))
+        XCTAssertNil(restored.screen(for:changed,displayID:"panel"))
+        try restored.clear(owner)
+        XCTAssertNil(DevicePreferences(url:file).screen(for:owner,displayID:"panel"))
+    }
+
     func testAudioQualityTiersPersistWithAudioAndMigrateOldProfiles() throws {
         XCTAssertEqual(DirectAudioQuality.allCases.map(\.rawValue), [16000, 24000, 32000, 48000])
         XCTAssertEqual(DirectAudioQuality.allCases.map(\.targetKbps), [48, 80, 112, 160])

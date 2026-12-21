@@ -1,6 +1,6 @@
 import XCTest
 import AVFoundation
-import QuickScreenSystem
+@testable import QuickScreenSystem
 
 final class MacDLNATests: XCTestCase {
     @MainActor
@@ -122,11 +122,15 @@ extension MacDLNATests {
 
     @MainActor
     private func discover(_ host: String) async throws {
-        let receiver = MacDLNA(player: ReceiverPlayer())
+        // Other renderers can share UDP 1900. Isolate unicast because
+        // SO_REUSEPORT only delivers a unicast query to one listener.
+        let receiver = MacDLNA(player: ReceiverPlayer(), discoveryPort: host == "127.0.0.1" ? 0 : 1900)
         try receiver.start(name: "Synthetic", host: "127.0.0.1", id: "ssdp-123")
         defer { receiver.stop() }
         let location = try XCTUnwrap(receiver.controlURL).absoluteString
         let target = "urn:schemas-upnp-org:device:MediaRenderer:1"
+        let port = try XCTUnwrap(receiver.boundDiscoveryPort)
+        if host != "127.0.0.1" { XCTAssertEqual(port, 1900) }
         let response = try await Task.detached {
             let fd = socket(AF_INET, SOCK_DGRAM, 0)
             guard fd >= 0 else { throw POSIXError(.EMFILE) }
@@ -134,7 +138,7 @@ extension MacDLNATests {
             var address = sockaddr_in()
             address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
             address.sin_family = sa_family_t(AF_INET)
-            address.sin_port = UInt16(1900).bigEndian
+            address.sin_port = port.bigEndian
             address.sin_addr.s_addr = inet_addr(host)
             var lo = in_addr(s_addr: inet_addr("127.0.0.1"))
             guard setsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF, &lo, 4) == 0 else { throw POSIXError(.ENODEV) }
@@ -147,8 +151,13 @@ extension MacDLNATests {
                 }
             }
             var bytes = [UInt8](repeating: 0, count: 2048)
-            let count = Darwin.recv(fd, &bytes, bytes.count, 0)
-            return String(decoding: bytes.prefix(max(0,count)), as: UTF8.self)
+            for _ in 0..<8 {
+                let count = Darwin.recv(fd, &bytes, bytes.count, 0)
+                guard count > 0 else { break }
+                let reply = String(decoding: bytes.prefix(count), as: UTF8.self)
+                if reply.contains("LOCATION: " + location) { return reply }
+            }
+            return ""
         }.value
         XCTAssertTrue(response.contains("ST: " + target))
         XCTAssertTrue(response.contains("LOCATION: " + location))

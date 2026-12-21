@@ -2,7 +2,7 @@
   "name": "QuickScreen",
   "slug": "quickscreen",
   "identifier": "com.quickscreen.windows",
-  "version": "1.1.46",
+  "version": "1.1.53",
   "copyright": "MIT OR Apache-2.0",
   "description": "QuickScreen 局域网无线投屏与扩展副屏客户端",
   "out": "build",

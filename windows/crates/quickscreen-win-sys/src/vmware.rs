@@ -79,6 +79,45 @@ impl Session {
         ))
     }
 
+    /// Only an owned secondary may change. Never adopt an unrelated monitor
+    /// even if its dimensions happen to match the requested mode.
+    pub fn resize(
+        &mut self,
+        tools: &impl Tools,
+        size: (u32, u32),
+    ) -> Result<(), VirtualDisplayError> {
+        let missing = VirtualDisplayError::DisplayNotFound(self.secondary.id);
+        if !self.is_current(tools) {
+            return Err(missing);
+        }
+        if size == self.secondary.size {
+            return Ok(());
+        }
+        let result = tools.apply(&arguments(self.primary, Some(size)));
+        let expected = Screen {
+            size,
+            ..self.secondary
+        };
+        let mut confirmed = false;
+        for _ in 0..40 {
+            let matches = tools.screens().as_deref() == Some(&[self.primary, expected][..]);
+            if matches && confirmed {
+                self.secondary = expected;
+                return Ok(());
+            }
+            confirmed = matches;
+            tools.wait();
+        }
+        if !self.is_current(tools) {
+            return Err(missing);
+        }
+        Err(VirtualDisplayError::DriverError(
+            result
+                .err()
+                .unwrap_or_else(|| "VMware 未应用新模式，已保留原副屏尺寸".into()),
+        ))
+    }
+
     pub fn display_id(&self) -> u32 {
         self.secondary.id
     }
@@ -151,6 +190,26 @@ mod tests {
                 "0 1 , 0 0 2560 1600",
             ]
         );
+    }
+
+    #[test]
+    fn resize_preserves_primary_and_requires_the_same_owned_secondary() {
+        let mut tools = Fake::new(vec![MAIN, SECOND]);
+        let mut session = Session::start(&tools, SECOND.size).unwrap();
+        let wide = (3440, 1440);
+        tools.after[1].size = wide;
+        session.resize(&tools, wide).unwrap();
+        assert!(session.is_current(&tools));
+        assert_eq!(
+            tools.requests.borrow()[1],
+            "0 2 , 0 0 2560 1600 , 2560 0 3440 1440"
+        );
+        tools.after[1].id += 1;
+        tools.after[1].size = SECOND.size;
+        assert!(session.resize(&tools, SECOND.size).is_err());
+        assert!(!session.is_current(&tools));
+        assert!(session.resize(&tools, SECOND.size).is_err());
+        assert_eq!(tools.requests.borrow().len(), 3);
     }
 
     #[test]

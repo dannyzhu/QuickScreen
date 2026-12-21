@@ -9,7 +9,14 @@ final class DesktopReceiver {
     let session: MacReceivingSession
     private let directory: URL
     private(set) var settingsOpen = false
-    private(set) var errorMessage: String?
+    private var lastError: String?
+    private(set) var errorMessage: String? {
+        get {
+            lastError ?? (session.service.standbySaveFailed
+                ? "待机画面已关闭，但未能保存设置。请检查文件权限。" : nil)
+        }
+        set { lastError = newValue }
+    }
     var enabled: Bool { session.enabled }
     var requested: Bool {
         get { enabled || session.paused || session.waitingForNetwork }
@@ -50,6 +57,16 @@ final class DesktopReceiver {
                 saveDisplay(\.preferredDisplayMode, newValue)
             }
         }
+    }
+
+    var outputScreen: String {
+        get { session.service.settings.outputScreen }
+        set { saveDisplay(\.outputScreen, newValue) }
+    }
+
+    var allowDisplaySelection: Bool {
+        get { session.service.settings.allowDisplaySelection }
+        set { saveDisplay(\.allowDisplaySelection, newValue) }
     }
 
     var alwaysOnTop: Bool {

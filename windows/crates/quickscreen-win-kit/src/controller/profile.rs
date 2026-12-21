@@ -211,7 +211,7 @@ impl Profiles {
     }
 }
 
-fn write_atomic(path: &Path, entries: &Entries) -> std::io::Result<()> {
+pub(super) fn write_atomic(path: &Path, entries: &impl Serialize) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }

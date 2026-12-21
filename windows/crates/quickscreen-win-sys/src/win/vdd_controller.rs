@@ -211,7 +211,7 @@ impl VirtualDisplayBackend for WinVirtualDisplayBackend {
             .map(|m| m.id)
             .collect();
 
-        let (width, height, refresh_hz, scale_percent) = vdd_preset_params(preset.id());
+        let (width, height, refresh_hz, scale_percent) = preset_parameters(preset);
         let mut monitor_index = 0u32;
         let used_pipe = Self::active_pipe();
 
@@ -272,12 +272,14 @@ impl VirtualDisplayBackend for WinVirtualDisplayBackend {
             return Err(VirtualDisplayError::DriverError("无法确认虚拟副屏身份，已取消创建".into()));
         };
 
-        if pipe == MTT_VDD_PIPE {
-            if let Err(error) = apply_extended_display_mode(&gdi_name, width, height, refresh_hz, scale_percent) {
+        let preset = if pipe == MTT_VDD_PIPE {
+            apply_mtt_mode(&gdi_name, preset).map_err(|error| {
                 remove_monitor(pipe, monitor_index);
-                return Err(error);
-            }
-        }
+                error
+            })?
+        } else {
+            preset
+        };
 
         let handle = VirtualDisplayHandle {
             display_id,
@@ -351,8 +353,15 @@ impl VirtualDisplayBackend for WinVirtualDisplayBackend {
 
     fn update_preset(&self, preset: VirtualDisplayPreset) -> Result<(), VirtualDisplayError> {
         let (monitor_index, display_id, used_pipe) = {
-            let st = self.state.lock().unwrap();
-            if let Some((tools, session)) = &st.vmware {
+            let mut st = self.state.lock().unwrap();
+            if let Some((tools, session)) = &mut st.vmware {
+                if let VirtualDisplayPreset::Matched { width, height, .. } = preset {
+                    session.resize(tools, (width, height))?;
+                    if let Some(handle) = st.active_handle.as_mut() {
+                        handle.preset = preset;
+                    }
+                    return Ok(());
+                }
                 if !session.is_current(tools) {
                     return Err(VirtualDisplayError::DisplayNotFound(session.display_id()));
                 }
@@ -374,12 +383,15 @@ impl VirtualDisplayBackend for WinVirtualDisplayBackend {
             ));
         };
 
-        let (width, height, refresh_hz, scale_percent) = vdd_preset_params(preset.id());
+        let (width, height, refresh_hz, scale_percent) = preset_parameters(preset);
+        let mut preset = preset;
         if used_pipe == Some(MTT_VDD_PIPE) {
             let mon = display_id.and_then(WinDisplayEnumerator::find_monitor_by_id)
                 .filter(|m| !m.info.is_main && matches_adapter(&m.gdi_device_name, MTT_VDD_PIPE))
-                .ok_or(VirtualDisplayError::DisplayNotFound(display_id.unwrap_or(0)))?;
-            apply_extended_display_mode(&mon.gdi_device_name, width, height, refresh_hz, scale_percent)?;
+                .ok_or(VirtualDisplayError::DisplayNotFound(
+                    display_id.unwrap_or(0),
+                ))?;
+            preset = apply_mtt_mode(&mon.gdi_device_name, preset)?;
         } else if let Some(pipe) = Self::active_pipe() {
             if pipe == QUICKSCREEN_VDD_PIPE {
                 let cmd = VddPipeCommand::UpdateMode {
@@ -601,6 +613,65 @@ fn apply_virtual_scale(name: &str, percent: u32) -> Result<(), VirtualDisplayErr
         return Err(failure());
     }
     Ok(())
+}
+
+fn preset_parameters(preset: VirtualDisplayPreset) -> (u32, u32, u32, u32) {
+    match preset {
+        VirtualDisplayPreset::Matched {
+            width,
+            height,
+            hz,
+            scale,
+        } => (width, height, hz, scale),
+        other => vdd_preset_params(other.id()),
+    }
+}
+
+fn apply_mtt_mode(
+    name: &str,
+    preset: VirtualDisplayPreset,
+) -> Result<VirtualDisplayPreset, VirtualDisplayError> {
+    let VirtualDisplayPreset::Matched {
+        width,
+        height,
+        hz,
+        scale,
+    } = preset
+    else {
+        let (w, h, rate, dpi) = preset_parameters(preset);
+        apply_extended_display_mode(name, w, h, rate, dpi)?;
+        return Ok(preset);
+    };
+    let modes = WinDisplayEnumerator::enumerate_display_modes(name);
+    let candidate = crate::vdd_protocol::best_extended_mode(&modes, width, height, hz);
+    let (w, h, rate) = candidate
+        .map(|m| (m.width, m.height, m.refresh_hz))
+        .unwrap_or((width, height, hz));
+    let scale = match apply_extended_display_mode(name, w, h, rate, scale) {
+        Ok(()) => scale,
+        Err(_) if scale != 100 => {
+            apply_extended_display_mode(name, w, h, rate, 100)?;
+            100
+        }
+        Err(error) => return Err(error),
+    };
+    let actual = WinDisplayEnumerator::enumerate_monitors()
+        .into_iter()
+        .find(|m| {
+            m.gdi_device_name == name && !m.info.is_main && matches_adapter(name, MTT_VDD_PIPE)
+        })
+        .ok_or_else(|| VirtualDisplayError::DriverError("虚拟副屏已断开".into()))?;
+    if (actual.info.pixel_width, actual.info.pixel_height) != (w, h) {
+        return Err(VirtualDisplayError::DriverError(
+            "虚拟副屏尺寸未生效，请选择较低档位".into(),
+        ));
+    }
+    Ok(VirtualDisplayPreset::Matched {
+        width: w,
+        height: h,
+        hz: hz.min(rate),
+        scale,
+    })
 }
 
 fn apply_extended_display_mode(

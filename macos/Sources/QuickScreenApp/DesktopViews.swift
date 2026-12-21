@@ -19,8 +19,6 @@ struct DesktopReceiverView: View {
     @Bindable var receiver: DesktopReceiver
     private var session: MacReceivingSession { receiver.session }
     private var config: MacReceiver.Settings { session.service.settings }
-    @State private var screens = NSScreen.screens
-    @State private var screenID: UInt32?
     @State private var showingCode = false
     @State private var copied = false
 
@@ -84,7 +82,7 @@ struct DesktopReceiverView: View {
                     VStack(alignment: .leading, spacing: 12) {
                         displaySettings
                         if session.display.screenUnavailable {
-                            Text("指定显示器已断开，接收已停止。请选择显示器后重新开启。").foregroundStyle(.orange)
+                            Text("目标显示器已断开，画面已隐藏。请接回显示器或选择其他屏幕。").foregroundStyle(.orange)
                         }
                         Divider()
                         adaptiveRow {
@@ -105,9 +103,6 @@ struct DesktopReceiverView: View {
                             }.fixedSize()
                             if session.wallpaper != nil && session.service.wallpaperURLs.isEmpty { Button("恢复默认背景") { receiver.clearAsset() } }
                             Spacer()
-                            if session.standbyHidden && config.showStandby {
-                                Button("重开待机画面") { session.showStandby() }
-                            }
                             if let window = session.display.window {
                                 Button("前往接收画面") { window.makeKeyAndOrderFront(nil) }
                             }
@@ -122,11 +117,7 @@ struct DesktopReceiverView: View {
                     .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             }.frame(maxWidth: 620).padding(.horizontal, 18).padding(.vertical, 22).frame(maxWidth: .infinity)
         }
-        .onAppear { screenID = session.display.screenID }
         .onChange(of: session.service.endpoint.map { DesktopReceiver.address($0) }) { _, _ in copied = false }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)) { _ in
-            screens = NSScreen.screens
-        }
     }
 
     private func adaptiveRow<Content: View>(@ViewBuilder content: () -> Content) -> some View {
@@ -143,17 +134,23 @@ struct DesktopReceiverView: View {
                     .toggleStyle(.switch)
                     .disabled(session.service.configurationInvalid)
                 Spacer(minLength: 0)
-                Picker("显示器", selection: $screenID) {
-                    Text("当前主显示器").tag(UInt32?.none)
-                    ForEach(screens, id: \.self) { screen in
-                        Text(screen.localizedName).tag((screen.deviceDescription[.init("NSScreenNumber")] as? NSNumber)?.uint32Value)
+                Picker("显示器", selection: $receiver.outputScreen) {
+                    Text("自动跟随接收窗口").tag("auto")
+                    Text("系统主显示器").tag("primary")
+                    Divider()
+                    ForEach(session.monitors) { screen in
+                        Text("\(screen.name) · \(screen.target.width)×\(screen.target.height)").tag(screen.id)
+                    }
+                    if !["auto", "primary"].contains(config.outputScreen),
+                       !session.monitors.contains(where: { $0.id == config.outputScreen }) {
+                        Text("指定显示器已断开").tag(config.outputScreen)
                     }
                 }
-                .frame(maxWidth: 260)
-                .onChange(of: screenID) { _, id in session.display.screenID = id }
+                .frame(maxWidth: 310)
+                .disabled(session.service.configurationInvalid)
             }
             Text(config.showStandby
-                 ? "投屏结束后回到待机画面，恢复下方选择的显示方式。"
+                 ? "投屏结束后回到待机画面。已进入全屏时，开始和结束投屏都会保持全屏。"
                  : "空闲时隐藏接收窗口，收到投屏后按下方选择的方式显示。")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             adaptiveRow {
@@ -164,6 +161,8 @@ struct DesktopReceiverView: View {
             adaptiveRow {
                 Toggle("始终置顶", isOn: $receiver.alwaysOnTop)
                 Toggle("显示调试信息", isOn: $receiver.debug)
+                Toggle("允许发送端选择目标显示器", isOn: $receiver.allowDisplaySelection)
+                    .help("仅对已连接的 QuickScreen 发送端开放，选择只在本次投屏中生效。")
             }
             .toggleStyle(.checkbox)
             .disabled(session.service.configurationInvalid)

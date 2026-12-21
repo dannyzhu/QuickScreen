@@ -526,6 +526,7 @@ func (a *App) castModeCard(c *ui.Context, p *Palette) {
 				a.SwitchCastMode(id)
 			})
 
+			a.receiverScreenControl(c, p)
 			var is4K bool
 			switch a.Snap.SelectedMode {
 			case "mirror":
@@ -537,6 +538,10 @@ func (a *App) castModeCard(c *ui.Context, p *Palette) {
 			default:
 				a.extendModeControls(c, p)
 				is4K = strings.HasPrefix(a.Snap.SelectedPreset, "4k")
+				if d := a.Snap.DisplayMatch; d != nil {
+					m := d.selectedMode()
+					is4K = m.Width > 1920 || m.Height > 1920
+				}
 			}
 			ui.Row(c).AlignItems(ui.Center).Gap(10).Children(func() {
 				ui.Text(c, "软编帧率").FontSize(fsSmall).FontWeight(600).TextColor(p.Text).Shrink(0)
@@ -637,6 +642,10 @@ func (a *App) extendModeControls(c *ui.Context, p *Palette) {
 	}
 
 	ui.Text(c, "虚拟副屏清晰度").FontSize(fsCaption).FontWeight(600).TextColor(p.Text2)
+	if a.Snap.DisplayMatch != nil {
+		a.matchedDisplayControls(c, p)
+		return
+	}
 	if a.Snap.VddStatus.Kind == "vmware_tools" && a.Snap.IsActiveOrConnecting() {
 		ui.Text(c, ExtendPresetLabel(a.Snap.SelectedPreset)+"，停止投屏后可修改").FontSize(fsCaption).TextColor(p.Text2)
 		return

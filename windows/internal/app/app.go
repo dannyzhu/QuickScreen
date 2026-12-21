@@ -49,16 +49,18 @@ type App struct {
 	installingVdd bool
 
 	// Dropdown selection mirrors (bound to ui.Select)
-	extendPresetChoice  string
-	mirrorDisplayLabel  string
-	mirrorResChoice     string
-	windowResChoice     string
-	audioCheckbox       bool
-	audioQualityChoice  string
-	dualAudioCheckbox   bool
-	trayOnlyCheckbox    bool
-	autoReduceCheckbox  bool
-	performanceCheckbox bool
+	extendPresetChoice   string
+	receiverScreenChoice string
+	desktopScaleChoice   string
+	mirrorDisplayLabel   string
+	mirrorResChoice      string
+	windowResChoice      string
+	audioCheckbox        bool
+	audioQualityChoice   string
+	dualAudioCheckbox    bool
+	trayOnlyCheckbox     bool
+	autoReduceCheckbox   bool
+	performanceCheckbox  bool
 }
 
 // New constructs the App UI controller with an initial Snapshot and Backend.
@@ -99,6 +101,7 @@ func (a *App) ApplySnapshot(next Snapshot) {
 
 func (a *App) syncControlsFromSnapshot() {
 	a.extendPresetChoice = ExtendPresetLabel(a.Snap.SelectedPreset)
+	a.syncDisplayControls()
 	a.mirrorResChoice = ResolutionPresetLabel(a.Snap.MirrorResolutionPreset)
 	a.windowResChoice = ResolutionPresetLabel(a.Snap.WindowResolutionPreset)
 	a.audioCheckbox = a.Snap.AudioToTvEnabled

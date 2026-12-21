@@ -51,7 +51,7 @@ final class CaptureEncoder: @unchecked Sendable {
         sourceWidth = width
         sourceHeight = height
         let monitor = Feedback(handler: onFrame, fps: fps, bitrate: bitrateKbps,
-                               high: max(width,height) > 1920 || min(width,height) > 1080)
+                               high: min(width,height) > 1080)
         feedback = monitor
         encoder = try VideoToolboxEncoder(width: width, height: height, fps: fps, codec: codec,
                                           bitrateKbps: bitrateKbps, quality: quality, allowHardware: allowHardware, onFrame: monitor.receive)
@@ -72,6 +72,12 @@ final class CaptureEncoder: @unchecked Sendable {
             return true
         }
         if start { queue.async { [weak self] in self?.drain() } }
+    }
+
+    static func reducedDimensions(width: Int, height: Int) -> (width: Int, height: Int) {
+        let ratio = min(1, 1080.0 / Double(min(width, height)))
+        func even(_ size: Int) -> Int { max(64, Int((Double(size) * ratio / 2).rounded()) * 2) }
+        return (even(width), even(height))
     }
 
     // Keep the original phase across small timer overruns. After an idle gap
@@ -115,10 +121,8 @@ final class CaptureEncoder: @unchecked Sendable {
                 // Prepare everything before draining the old session. A failed
                 // replacement leaves the original encoder and surface valid.
                 do {
-                    let ratio = plan.reduced ? min(1, min(1920.0 / Double(max(sourceWidth, sourceHeight)),
-                                                         1080.0 / Double(min(sourceWidth, sourceHeight)))) : 1
-                    let w = max(64, Int(Double(sourceWidth) * ratio) / 2 * 2)
-                    let h = max(64, Int(Double(sourceHeight) * ratio) / 2 * 2)
+                    let (w,h) = plan.reduced ? Self.reducedDimensions(width: sourceWidth, height: sourceHeight)
+                                             : (sourceWidth, sourceHeight)
                     let scale = plan.reduced ? try NV12Scaler(width: w, height: h) : nil
                     let replacement = try VideoToolboxEncoder(width: w, height: h, fps: plan.fps, codec: codec,
                                                               bitrateKbps: plan.bitrate, quality: quality,

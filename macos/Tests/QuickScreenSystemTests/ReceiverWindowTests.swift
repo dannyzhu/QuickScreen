@@ -90,7 +90,7 @@ final class ReceiverWindowTests: XCTestCase {
         }
         defer { pump.cancel() }
         let entered = expectation(forNotification: NSWindow.didEnterFullScreenNotification, object: window)
-        standby(true)
+        try clickSurface(window, count: 2)
         await fulfillment(of: [entered], timeout: 4)
         guard window.styleMask.contains(.fullScreen) else { return XCTFail("No native full-screen Space") }
         output.show(player: nil, fullscreen: true)
@@ -123,7 +123,7 @@ final class ReceiverWindowTests: XCTestCase {
         XCTAssertTrue(output.window === window)
         XCTAssertNil(output.pictureSize)
         let exited = expectation(forNotification: NSWindow.didExitFullScreenNotification, object: window)
-        standby(false)
+        try clickSurface(window, count: 2)
         await fulfillment(of: [exited], timeout: 4)
         XCTAssertFalse(window.styleMask.contains(.fullScreen))
         try await verifyMovieTransitions(output, window:window)
@@ -955,24 +955,22 @@ extension ReceiverWindowTests {
             XCTAssertTrue(window.contentView === view && output.window === window)
             XCTAssertTrue(player.player.currentItem === movie)
         }
-        try await transition(true) { try clickVideo(window,count:2) }
+        try await transition(true) { try clickSurface(window,count:2) }
         try await transition(false) { try choose("画中画") }
         XCTAssertFalse(window.styleMask.contains(.titled))
         XCTAssertTrue(output.pictureInPicture)
         let mini = window.frame
         XCTAssertEqual(mini.size,view.bounds.size)
-        try await transition(true) { try clickVideo(window,count:2) }
-        try await transition(false) { try clickVideo(window,count:2) }
-        XCTAssertEqual(window.frame,mini)
-        XCTAssertFalse(window.styleMask.contains(.titled))
-        try choose("窗口")
+        try await transition(true) { try clickSurface(window,count:2) }
+        try await transition(false) { try clickSurface(window,count:2) }
+        XCTAssertFalse(output.pictureInPicture)
         XCTAssertTrue(window.styleMask.contains(.titled))
         XCTAssertEqual(window.frame,normal)
         XCTAssertGreaterThan(player.position,start+0.5)
         XCTAssertTrue(player.isPlaying)
     }
 
-    private func clickVideo(_ window: NSWindow, count: Int, modifiers: NSEvent.ModifierFlags = []) throws {
+    private func clickSurface(_ window: NSWindow, count: Int, modifiers: NSEvent.ModifierFlags = []) throws {
         let view = try XCTUnwrap(window.contentView)
         let event = try XCTUnwrap(NSEvent.mouseEvent(with:.leftMouseDown,
             location:view.convert(NSPoint(x:view.bounds.midX,y:view.bounds.midY), to:nil),
@@ -981,7 +979,65 @@ extension ReceiverWindowTests {
         if window.isVisible { window.sendEvent(event) } else { view.mouseDown(with:event) }
     }
 
-    func testVideoDoubleClickTogglesFullScreenAndRestoresMovedMiniFrame() throws {
+    func testDoubleClickFullscreenSurvivesContentChangesUntilWindowCloses() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let display = ReceiverWindow(present: false)
+        let session = MacReceivingSession(directory: root, display: display)
+        var config = session.service.settings
+        config.showStandby = true
+        config.preferredDisplayMode = .window
+        try session.service.save(config)
+        try session.start(host: "127.0.0.1", port: 0)
+        defer { session.stop() }
+        let window = try XCTUnwrap(display.window)
+        session.service.onStart?()
+        display.show(player: nil, fullscreen: false)
+        try clickSurface(window, count: 2)
+        XCTAssertEqual(display.presentation, .fullscreen)
+        session.service.onClear?()
+        XCTAssertTrue(display.showingStandby)
+        XCTAssertEqual(display.presentation, .fullscreen)
+        config.debug = true
+        try session.service.save(config)
+        XCTAssertEqual(display.presentation, .fullscreen)
+        session.service.onStart?()
+        XCTAssertEqual(display.presentation, .fullscreen)
+        session.service.onClear?()
+        XCTAssertTrue(display.window === window)
+        display.hide()
+        session.refresh()
+        XCTAssertNotNil(display.window)
+        XCTAssertFalse(display.window === window)
+        XCTAssertEqual(display.presentation, .window)
+    }
+
+    func testStandbyDoubleClickEntersFullscreenFromWindowOrPiPAndExitsToWindow() throws {
+        let output = ReceiverWindow(present: false)
+        defer { output.hide() }
+        output.standby(name: "Test", code: "", host: "", fullscreen: false, wallpaper: nil)
+        let window = try XCTUnwrap(output.window)
+        let view = try XCTUnwrap(window.contentView)
+        let normal = window.frame
+        for start in [MacReceiver.DisplayMode.window, .pip] {
+            output.select(start)
+            try clickSurface(window, count: 1)
+            XCTAssertEqual(output.presentation, start)
+            try clickSurface(window, count: 2)
+            XCTAssertEqual(output.presentation, .fullscreen)
+            let event = try XCTUnwrap(NSEvent.mouseEvent(with: .rightMouseDown, location: .zero,
+                modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil,
+                eventNumber: 1, clickCount: 1, pressure: 1))
+            XCTAssertEqual(view.menu(for: event)?.item(withTitle: "全屏")?.state, .on)
+            try clickSurface(window, count: 2)
+            XCTAssertEqual(output.presentation, .window)
+            XCTAssertTrue(window.styleMask.contains(.titled))
+            XCTAssertEqual(window.frame, normal)
+            XCTAssertTrue(window.contentView === view)
+        }
+    }
+
+    func testVideoDoubleClickExitsToWindowAndRemembersMiniFrameForExplicitPiP() throws {
         let output = ReceiverWindow(present:false)
         defer { output.hide() }
         output.show(player:AVPlayer(), fullscreen:false)
@@ -993,23 +1049,26 @@ extension ReceiverWindowTests {
                 timestamp:0, windowNumber:window.windowNumber, context:nil, eventNumber:1, clickCount:1, pressure:1))
             return view.menu(for:e)?.items.first { $0.state == .on }?.title
         }
-        try clickVideo(window,count:1)
+        try clickSurface(window,count:1)
         XCTAssertEqual(try selected(),"窗口")
-        try clickVideo(window,count:2)
+        try clickSurface(window,count:2)
         XCTAssertEqual(try selected(),"全屏")
-        try clickVideo(window,count:2)
+        try clickSurface(window,count:2)
         XCTAssertEqual(try selected(),"窗口")
         output.pictureInPicture = true
         window.setContentSize(NSSize(width:512,height:288))
         window.setFrameOrigin(NSPoint(x:original.minX+20,y:original.minY+20))
         let mini = window.frame
-        try clickVideo(window,count:2)
+        try clickSurface(window,count:2)
         XCTAssertEqual(try selected(),"全屏")
         XCTAssertTrue(window.styleMask.contains(.titled))
-        try clickVideo(window,count:2)
-        XCTAssertEqual(try selected(),"画中画")
-        XCTAssertEqual(window.frame,mini)
+        try clickSurface(window,count:2)
+        XCTAssertEqual(try selected(),"窗口")
+        XCTAssertTrue(window.styleMask.contains(.titled))
+        XCTAssertEqual(window.frame,original)
         XCTAssertTrue(window.contentView === view)
+        output.pictureInPicture = true
+        XCTAssertEqual(window.frame,mini)
         window.cancelOperation(nil)
         XCTAssertEqual(try selected(),"窗口")
         XCTAssertEqual(window.frame,original)

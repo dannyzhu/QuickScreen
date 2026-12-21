@@ -249,16 +249,50 @@ public enum StreamQualityTier: String, Sendable, Equatable, Codable, CaseIterabl
     }
 }
 
-public enum VirtualDisplayPreset: String, Sendable, Equatable, Codable, CaseIterable, Identifiable {
-    case hd1080p60 = "1080p60"
-    case uhd4KHiDPI = "4k_hidpi"
-    case uhd4K2KHiDPI = "4k_2k_hidpi"
-    case uhd4K60 = "4k60"
+public enum VirtualDisplayPreset: Sendable, Hashable, Codable, CaseIterable, Identifiable {
+    case hd1080p60, uhd4KHiDPI, uhd4K2KHiDPI, uhd4K60
+    // Resolved only for a live display. Persist user intent, never a peer's mode.
+    case matched(DesktopFit)
+
+    public static let allCases: [Self] = [.hd1080p60, .uhd4KHiDPI, .uhd4K2KHiDPI, .uhd4K60]
+
+    public var rawValue: String {
+        switch self {
+        case .hd1080p60: "1080p60"
+        case .uhd4KHiDPI: "4k_hidpi"
+        case .uhd4K2KHiDPI: "4k_2k_hidpi"
+        case .uhd4K60: "4k60"
+        case .matched(let fit): "matched-\(fit.width)x\(fit.height)-\(fit.logicalWidth)x\(fit.logicalHeight)@\(fit.hz)"
+        }
+    }
+
+    public init?(rawValue: String) {
+        guard let preset = Self.allCases.first(where: { $0.rawValue == rawValue }) else { return nil }
+        self = preset
+    }
+
+    public init(from decoder: Decoder) throws {
+        let value = try decoder.singleValueContainer()
+        guard let preset = Self(rawValue: try value.decode(String.self)) else {
+            throw DecodingError.dataCorruptedError(in: value, debugDescription: "Unknown display preset")
+        }
+        self = preset
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        if case .matched = self {
+            throw EncodingError.invalidValue(self, .init(codingPath: encoder.codingPath,
+                debugDescription: "Live display modes cannot be stored as presets"))
+        }
+        var value = encoder.singleValueContainer()
+        try value.encode(rawValue)
+    }
 
     public var id: String { rawValue }
 
     public var displayTitle: String {
         switch self {
+        case .matched(let fit): return "自动匹配 · \(fit.width)×\(fit.height)"
         case .hd1080p60: return "1080p @ 60fps（极速低延迟）"
         case .uhd4KHiDPI: return "4K HiDPI · 1080p 视野（推荐 4K 电视 · Retina 超清）"
         case .uhd4K2KHiDPI: return "4K HiDPI · 2K 视野（大桌面 · Retina 清晰）"
@@ -268,6 +302,7 @@ public enum VirtualDisplayPreset: String, Sendable, Equatable, Codable, CaseIter
 
     public var pixelWidth: Int {
         switch self {
+        case .matched(let fit): return fit.width
         case .hd1080p60: return 1920
         case .uhd4KHiDPI, .uhd4K2KHiDPI, .uhd4K60: return 3840
         }
@@ -275,6 +310,7 @@ public enum VirtualDisplayPreset: String, Sendable, Equatable, Codable, CaseIter
 
     public var pixelHeight: Int {
         switch self {
+        case .matched(let fit): return fit.height
         case .hd1080p60: return 1080
         case .uhd4KHiDPI, .uhd4K2KHiDPI, .uhd4K60: return 2160
         }
@@ -282,6 +318,7 @@ public enum VirtualDisplayPreset: String, Sendable, Equatable, Codable, CaseIter
 
     public var logicalWidth: Int {
         switch self {
+        case .matched(let fit): return fit.logicalWidth
         case .hd1080p60, .uhd4KHiDPI: return 1920
         case .uhd4K2KHiDPI: return 2560
         case .uhd4K60: return 3840
@@ -290,6 +327,7 @@ public enum VirtualDisplayPreset: String, Sendable, Equatable, Codable, CaseIter
 
     public var logicalHeight: Int {
         switch self {
+        case .matched(let fit): return fit.logicalHeight
         case .hd1080p60, .uhd4KHiDPI: return 1080
         case .uhd4K2KHiDPI: return 1440
         case .uhd4K60: return 2160
@@ -298,6 +336,7 @@ public enum VirtualDisplayPreset: String, Sendable, Equatable, Codable, CaseIter
 
     public var backingPixelWidth: Int {
         switch self {
+        case .matched(let fit): return fit.logicalWidth * (isHiDPI ? 2 : 1)
         case .hd1080p60: return 1920
         case .uhd4KHiDPI, .uhd4K60: return 3840
         case .uhd4K2KHiDPI: return 5120
@@ -306,6 +345,7 @@ public enum VirtualDisplayPreset: String, Sendable, Equatable, Codable, CaseIter
 
     public var backingPixelHeight: Int {
         switch self {
+        case .matched(let fit): return fit.logicalHeight * (isHiDPI ? 2 : 1)
         case .hd1080p60: return 1080
         case .uhd4KHiDPI, .uhd4K60: return 2160
         case .uhd4K2KHiDPI: return 2880
@@ -313,10 +353,14 @@ public enum VirtualDisplayPreset: String, Sendable, Equatable, Codable, CaseIter
     }
 
     public var isHiDPI: Bool {
-        self == .uhd4KHiDPI || self == .uhd4K2KHiDPI
+        if case .matched(let fit) = self { return fit.width != fit.logicalWidth }
+        return self == .uhd4KHiDPI || self == .uhd4K2KHiDPI
     }
 
-    public var refreshRateHz: Int { 60 }
+    public var refreshRateHz: Int {
+        if case .matched(let fit) = self { return fit.hz }
+        return 60
+    }
 
     public func isSupported(by spec: DeviceResolutionSpec) -> Bool {
         pixelWidth <= spec.width && pixelHeight <= spec.height
@@ -451,6 +495,8 @@ public struct DiscoveredDevice: Sendable, Equatable, Identifiable, Hashable, Cod
     public var port: UInt16
     public var webPort: UInt16?
     public var supportedCodecs: [VideoCodec]
+    public var displayPixels: String?
+    public var displayHint: DisplayTarget? { displayPixels.flatMap(DisplayTarget.init(hint:)) }
     public var maxResolution: String
     public var codecCapabilities: String
     public var requiresPin: Bool
@@ -467,7 +513,7 @@ public struct DiscoveredDevice: Sendable, Equatable, Identifiable, Hashable, Cod
         case port
         case webPort
         case supportedCodecs
-        case maxResolution
+        case maxResolution, displayPixels
         case codecCapabilities
         case requiresPin
         case isBusy
@@ -484,6 +530,7 @@ public struct DiscoveredDevice: Sendable, Equatable, Identifiable, Hashable, Cod
         port: UInt16 = QuickScreenDefaults.controlPort,
         webPort: UInt16? = nil,
         supportedCodecs: [VideoCodec] = [.h265, .h264],
+        displayPixels: String? = nil,
         maxResolution: String = "3840x2160@60",
         codecCapabilities: String = "",
         requiresPin: Bool = false,
@@ -499,6 +546,7 @@ public struct DiscoveredDevice: Sendable, Equatable, Identifiable, Hashable, Cod
         self.port = port
         self.webPort = webPort
         self.supportedCodecs = supportedCodecs
+        self.displayPixels = displayPixels
         self.maxResolution = maxResolution
         self.codecCapabilities = codecCapabilities
         self.requiresPin = requiresPin
@@ -517,6 +565,7 @@ public struct DiscoveredDevice: Sendable, Equatable, Identifiable, Hashable, Cod
         self.port = try container.decode(UInt16.self, forKey: .port)
         self.webPort = try container.decodeIfPresent(UInt16.self, forKey: .webPort)
         self.supportedCodecs = try container.decodeIfPresent([VideoCodec].self, forKey: .supportedCodecs) ?? [.h265, .h264]
+        self.displayPixels = try container.decodeIfPresent(String.self, forKey: .displayPixels)
         self.maxResolution = try container.decodeIfPresent(String.self, forKey: .maxResolution) ?? "1920x1080@60"
         self.codecCapabilities = try container.decodeIfPresent(String.self, forKey: .codecCapabilities) ?? ""
         self.requiresPin = try container.decodeIfPresent(Bool.self, forKey: .requiresPin) ?? false
@@ -683,6 +732,7 @@ public struct DiscoveredDevice: Sendable, Equatable, Identifiable, Hashable, Cod
             port: port,
             webPort: txtRecord["web_port"].flatMap(UInt16.init),
             supportedCodecs: codecs,
+            displayPixels: txtRecord["display_px"],
             maxResolution: maxRes,
             codecCapabilities: codecCaps,
             requiresPin: requiresPin,

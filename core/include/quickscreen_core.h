@@ -229,6 +229,12 @@ int32_t qs_receiver_report_diagnostic_decode(QsReceiverHandle *handle, uint64_t 
 /* Frames are an optional series of big endian u32 lengths and Annex-B access units. */
 int32_t qs_quality_run(const char *request, const uint8_t *frames, size_t length, uint64_t encoder_elapsed_us, char *out, size_t capacity);
 
+/* Display JSON is private to the authenticated Direct control stream.
+ * The getter returns 1 for a snapshot, 0 when unsupported, or a negative error. */
+int32_t qs_receiver_set_display_state(QsReceiverHandle *handle, const char *state_json);
+int32_t qs_sender_display_state_json(QsSenderHandle *handle, char *out_json_buf, size_t buf_len);
+int32_t qs_sender_select_display(QsSenderHandle *handle, const char *id);
+
 int32_t qs_receiver_get_stats_json(
     QsReceiverHandle *handle,
     char *out_json_buf,

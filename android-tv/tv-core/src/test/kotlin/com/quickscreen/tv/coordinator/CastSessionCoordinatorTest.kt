@@ -808,6 +808,19 @@ class CastSessionCoordinatorTest {
     }
 
     @Test
+    fun `actual output retains orientation separately from decoder limit`() = runTest {
+        val advertiser = RecordingAdvertiser()
+        val c = CastSessionCoordinator(initialConfig = QuickScreenConfig(), scope = this,
+            mdnsAdvertiser = advertiser, maxResolution = "3840x2160@60")
+        c.updateDisplayPixels(1600, 2560, 75)
+        assertEquals("1600x2560@75", advertiser.publications.last().txt["display_px"])
+        assertEquals("3840x2160@60", c.maxResolution())
+        val count = advertiser.publications.size
+        c.updateDisplayPixels(1600, 2560, 75)
+        assertEquals(count, advertiser.publications.size)
+    }
+
+    @Test
     fun `publishes initial maxResolution in mDNS TXT max_res`() = runTest {
         val advertiser = RecordingAdvertiser()
         val coordinator = CastSessionCoordinator(

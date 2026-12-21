@@ -323,6 +323,14 @@ pub enum VirtualDisplayPreset {
     Uhd4k2kHidpi,
     #[serde(rename = "4k60")]
     Uhd4k60,
+    /// Resolved at connection time only. Never deserialize a driver mode from preferences.
+    #[serde(skip)]
+    Matched {
+        width: u32,
+        height: u32,
+        hz: u32,
+        scale: u32,
+    },
 }
 
 impl Default for VirtualDisplayPreset {
@@ -341,6 +349,7 @@ impl VirtualDisplayPreset {
 
     pub fn id(self) -> &'static str {
         match self {
+            Self::Matched { .. } => "matched",
             Self::Hd1080p60 => "1080p60",
             Self::Uhd4kHidpi => "4k_hidpi",
             Self::Uhd4k2kHidpi => "4k_2k_hidpi",
@@ -350,6 +359,7 @@ impl VirtualDisplayPreset {
 
     pub fn display_title(self) -> &'static str {
         match self {
+            Self::Matched { .. } => "自动匹配",
             Self::Hd1080p60 => "1080p @ 60fps（极速低延迟）",
             Self::Uhd4kHidpi => "4K HiDPI · 1080p 视野（推荐 4K 电视 · Retina 超清）",
             Self::Uhd4k2kHidpi => "4K HiDPI · 2K 视野（大桌面 · Retina 清晰）",
@@ -359,6 +369,7 @@ impl VirtualDisplayPreset {
 
     pub fn pixel_width(self) -> u32 {
         match self {
+            Self::Matched { width, .. } => width,
             Self::Hd1080p60 => 1920,
             Self::Uhd4kHidpi | Self::Uhd4k2kHidpi | Self::Uhd4k60 => 3840,
         }
@@ -366,6 +377,7 @@ impl VirtualDisplayPreset {
 
     pub fn pixel_height(self) -> u32 {
         match self {
+            Self::Matched { height, .. } => height,
             Self::Hd1080p60 => 1080,
             Self::Uhd4kHidpi | Self::Uhd4k2kHidpi | Self::Uhd4k60 => 2160,
         }
@@ -373,6 +385,7 @@ impl VirtualDisplayPreset {
 
     pub fn logical_width(self) -> u32 {
         match self {
+            Self::Matched { width, scale, .. } => width * 100 / scale.max(1),
             Self::Hd1080p60 | Self::Uhd4kHidpi => 1920,
             Self::Uhd4k2kHidpi => 2560,
             Self::Uhd4k60 => 3840,
@@ -381,6 +394,7 @@ impl VirtualDisplayPreset {
 
     pub fn logical_height(self) -> u32 {
         match self {
+            Self::Matched { height, scale, .. } => height * 100 / scale.max(1),
             Self::Hd1080p60 | Self::Uhd4kHidpi => 1080,
             Self::Uhd4k2kHidpi => 1440,
             Self::Uhd4k60 => 2160,
@@ -389,6 +403,7 @@ impl VirtualDisplayPreset {
 
     pub fn backing_pixel_width(self) -> u32 {
         match self {
+            Self::Matched { width, .. } => width,
             Self::Hd1080p60 => 1920,
             Self::Uhd4kHidpi | Self::Uhd4k60 => 3840,
             Self::Uhd4k2kHidpi => 5120,
@@ -397,6 +412,7 @@ impl VirtualDisplayPreset {
 
     pub fn backing_pixel_height(self) -> u32 {
         match self {
+            Self::Matched { height, .. } => height,
             Self::Hd1080p60 => 1080,
             Self::Uhd4kHidpi | Self::Uhd4k60 => 2160,
             Self::Uhd4k2kHidpi => 2880,
@@ -408,7 +424,11 @@ impl VirtualDisplayPreset {
     }
 
     pub fn refresh_rate_hz(self) -> u32 {
-        60
+        if let Self::Matched { hz, .. } = self {
+            hz
+        } else {
+            60
+        }
     }
 
     pub fn is_supported(self, spec: DeviceResolutionSpec) -> bool {
@@ -706,6 +726,8 @@ pub struct DiscoveredDevice {
     pub supported_codecs: Vec<VideoCodec>,
     #[serde(default = "default_max_resolution")]
     pub max_resolution: String,
+    #[serde(default)]
+    pub display_px: Option<String>,
     #[serde(default, alias = "codec_caps")]
     pub codec_caps: String,
     #[serde(default)]
@@ -731,6 +753,7 @@ impl DiscoveredDevice {
             port: QuickScreenDefaults::CONTROL_PORT,
             supported_codecs: vec![VideoCodec::H265, VideoCodec::H264],
             max_resolution: "3840x2160@60".to_string(),
+            display_px: None,
             codec_caps: String::new(),
             requires_pin: false,
             is_busy: false,
@@ -945,6 +968,7 @@ impl DiscoveredDevice {
             web_port: txt.get("web_port").and_then(|v| v.parse().ok()),
             supported_codecs,
             max_resolution,
+            display_px: txt.get("display_px").cloned(),
             codec_caps,
             requires_pin,
             is_busy,
@@ -968,6 +992,7 @@ impl DiscoveredDevice {
             web_port: None,
             supported_codecs: vec![VideoCodec::H265, VideoCodec::H264],
             max_resolution: max_resolution.unwrap_or("1920x1080@60").to_string(),
+            display_px: None,
             codec_caps: String::new(),
             requires_pin: false,
             is_busy: false,
@@ -991,6 +1016,7 @@ impl Serialize for DiscoveredDevice {
             web_port: Option<u16>,
             supported_codecs: &'a [VideoCodec],
             max_resolution: &'a str,
+            display_px: Option<&'a str>,
             codec_caps: &'a str,
             requires_pin: bool,
             is_busy: bool,
@@ -1009,6 +1035,7 @@ impl Serialize for DiscoveredDevice {
             web_port: self.web_port,
             supported_codecs: &self.supported_codecs,
             max_resolution: &self.max_resolution,
+            display_px: self.display_px.as_deref(),
             codec_caps: &self.codec_caps,
             requires_pin: self.requires_pin,
             is_busy: self.is_busy,
@@ -1066,6 +1093,7 @@ impl FavoriteDeviceRecord {
             web_port: self.web_port,
             supported_codecs: vec![VideoCodec::H265, VideoCodec::H264],
             max_resolution: self.max_resolution.clone(),
+            display_px: None,
             codec_caps: self.codec_caps.clone(),
             requires_pin: false,
             is_busy: false,
@@ -1356,6 +1384,8 @@ pub enum QuickConnectResult {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UiAppStateSnapshot {
+    #[serde(default)]
+    pub display_match: Option<crate::DisplayMatch>,
     #[serde(default)]
     pub diagnostic_target: Option<DiscoveredDevice>,
     #[serde(default)]

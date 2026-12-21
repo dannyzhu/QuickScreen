@@ -11,9 +11,13 @@ struct MainWindowView: View {
 
     private var uses4K: Bool {
         switch castController.selectedMode {
-        case .extend: presetBinding.wrappedValue.pixelWidth > 1920
-        case .mirror: mirrorResolutionBinding.wrappedValue == .uhd4K
-        default: windowResolutionBinding.wrappedValue == .uhd4K
+        case .extend:
+            if let device = effectiveCapabilityDevice, let fit = castController.desktopFit(for: device) {
+                return min(fit.width, fit.height) > 1080
+            }
+            return presetBinding.wrappedValue.pixelWidth > 1920
+        case .mirror: return mirrorResolutionBinding.wrappedValue == .uhd4K
+        default: return windowResolutionBinding.wrappedValue == .uhd4K
         }
     }
 
@@ -338,29 +342,37 @@ struct MainWindowView: View {
                     .pickerStyle(.segmented)
                     .labelsHidden()
 
+                    RemoteDisplayPicker(controller: castController)
                     switch castController.selectedMode {
                     case .extend:
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("虚拟副屏清晰度")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            Picker("分辨率", selection: presetBinding) {
-                                ForEach(allowedExtendPresets) { preset in
-                                    Text(preset.displayTitle).tag(preset)
+                        if let state = castController.remoteDisplay, state.current == nil {
+                            EmptyView()
+                        } else if let device = effectiveCapabilityDevice, castController.desktopFit(for: device) != nil,
+                           let target = castController.remoteDisplay?.current ?? device.displayHint {
+                            DesktopFitControls(controller: castController, device: device, target: target, compact: false)
+                        } else {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("虚拟副屏清晰度")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Picker("分辨率", selection: presetBinding) {
+                                    ForEach(allowedExtendPresets) { preset in
+                                        Text(preset.displayTitle).tag(preset)
+                                    }
                                 }
-                            }
-                            .labelsHidden()
-                            .disabled(allowedExtendPresets.count <= 1)
-                            if let spec = effectiveCapabilityDevice?.resolutionSpec, allowedExtendPresets.count <= 1 {
-                                Text("当前电视最高支持 \(spec.dimensionsText)，已自动限制清晰度上限以避免浪费带宽。")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                                    .fixedSize(horizontal: false, vertical: true)
-                            } else {
-                                Text("4K HiDPI 以 2× Retina 渲染并输出 4K 画面，文字锐利、字号适中；4K 原生 1:1 视野最大但界面偏小。")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                                    .fixedSize(horizontal: false, vertical: true)
+                                .labelsHidden()
+                                .disabled(allowedExtendPresets.count <= 1)
+                                if let spec = effectiveCapabilityDevice?.resolutionSpec, allowedExtendPresets.count <= 1 {
+                                    Text("当前电视最高支持 \(spec.dimensionsText)，已自动限制清晰度上限以避免浪费带宽。")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                } else {
+                                    Text("4K HiDPI 以 2× Retina 渲染并输出 4K 画面，文字锐利、字号适中；4K 原生 1:1 视野最大但界面偏小。")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
                             }
                         }
                     case .mirror:
@@ -448,10 +460,10 @@ struct MainWindowView: View {
 
                     if uses4K {
                         VStack(alignment: .leading, spacing: 3) {
-                            Toggle("4K 软编时自动调整分辨率", isOn: Bindable(container.sender).projectedValue.automatic)
+                            Toggle("软编时自动调整分辨率", isOn: Bindable(container.sender).projectedValue.automatic)
                                 .toggleStyle(.checkbox)
                             Text(container.sender.automatic
-                                 ? "持续过载时可降至 1080p。关闭后恢复所选分辨率。"
+                                 ? "持续过载时可按原比例降至短边 1080 像素，桌面布局保持不变。"
                                  : "保留所选分辨率，自动模式可降低帧率。")
                                 .font(.caption2).foregroundStyle(.secondary)
                         }
@@ -971,6 +983,129 @@ struct MainWindowView: View {
             get: { castController.dualAudioEnabled },
             set: { enabled in Task { await castController.setDualAudio(enabled) } }
         )
+    }
+}
+
+struct RemoteDisplayPicker: View {
+    let controller: CastController
+
+    var body: some View {
+        if let state = controller.remoteDisplay {
+            if state.current == nil {
+                Label("目标显示器已断开，等待恢复", systemImage: "display.trianglebadge.exclamationmark")
+                    .font(.caption).foregroundStyle(.orange)
+            }
+            if !state.choices.isEmpty {
+                Picker("目标显示器", selection: Binding(
+                    get: { state.current?.id ?? "" },
+                    set: { id in Task { await controller.selectRemoteDisplay(id) } }
+                )) {
+                    if state.current == nil { Text("显示器已断开").tag("") }
+                    ForEach(Array(state.choices.enumerated()), id: \.element.id) { index, screen in
+                        Text(verbatim: "显示器 \(index + 1) · \(screen.width)×\(screen.height)").tag(screen.id)
+                    }
+                }
+            }
+        }
+    }
+}
+
+struct DesktopFitControls: View {
+    let controller: CastController
+    let device: DiscoveredDevice
+    let target: DisplayTarget
+    let compact: Bool
+
+    var activeFit: DesktopFit? { controller.activeDesktopFit ?? controller.desktopFit(for: device) }
+
+    private var cap: DeviceResolutionSpec {
+        if case .streaming(let session) = controller.state { return device.resolutionSpec(for: session.codec) }
+        return device.resolutionSpec
+    }
+
+    struct Resolution: Identifiable {
+        let shortEdge: Int
+        let scale: Int
+        let title: String
+
+        enum ID: Hashable { case maximum(Int), reduced(Int) }
+        var id: ID { shortEdge == 0 ? .maximum(scale) : .reduced(shortEdge) }
+    }
+
+    var selection: Resolution.ID {
+        let edge = controller.desktopShortEdge
+        return edge == 0 || edge == 2160 ? .maximum(controller.desktopScale) : .reduced(edge)
+    }
+
+    var resolutions: [Resolution] {
+        guard let maximum = target.fit(cap: cap) else { return [] }
+        let pixels = "\(maximum.width)×\(maximum.height)"
+        let prefix = max(maximum.width, maximum.height) == 3840 && min(maximum.width, maximum.height) == 2160
+            ? "4K " : ""
+        var result = [Resolution(shortEdge: 0, scale: 0, title: "自动匹配 · \(pixels)")]
+        for scale in [200, 150] {
+            guard let mode = target.fit(cap: cap, scalePercent: scale) else { continue }
+            let label = "\(prefix)HiDPI · \(mode.logicalWidth)×\(mode.logicalHeight) 视野"
+            result.append(Resolution(shortEdge: 0, scale: scale, title: label))
+        }
+        result.append(Resolution(shortEdge: 0, scale: 100, title: "\(prefix)原生 1:1 · \(pixels)"))
+        for edge in [1440, 1080] where min(maximum.width, maximum.height) > edge || controller.desktopShortEdge == edge {
+            if let mode = target.fit(cap: cap, shortEdge: edge) {
+                let label = "\(mode.width)×\(mode.height) · \(edge == 1080 ? "低延迟" : "均衡")"
+                result.append(Resolution(shortEdge: edge, scale: controller.desktopScale, title: label))
+            }
+        }
+        return result
+    }
+
+    func select(_ option: Resolution) async {
+        await controller.updateDesktop(shortEdge: option.shortEdge, scale: option.scale)
+    }
+
+    var body: some View {
+        let options = resolutions
+        VStack(alignment: .leading, spacing: compact ? 4 : 7) {
+            Picker("副屏分辨率", selection: Binding(
+                get: { selection },
+                set: { id in
+                    if let option = options.first(where: { $0.id == id }) {
+                        Task { await select(option) }
+                    }
+                }
+            )) {
+                ForEach(options) { option in
+                    Text(verbatim: option.title).tag(option.id)
+                }
+            }
+            Picker("HiDPI 缩放", selection: Binding(
+                get: { controller.desktopScale },
+                set: { scale in Task { await controller.updateDesktop(scale: scale) } }
+            )) {
+                Text("自动").tag(0)
+                Text("原生").tag(100)
+                Text("150%").tag(150)
+                Text("200%").tag(200)
+            }.pickerStyle(.segmented)
+            if let active = activeFit {
+                let mode = active.preset
+                let preview = controller.remoteDisplay == nil && controller.desktopScale == 0
+                let kind = mode.isHiDPI ? "HiDPI" : "原生 1:1"
+                let desktop = "\(active.logicalWidth)×\(active.logicalHeight)"
+                let output = "\(active.width)×\(active.height) @ \(active.hz) Hz"
+                let info = preview ? "连接后自动匹配桌面视野 · 预计输出 \(output)"
+                                   : "\(kind) · 桌面 \(desktop) · 输出 \(output)"
+                Text(verbatim: info)
+                    .font(compact ? .caption2 : .caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if !compact {
+                    let backing = "\(mode.backingPixelWidth)×\(mode.backingPixelHeight)"
+                    let render = preview ? "" : " · \(mode.isHiDPI ? "Retina 2× " : "")渲染 \(backing)"
+                    Text(verbatim: "目标屏 \(target.width)×\(target.height)\(render)")
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        .controlSize(compact ? .small : .regular)
     }
 }
 

@@ -101,6 +101,13 @@ sequenceDiagram
 
 按字段解析覆盖关系。缺少表示继承，显式 false 必须保留。相关字段作为一次变更校验并原子写入，失败时保留上一个有效版本。选择应用窗口时不得持久化窗口句柄或标题。身份未确认时仅允许本次使用。设备改名、换 IP、收藏迁移和证书变更见 [08](08-compatibility.md)。
 
+## Direct 显示协商
+
+- 发现 TXT 和 bootstrap 的可选 `display_px` 采用保留方向的 `宽x高@Hz`。它只用于预览。原有 `max_res` 与 `codec_caps` 仍表示编码格式对应的接收上限。
+- Direct 的 WELCOME 和 RESUME_OK 可带 `display` 对象。TLS 会话中以 DISPLAY_STATE 同步更新。对象包含 `current` 和 `choices`。目标屏断开时 `current` 为空，发送端保留已有虚拟桌面。缺少整个对象表示旧端。
+- 屏幕字段为 `id`、`width`、`height`、`logicalWidth`、`logicalHeight`、`hz`。只交换匿名标识和尺寸，不发送本地屏幕名、序列号或窗口坐标。未允许远程选择时 `choices` 为空。
+- 发送端通过 SELECT_DISPLAY 请求切换，接收端在会话控制层和实际选屏前复核授权。发送端只按接收端确认的状态切换，禁止推测新目标或用窗口像素替代。Android TV 只发布当前输出，不允许远程选屏。
+
 ## Web 契约
 
 | 类型 | 路径与语义 |

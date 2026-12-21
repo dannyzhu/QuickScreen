@@ -489,6 +489,35 @@ impl CastTransport for CoreSenderTransport {
             .map_err(|_| TransportError::ConnectionLost)
     }
 
+    async fn select_display(&self, session_id: &str, id: &str) -> Result<(), TransportError> {
+        let client = self
+            .state
+            .lock()
+            .await
+            .active
+            .as_ref()
+            .filter(|c| c.client.welcome().session_id == session_id)
+            .map(|c| c.client.clone())
+            .ok_or(TransportError::ConnectionLost)?;
+        client
+            .select_display(id)
+            .await
+            .map_err(|e| TransportError::ProtocolError(e.to_string()))
+    }
+
+    async fn display_state(
+        &self,
+        session_id: &str,
+    ) -> Option<quickscreen_core::session::DisplayState> {
+        self.state
+            .lock()
+            .await
+            .active
+            .as_ref()
+            .filter(|c| c.client.welcome().session_id == session_id)
+            .and_then(|c| c.client.display_state())
+    }
+
     async fn set_audio_quality(&self, session_id: &str, hz: u32) {
         let client = self.state.lock().await.active.as_ref()
             .filter(|c| c.client.welcome().session_id == session_id)

@@ -214,7 +214,25 @@ public final class MacDLNA {
     private var udn = ""
     private static let deviceType = "urn:schemas-upnp-org:device:MediaRenderer:1"
 
-    public init(player: ReceiverPlayer) { self.player = player }
+    private let discoveryPort: UInt16
+    public convenience init(player: ReceiverPlayer) { self.init(player: player, discoveryPort: 1900) }
+
+    init(player: ReceiverPlayer, discoveryPort: UInt16) {
+        self.player = player
+        self.discoveryPort = discoveryPort
+    }
+
+    var boundDiscoveryPort: UInt16? { ssdp.flatMap { Self.boundPort($0.fd) } }
+
+    private static func boundPort(_ fd: Int32) -> UInt16? {
+        var local = sockaddr_in()
+        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let resolved = withUnsafeMutablePointer(to: &local) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &length) }
+        }
+        let port = UInt16(bigEndian: local.sin_port)
+        return resolved == 0 && port > 0 ? port : nil
+    }
 
     public func start(name: String, host: String, id: String) throws {
         stop()
@@ -230,13 +248,7 @@ public final class MacDLNA {
         // Repeated teardown can leave all preferred ports in TIME_WAIT.
         // The controller always receives the bound port in LOCATION.
         let bound = (9988...9998).contains { bindSocket(fd, ip, UInt16($0)) } || bindSocket(fd, ip, 0)
-        var local = sockaddr_in()
-        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
-        let resolved = withUnsafeMutablePointer(to: &local) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { getsockname(fd, $0, &length) }
-        }
-        let port = UInt16(bigEndian: local.sin_port)
-        guard bound, resolved == 0, port > 0, listen(fd, 12) == 0, fcntl(fd, F_SETFL, O_NONBLOCK) == 0,
+        guard bound, let port = Self.boundPort(fd), listen(fd, 12) == 0, fcntl(fd, F_SETFL, O_NONBLOCK) == 0,
               let url = URL(string: "http://\(host):\(port)/dlna/device.xml") else {
             close(fd)
             throw POSIXError(.EADDRINUSE)
@@ -512,7 +524,7 @@ private extension MacDLNA {
               setsockopt(socket, SOL_SOCKET, SO_REUSEPORT, &reuse, 4) == 0,
               fcntl(socket, F_SETFL, O_NONBLOCK) == 0,
               index > 0, setsockopt(socket, IPPROTO_IP, IP_BOUND_IF, &index, 4) == 0,
-              bindSocket(socket, in_addr(s_addr: INADDR_ANY), 1900),
+              bindSocket(socket, in_addr(s_addr: INADDR_ANY), discoveryPort),
               setsockopt(socket, IPPROTO_IP, IP_MULTICAST_IF, &interface, socklen_t(MemoryLayout<in_addr>.size)) == 0,
               setsockopt(socket, IPPROTO_IP, IP_ADD_MEMBERSHIP, &membership, socklen_t(MemoryLayout<ip_mreq>.size)) == 0 else {
             let error = POSIXErrorCode(rawValue: errno) ?? .EIO

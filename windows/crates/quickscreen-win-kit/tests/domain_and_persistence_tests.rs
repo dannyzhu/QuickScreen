@@ -626,6 +626,7 @@ async fn test_session_clock_and_media_send_queue_backpressure() {
 fn test_ui_app_state_snapshot_json_schema() {
     let dev = DiscoveredDevice::new("tv-ui-1", "旗舰会议室", "192.168.1.20");
     let snap = UiAppStateSnapshot {
+        display_match: None,
         diagnostic_target: None,
         profile_status: "none".into(),
         profile_notice: String::new(),

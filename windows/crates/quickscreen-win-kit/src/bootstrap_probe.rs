@@ -21,6 +21,7 @@ pub struct BootstrapProbeMetadata {
     pub web_port: Option<u16>,
     pub room_name: Option<String>,
     pub max_res: Option<String>,
+    pub display_px: Option<String>,
     pub codec_caps: Option<String>,
     pub supported_codecs: Option<Vec<String>>,
     pub max_wallpaper_width: Option<u32>,
@@ -80,6 +81,7 @@ impl BootstrapProbeMetadata {
                 parsed_codecs.clone()
             },
             max_resolution: max_res,
+            display_px: self.display_px.clone(),
             codec_caps: trimmed_codec_caps.to_string(),
             requires_pin: false,
             is_busy: false,
@@ -144,6 +146,7 @@ impl BootstrapProbeMetadata {
             web_port: base.web_port.or(record.web_port),
             supported_codecs: base.supported_codecs,
             max_resolution: base.max_resolution,
+            display_px: base.display_px,
             codec_caps: base.codec_caps,
             requires_pin: false,
             is_busy,

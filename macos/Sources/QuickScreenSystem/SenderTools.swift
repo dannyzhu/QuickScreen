@@ -59,6 +59,7 @@ public final class SenderTools {
     init(controller: CastController, certs: TrustedDeviceCertStore, encoder: EncoderPreferences,
          preferences: DevicePreferences, monitor: NWPathMonitor? = nil, performCheck: @escaping Check) {
         self.preferences = preferences
+        controller.screenPreferences = preferences
         self.performCheck = performCheck
         self.monitor = monitor
         self.controller = controller
@@ -155,6 +156,7 @@ public final class SenderTools {
         cancel()
         if target == nil { defaults = current }
         target = device
+        controller.resetDesktopOptions()
         needsReview = false
         notice = preferences.recovered ? "设备偏好文件受损，已回退到可读取的设置。" : nil
         load(nil)
@@ -277,6 +279,7 @@ public final class SenderTools {
     }
 
     public func ended() {
+        controller.resetDesktopOptions()
         guard target != nil else { return }
         apply(resolved, resetWindow: true)
         notice = nil

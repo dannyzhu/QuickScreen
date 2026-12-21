@@ -1776,3 +1776,211 @@ async fn audio_quality_applies_before_first_packet_live_and_after_resume() {
     controller.disconnect().await;
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn physical_target_sets_both_virtual_driver_and_encoder_without_scaling_to_window() {
+    let dir = TempDir::new().unwrap();
+    let certs = Arc::new(TrustedDeviceCertStore::with_path(
+        dir.path().join("certs.json"),
+    ));
+    let server = start_receiver(
+        None,
+        CorePreemptionPolicy::LastWins,
+        Duration::from_secs(1),
+        None,
+    )
+    .await;
+    let mut device = device_for_server("physical", &server, "3840x2160@60");
+    device.display_px = Some("3440x1440@60".into());
+    let vdd = MockVdd::installed();
+    let capture = MockCapture::new();
+    let controller = CastController::new(
+        vdd.clone(),
+        capture.clone(),
+        MockAudio::new(false),
+        Arc::new(CoreSenderTransport::new(certs.clone())),
+        Some(certs),
+        make_displays(),
+        make_windows(),
+        SessionMediaClock::new(),
+        CastControllerConfig::default(),
+    );
+    controller.connect(device).await;
+    let preset = vdd.active_display().unwrap().preset;
+    assert_eq!((preset.pixel_width(), preset.pixel_height()), (3440, 1440));
+    let config = capture.starts.lock().unwrap()[0].clone();
+    assert_eq!((config.width, config.height), (3440, 1440));
+}
+
+#[tokio::test]
+async fn authenticated_display_overrides_stale_discovery_and_tracks_rotation() {
+    use quickscreen_core::session::{DisplayState, DisplayTarget};
+    let dir = TempDir::new().unwrap();
+    let c = profile_coordinator(&dir);
+    let server = start_receiver(
+        None,
+        CorePreemptionPolicy::LastWins,
+        Duration::from_secs(1),
+        None,
+    )
+    .await;
+    let mut device = device_for_server("trusted-screen", &server, "3840x2160@60");
+    device.display_px = Some("1920x1080@60".into());
+    let wide = DisplayTarget {
+        id: "wide".into(),
+        width: 5120,
+        height: 2880,
+        logical_width: 2560,
+        logical_height: 1440,
+        hz: 60,
+    };
+    let vertical = DisplayTarget {
+        id: "portrait".into(),
+        width: 2160,
+        height: 3840,
+        logical_width: 1080,
+        logical_height: 1920,
+        hz: 60,
+    };
+    assert!(
+        server
+            .set_display_state(DisplayState {
+                current: Some(wide.clone()),
+                choices: vec![]
+            })
+            .await
+    );
+    c.discovery.upsert(device.clone());
+    c.select_device(Some(device.id.clone()));
+    c.connect_device_by_id(&device.id).await;
+    let dims = || match c.controller.state() {
+        CastSessionState::Streaming { session } => (session.width, session.height),
+        _ => (0, 0),
+    };
+    assert_eq!(dims(), (3840, 2160));
+    assert!(
+        server
+            .set_display_state(DisplayState {
+                current: Some(vertical),
+                choices: vec![]
+            })
+            .await
+    );
+    for _ in 0..40 {
+        if dims() == (2160, 3840) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(dims(), (2160, 3840));
+    assert!(
+        server
+            .set_display_state(DisplayState {
+                current: None,
+                choices: vec![]
+            })
+            .await
+    );
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(dims(), (2160, 3840));
+    assert!(c
+        .build_ui_snapshot()
+        .display_match
+        .unwrap()
+        .modes
+        .is_empty());
+    assert!(
+        server
+            .set_display_state(DisplayState {
+                current: Some(wide),
+                choices: vec![]
+            })
+            .await
+    );
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(c.controller.last_error().is_none());
+    assert_eq!(dims(), (3840, 2160));
+    c.controller.disconnect().await;
+    assert!(c
+        .build_ui_snapshot()
+        .display_match
+        .is_none_or(|d| d.choices.is_empty()));
+}
+
+#[tokio::test]
+async fn screen_permission_and_preferences_follow_the_verified_display() {
+    use quickscreen_core::session::{DisplayState, DisplayTarget};
+    let dir = TempDir::new().unwrap();
+    let server = start_receiver(
+        None,
+        CorePreemptionPolicy::LastWins,
+        Duration::from_secs(2),
+        None,
+    )
+    .await;
+    let mut events = server.subscribe_events();
+    let device = device_for_server("screens", &server, "3840x2160@60");
+    let a = DisplayTarget {
+        id: "a".into(),
+        width: 5120,
+        height: 2880,
+        logical_width: 2560,
+        logical_height: 1440,
+        hz: 60,
+    };
+    let b = DisplayTarget {
+        id: "b".into(),
+        ..a.clone()
+    };
+    let state = |target: DisplayTarget, allowed: bool| DisplayState {
+        current: Some(target),
+        choices: if allowed {
+            vec![a.clone(), b.clone()]
+        } else {
+            vec![]
+        },
+    };
+    assert!(server.set_display_state(state(a.clone(), false)).await);
+    let c = profile_coordinator(&dir);
+    c.connect_to_device(device.clone()).await;
+    let snapshot = || c.build_ui_snapshot().display_match.unwrap();
+    assert!(snapshot().choices.is_empty());
+    assert_eq!(snapshot().resolved_scale, 150);
+    assert!(c.request_display("b").await.is_err());
+    c.set_display_options(1080, 100).await.unwrap();
+    c.controller.update_quality_tier(StreamQualityTier::Ultra);
+    assert_eq!(snapshot().options.tier, 1080);
+    assert!(server.set_display_state(state(a.clone(), true)).await);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while snapshot().choices.is_empty() {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        c.request_display("b").await.unwrap();
+        loop {
+            if let ReceiverEvent::SelectDisplay { id, .. } = events.recv().await.unwrap() {
+                assert_eq!(id, "b");
+                break;
+            }
+        }
+        assert!(server.set_display_state(state(b.clone(), false)).await);
+        while snapshot().options.tier != 0 {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(snapshot().resolved_scale, 150);
+    assert_eq!(c.build_ui_snapshot().quality_tier, StreamQualityTier::High);
+    c.disconnect().await;
+    assert!(server.set_display_state(state(a.clone(), false)).await);
+    let restored = profile_coordinator(&dir);
+    restored.connect_to_device(device).await;
+    let rematch = restored.build_ui_snapshot().display_match.unwrap();
+    assert_eq!(rematch.options.tier, 1080);
+    assert_eq!(rematch.resolved_scale, 100);
+    assert_eq!(
+        restored.build_ui_snapshot().quality_tier,
+        StreamQualityTier::Ultra
+    );
+    restored.disconnect().await;
+}

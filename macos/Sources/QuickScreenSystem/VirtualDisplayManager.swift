@@ -114,6 +114,14 @@ public struct VirtualDisplayConfiguration: Sendable, Equatable {
     public static func settings(for preset: VirtualDisplayPreset) -> VirtualDisplaySettingsSpec {
         let rate = Double(preset.refreshRateHz)
         switch preset {
+        case .matched(let fit):
+            let backing = VirtualDisplayModeSpec(width: UInt(preset.backingPixelWidth),
+                                                 height: UInt(preset.backingPixelHeight), refreshRate: rate)
+            let logical = VirtualDisplayModeSpec(width: UInt(fit.logicalWidth), height: UInt(fit.logicalHeight), refreshRate: rate)
+            return VirtualDisplaySettingsSpec(hiDPI: preset.isHiDPI,
+                modes: preset.isHiDPI ? [backing, logical] : [logical],
+                targetLogicalWidth: logical.width, targetLogicalHeight: logical.height,
+                targetBackingWidth: backing.width, targetBackingHeight: backing.height)
         case .hd1080p60:
             return VirtualDisplaySettingsSpec(
                 hiDPI: false,
@@ -168,6 +176,8 @@ public struct VirtualDisplayConfiguration: Sendable, Equatable {
             serialNumber: serialNumber(forDeviceID: deviceID),
             maxPixelsWide: maxW,
             maxPixelsHigh: maxH,
+            sizeInMillimeters: preset.pixelWidth * 9 == preset.pixelHeight * 16 ? defaultSizeInMillimeters :
+                CGSize(width: 600, height: 600 * CGFloat(preset.pixelHeight) / CGFloat(preset.pixelWidth)),
             settings: settings(for: preset)
         )
     }
@@ -199,7 +209,7 @@ public enum VirtualDisplayError: Error, Sendable, Equatable, LocalizedError {
         case .creationFailed:
             return "创建虚拟显示器失败，请重试或改用其他投屏模式。"
         case .applySettingsFailed:
-            return "无法确认虚拟显示器目标分辨率（16:9 / HiDPI）已生效，已恢复原屏配置，请重试或使用「保持原屏比例」。"
+            return "系统未能启用所选虚拟显示模式。请恢复原分辨率，或尝试较低分辨率和其他桌面缩放。"
         case .noActiveDisplay:
             return "当前没有可更新的虚拟显示器。"
         case .mirrorConfigurationFailed:
@@ -284,11 +294,11 @@ public final class CoreGraphicsVirtualDisplayRuntime: VirtualDisplayRuntime, @un
             let descriptor = descriptorClass.init()
             descriptor.setValue(configuration.name, forKey: "name")
             descriptor.setValue(
-                NSNumber(value: max(UInt32(5120), UInt32(clamping: configuration.maxPixelsWide))),
+                NSNumber(value: max(UInt32(7680), UInt32(clamping: configuration.maxPixelsWide))),
                 forKey: "maxPixelsWide"
             )
             descriptor.setValue(
-                NSNumber(value: max(UInt32(2880), UInt32(clamping: configuration.maxPixelsHigh))),
+                NSNumber(value: max(UInt32(7680), UInt32(clamping: configuration.maxPixelsHigh))),
                 forKey: "maxPixelsHigh"
             )
             descriptor.setValue(NSValue(size: configuration.sizeInMillimeters), forKey: "sizeInMillimeters")
@@ -419,7 +429,8 @@ public final class CoreGraphicsVirtualDisplayRuntime: VirtualDisplayRuntime, @un
 
         let settingsObj = settingsClass.init()
         settingsObj.setValue(NSNumber(value: 1), forKey: "hiDPI")
-        let modes = unifiedModeSpecs.compactMap { instantiateMode(modeClass: modeClass, spec: $0) }
+        let requested = settings.modes.allSatisfy(unifiedModeSpecs.contains) ? unifiedModeSpecs : settings.modes
+        let modes = requested.compactMap { instantiateMode(modeClass: modeClass, spec: $0) }
         settingsObj.setValue(modes, forKey: "modes")
 
         let applySel = sel_registerName("applySettings:")

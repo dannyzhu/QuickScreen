@@ -20,14 +20,17 @@ public final class ReceiverWindow: NSObject, NSWindowDelegate {
     public var onControls: (() -> Void)?
     var onToggleDebug: (() -> Void)?
     public var onScreenUnavailable: (() -> Void)?
+    var onDisplayChange: ((_ enteredFullscreen: Bool) -> Void)?
+    var followsWindow = false
+    var presentation: DisplayMode { mode }
     public private(set) var screenUnavailable = false
     public var screenID: UInt32? {
         didSet {
-            guard oldValue != screenID else { return }
+            guard oldValue != screenID || (screenUnavailable && target != nil) else { return }
             rememberedFrame = nil
             miniFrame = nil
             screenUnavailable = false
-            screensChanged()
+            placeOnTarget()
             updateStyle()
         }
     }
@@ -42,7 +45,6 @@ public final class ReceiverWindow: NSObject, NSWindowDelegate {
 
     func select(_ requested: DisplayMode) {
         guard mode != requested else { return reconcileFullscreen() }
-        if requested == .fullscreen { returnMode = mode }
         mode = requested
         // Restore the standard style before asking AppKit to create a Space.
         // On the way back, wait for didExit before changing the title bar.
@@ -50,16 +52,6 @@ public final class ReceiverWindow: NSObject, NSWindowDelegate {
         reconcileFullscreen()
     }
 
-    fileprivate func doubleClickVideo() {
-        guard videoView != nil else { return }
-        if wantsFullscreen {
-            select(returnMode)
-        } else {
-            select(.fullscreen)
-        }
-    }
-
-    private var returnMode: DisplayMode = .window
     private var miniFrame: NSRect?
     private var normalFrame: NSRect?
     private var rememberedFrame: NSRect?
@@ -110,12 +102,41 @@ public final class ReceiverWindow: NSObject, NSWindowDelegate {
     }
 
     @objc private func screensChanged() {
-        guard let window else { return }
+        // AppKit may move an orphaned window to the main screen. Blank immediately,
+        // then let the session settle the new topology before selecting any output.
+        if screenID != nil && target == nil { protectScreen() }
+        (window?.contentView as? WaitingView)?.needsLayout = true
+        onDisplayChange?(false)
+    }
+
+    private func placeOnTarget() {
         guard let target else { return protectScreen() }
+        guard let window else { return }
         (window.contentView as? WaitingView)?.needsLayout = true
-        if screenID != nil && target !== window.screen {
-            if transitioning || window.styleMask.contains(.fullScreen) { return protectScreen() }
+        if screenID != nil && target !== window.screen && !followsWindow {
+            if transitioning || window.styleMask.contains(.fullScreen) {
+                // A native Space cannot be moved by changing its frame. Rehost
+                // the live view, retaining the playback layer and its timebase.
+                let content = window.contentView
+                window.delegate = nil
+                window.orderOut(nil)
+                window.contentView = nil
+                window.close()
+                self.window = nil
+                normalFrame = nil
+                transition = nil
+                if let replacement = surface() {
+                    replacement.contentView = content
+                    reveal(replacement, wantsFullscreen)
+                }
+                return
+            }
             center(window, in: target)
+            if let frame = normalFrame {
+                let bounds = target.visibleFrame
+                normalFrame = NSRect(x: bounds.midX - frame.width / 2, y: bounds.midY - frame.height / 2,
+                                     width: frame.width, height: frame.height)
+            }
         } else if !NSScreen.screens.contains(where: { $0.visibleFrame.intersects(window.frame) }) {
             center(window, in: target)
         }
@@ -216,6 +237,8 @@ public final class ReceiverWindow: NSObject, NSWindowDelegate {
     }
 
     public func windowDidChangeScreen(_ notification: Notification) {
+        if screenID != nil && target == nil { protectScreen(); return }
+        onDisplayChange?(false)
         refreshWallpaper()
         (window?.contentView as? WaitingView)?.needsLayout = true
     }
@@ -287,7 +310,7 @@ public final class ReceiverWindow: NSObject, NSWindowDelegate {
         guard let w = window, !transitioning, !w.styleMask.contains(.fullScreen) else { return }
         w.level = alwaysOnTop ? .floating : .normal
         if pictureInPicture {
-            w.collectionBehavior = screenID == nil ? [.canJoinAllSpaces, .fullScreenAuxiliary] : [.fullScreenAuxiliary]
+            w.collectionBehavior = screenID == nil || followsWindow ? [.canJoinAllSpaces, .fullScreenAuxiliary] : [.fullScreenAuxiliary]
             guard normalFrame == nil else { return }
             normalFrame = w.frame
             w.styleMask = [.resizable]
@@ -318,16 +341,16 @@ public final class ReceiverWindow: NSObject, NSWindowDelegate {
         mediaController = nil
         guard let menu = window?.contentView?.menu else { return }
         menu.cancelTracking()
-        videoView?.prepareMenu = nil
+        (window?.contentView as? ReceiverSurfaceView)?.prepareMenu = nil
         menu.removeAllItems()
         window?.contentView?.menu = nil
     }
 
     private func configureMenu() {
-        guard let view = window?.contentView else { return }
+        guard let view = window?.contentView as? ReceiverSurfaceView else { return }
         let menu = NSMenu()
         view.menu = menu
-        videoView?.prepareMenu = { [weak self] menu in self?.populate(menu) }
+        view.prepareMenu = { [weak self] menu in self?.populate(menu) }
         populate(menu)
     }
 
@@ -385,7 +408,6 @@ public final class ReceiverWindow: NSObject, NSWindowDelegate {
 
     private func reveal(_ w: NSWindow, _ fullscreen: Bool) {
         if !pictureInPicture {
-            returnMode = .window
             mode = fullscreen ? .fullscreen : .window
         }
         configureMenu()
@@ -419,7 +441,7 @@ public final class ReceiverWindow: NSObject, NSWindowDelegate {
     }
 
     public func windowWillEnterFullScreen(_ notification: Notification) {
-        if !transitioning { returnMode = mode; mode = .fullscreen }
+        if !transitioning { mode = .fullscreen }
         transition = .animating
     }
     public func windowWillExitFullScreen(_ notification: Notification) {
@@ -431,6 +453,7 @@ public final class ReceiverWindow: NSObject, NSWindowDelegate {
     }
     public func windowDidEnterFullScreen(_ notification: Notification) {
         transition = nil
+        onDisplayChange?(true)
         reconcileAfterTransition()
     }
     public func windowDidExitFullScreen(_ notification: Notification) {
@@ -469,7 +492,6 @@ public final class ReceiverWindow: NSObject, NSWindowDelegate {
         }
         normalFrame = nil
         miniFrame = nil
-        returnMode = .window
         transition = nil
         detachMenu()
         videoView?.clear()
@@ -485,7 +507,46 @@ public final class ReceiverWindow: NSObject, NSWindowDelegate {
 }
 
 @MainActor
-private final class WaitingView: NSView {
+private class ReceiverSurfaceView: NSView {
+    // The HUD, logo and status labels are decorative. Double-clicks there
+    // should behave exactly like clicks on the underlying picture.
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        super.hitTest(point) == nil ? nil : self
+    }
+
+    // Delay PiP dragging until movement so the second click can toggle fullscreen.
+    private var dragStart: NSEvent?
+    override var mouseDownCanMoveWindow: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        dragStart = nil
+        guard let owner = window?.delegate as? ReceiverWindow else { return }
+        if event.clickCount == 2 {
+            owner.select(owner.presentation == .fullscreen ? .window : .fullscreen)
+        } else if owner.pictureInPicture {
+            dragStart = event
+        }
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let start = dragStart else { return }
+        dragStart = nil
+        window?.performDrag(with: start)
+    }
+
+    override func mouseUp(with event: NSEvent) { dragStart = nil }
+
+    var prepareMenu: ((NSMenu) -> Void)?
+    override func menu(for event: NSEvent) -> NSMenu? {
+        guard let menu else { return nil }
+        prepareMenu?(menu)
+        return menu
+    }
+}
+
+@MainActor
+private final class WaitingView: ReceiverSurfaceView {
     let hud = ReceiverHUD()
     lazy var canvas = StandbyCanvas(self)
     private var logoURL: URL?
@@ -760,37 +821,7 @@ private final class WaitingView: NSView {
 }
 
 @MainActor
-private final class VideoView: NSView {
-    // Start a drag only after movement, leaving both clicks available to video.
-    private var dragStart: NSEvent?
-    override var mouseDownCanMoveWindow: Bool { false }
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
-
-    override func mouseDown(with event: NSEvent) {
-        dragStart = nil
-        guard let owner = window?.delegate as? ReceiverWindow else { return }
-        if event.clickCount == 2 {
-            owner.doubleClickVideo()
-        } else if owner.pictureInPicture {
-            dragStart = event
-        }
-    }
-
-    override func mouseDragged(with event: NSEvent) {
-        guard let start = dragStart else { return }
-        dragStart = nil
-        window?.performDrag(with: start)
-    }
-
-    override func mouseUp(with event: NSEvent) { dragStart = nil }
-
-    var prepareMenu: ((NSMenu) -> Void)?
-    override func menu(for event: NSEvent) -> NSMenu? {
-        guard let menu else { return nil }
-        prepareMenu?(menu)
-        return menu
-    }
-
+private final class VideoView: ReceiverSurfaceView {
     let hud = ReceiverHUD()
     private let playerLayer = AVPlayerLayer()
     weak var mediaMetrics: ReceiverMediaMetrics?

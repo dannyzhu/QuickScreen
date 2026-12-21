@@ -14,12 +14,13 @@ import QuickScreenKit
             service = NetService(domain: "local.", type: "_quickscreen._tcp.", name: d.roomName, port: Int32(d.port))
             publishedName = d.roomName
         }
-        let txt = [
+        var txt = [
             "v": "1", "id": d.id, "room": d.roomName, "org": "QuickScreen", "platform": "macos",
             "codecs": "h265,h264", "max_res": d.maxResolution, "web_port": String(d.webPort ?? 0),
             "pin": d.requiresPin ? "1" : "0", "busy": d.isBusy ? "1" : "0",
             "preempt": d.preemptionPolicy.rawValue, "ver": d.appVersion
         ]
+        txt["display_px"] = d.displayPixels
         let data = NetService.data(fromTXTRecord: txt.mapValues { Data($0.utf8) })
         guard data != lastTXT else { return }
         _ = service?.setTXTRecord(data)

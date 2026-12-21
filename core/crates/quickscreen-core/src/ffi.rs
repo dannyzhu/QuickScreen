@@ -203,6 +203,11 @@ fn serialize_receiver_event(ev: &ReceiverEvent) -> Option<String> {
                 TransportMode::TcpFallback => "tcp_fallback",
             },
         }),
+        ReceiverEvent::SelectDisplay { session_id, id } => json!({
+            "type": "select_display",
+            "session_id": session_id,
+            "id": id,
+        }),
         ReceiverEvent::ModeSwitched {
             session_id,
             mode,
@@ -1412,6 +1417,89 @@ pub unsafe extern "C" fn qs_receiver_update_policy(
         };
         server.update_policy(pin, policy).await;
         QS_OK
+    })
+}
+
+/// Publish the current target and the authorized display IDs to the Direct peer.
+/// # Safety
+/// Pass a receiver handle and NUL-terminated UTF-8 JSON.
+#[no_mangle]
+pub unsafe extern "C" fn qs_receiver_set_display_state(
+    handle: *mut QsReceiverHandle,
+    state_json: *const c_char,
+) -> i32 {
+    let entry = match lookup_receiver(handle) {
+        Ok(e) => e,
+        Err(rc) => return rc,
+    };
+    let raw = match cstr_to_str(state_json) {
+        Ok(value) => value,
+        Err(rc) => return rc,
+    };
+    if raw.len() > 16_384 {
+        return QS_ERR_INVALID_INPUT;
+    }
+    let Ok(state) = serde_json::from_str(raw) else {
+        return QS_ERR_INVALID_INPUT;
+    };
+    shared_runtime().block_on(async {
+        let guard = entry.server.read().await;
+        let Some(server) = guard.as_ref() else { return QS_ERR_CLOSED };
+        if server.set_display_state(state).await { QS_OK } else { QS_ERR_INVALID_INPUT }
+    })
+}
+
+/// Returns 1 if a negotiated snapshot is available, 0 for legacy receivers.
+/// # Safety
+/// Pass a sender handle and a writable output buffer of buf_len bytes.
+#[no_mangle]
+pub unsafe extern "C" fn qs_sender_display_state_json(
+    handle: *mut QsSenderHandle,
+    out_json_buf: *mut c_char,
+    buf_len: usize,
+) -> i32 {
+    if out_json_buf.is_null() {
+        return QS_ERR_NULL_ARG;
+    }
+    let entry = match lookup_sender(handle) {
+        Ok(e) => e,
+        Err(rc) => return rc,
+    };
+    let state = shared_runtime().block_on(async {
+        let guard = entry.client.read().await;
+        guard.as_ref().map(SenderClient::display_state)
+    });
+    let Some(state) = state else { return QS_ERR_CLOSED };
+    let Some(state) = state else { return 0 };
+    let Ok(raw) = serde_json::to_string(&state) else { return QS_ERR_IO };
+    let result = write_cstr_out(&raw, out_json_buf, buf_len);
+    if result == QS_OK { 1 } else { result }
+}
+
+/// Queue a target selection. The receiver's next snapshot confirms the change.
+/// # Safety
+/// Pass a sender handle and a NUL-terminated UTF-8 ID.
+#[no_mangle]
+pub unsafe extern "C" fn qs_sender_select_display(
+    handle: *mut QsSenderHandle,
+    id: *const c_char,
+) -> i32 {
+    let entry = match lookup_sender(handle) {
+        Ok(e) => e,
+        Err(rc) => return rc,
+    };
+    let id = match cstr_to_str(id) {
+        Ok(value) => value,
+        Err(rc) => return rc,
+    };
+    shared_runtime().block_on(async {
+        let guard = entry.client.read().await;
+        let Some(client) = guard.as_ref() else { return QS_ERR_CLOSED };
+        match client.select_display(id).await {
+            Ok(()) => QS_OK,
+            Err(SessionError::Closed) => QS_ERR_CLOSED,
+            Err(_) => QS_ERR_INVALID_INPUT,
+        }
     })
 }
 

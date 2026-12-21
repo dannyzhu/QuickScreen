@@ -362,6 +362,8 @@ public extension AudioCapturing {
 }
 
 public protocol CastTransporting: Sendable {
+    func displayStateJSON() -> Data?
+    func selectDisplay(id: String) async throws
     func connect(
         device: DiscoveredDevice,
         request: CastHandshakeRequest,
@@ -383,6 +385,8 @@ public protocol CastTransporting: Sendable {
 }
 
 extension CastTransporting {
+    public func displayStateJSON() -> Data? { nil }
+    public func selectDisplay(id: String) async throws { throw TransportError.protocolError("接收端不支持选择显示器") }
     public func sendVideoProfile(_ profile: DirectVideoProfile) async {}
     // Transports without Direct audio profile negotiation keep their PCM format.
     public func sendAudioQuality(_ quality: DirectAudioQuality) async throws {}

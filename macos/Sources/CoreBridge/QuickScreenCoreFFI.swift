@@ -198,6 +198,14 @@ public final class RustDirectReceiver: @unchecked Sendable {
         public let audio_jitter_us, audio_jitter_buffer_ms: UInt64?
     }
 
+    /// Publishes only the current target and permitted alternatives over Direct TLS.
+    @discardableResult
+    public func setDisplayStateJSON(_ data: Data) -> Bool {
+        guard let h = lock.withLock({ handle }), data.count <= 16_384,
+              !data.contains(0), let json = String(data: data, encoding: .utf8) else { return false }
+        return qs_receiver_set_display_state(h, json) == QS_OK
+    }
+
     public func linkStats() -> LinkStats? {
         guard let h = lock.withLock({ handle }) else { return nil }
         var buf = [CChar](repeating: 0, count: 8192)
@@ -487,6 +495,23 @@ public final class RustCoreCastTransport: CastTransporting, @unchecked Sendable 
         handler?(.transportModeChanged(modeLabel))
         let udpPort = result.udp_media_port > 0 ? result.udp_media_port : QuickScreenDefaults.mediaUDPPort
         return SessionResumeOK(udpMediaPort: udpPort)
+    }
+
+    public func displayStateJSON() -> Data? {
+        var bytes = [CChar](repeating: 0, count: 16_384)
+        guard withActiveHandle({ qs_sender_display_state_json($0, &bytes, bytes.count) }) == 1 else {
+            return nil
+        }
+        return bytes.withUnsafeBytes { Data($0.prefix { $0 != 0 }) }
+    }
+
+    public func selectDisplay(id: String) async throws {
+        guard !id.utf8.contains(0) else { throw CoreFFIError.status(Int32(QS_ERR_INVALID_INPUT)) }
+        try Task.checkCancellation()
+        guard let status = withActiveHandle({ qs_sender_select_display($0, id) }) else {
+            throw TransportError.connectionLost
+        }
+        guard status == QS_OK else { throw CoreFFIError.status(status) }
     }
 
     public func sendSwitchMode(mode: CastMode, width: Int, height: Int, fps: Int) async throws {

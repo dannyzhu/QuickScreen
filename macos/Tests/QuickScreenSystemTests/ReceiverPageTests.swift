@@ -36,6 +36,30 @@ final class ReceiverPageTests: XCTestCase {
     }
 
     @MainActor
+    func testOutputSelectionBelongsToLocalSettingsAndStartsPrivate() async throws {
+        try await withPage { web, receiver in
+            let result = try await web.evaluateJavaScript("""
+                (() => {
+                  const picker = document.getElementById('outputScreen');
+                  const allow = document.getElementById('allowDisplaySelection');
+                  if (!picker || !allow || allow.checked || picker.value !== 'auto') return false;
+                  picker.value = 'primary';
+                  picker.dispatchEvent(new Event('change', {bubbles:true}));
+                  allow.click();
+                  document.getElementById('save').click();
+                  return true;
+                })()
+                """)
+            XCTAssertEqual(result as? Bool, true)
+            for _ in 0..<50 where !receiver.settings.allowDisplaySelection {
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertEqual(receiver.settings.outputScreen, "primary")
+            XCTAssertTrue(receiver.settings.allowDisplaySelection)
+        }
+    }
+
+    @MainActor
     func testFreshStandbyDefaultsAndExistingPreferences() async throws {
         try await withPage { web, receiver in
             let initial = try await web.evaluateJavaScript("""
@@ -302,6 +326,11 @@ extension ReceiverPageTests {
             XCTAssertEqual(settings.wallpaperInterval,0)
             XCTAssertEqual(settings.wifiPassword,"GUEST-SECRET")
             XCTAssertEqual(settings.customBroadcastName,"Meeting room")
+            // The server commits before WebKit receives the save acknowledgement.
+            for _ in 0..<60 {
+                if try await web.evaluateJavaScript("!document.querySelector('#wifiPassword').value") as? Bool == true { break }
+                try await Task.sleep(for: .milliseconds(50))
+            }
             let cleared = try await web.evaluateJavaScript("!document.querySelector('#wifiPassword').value && !document.body.innerHTML.includes('GUEST-SECRET')") as? Bool
             XCTAssertEqual(cleared,true)
         }

@@ -473,26 +473,34 @@ struct MenuBarPopoverView: View {
             .pickerStyle(.segmented)
             .labelsHidden()
 
+            RemoteDisplayPicker(controller: castController).controlSize(.small)
             if castController.selectedMode == .extend {
-                Picker("副屏清晰度", selection: Binding(
-                    get: { castController.selectedPreset.clamped(to: effectiveCapabilityDevice) },
-                    set: { preset in
-                        let clamped = preset.clamped(to: effectiveCapabilityDevice)
-                        Task { await castController.updateExtendPreset(to: clamped) }
+                if let state = castController.remoteDisplay, state.current == nil {
+                    EmptyView()
+                } else if let device = effectiveCapabilityDevice, castController.desktopFit(for: device) != nil,
+                   let target = castController.remoteDisplay?.current ?? device.displayHint {
+                    DesktopFitControls(controller: castController, device: device, target: target, compact: true)
+                } else {
+                    Picker("副屏清晰度", selection: Binding(
+                        get: { castController.selectedPreset.clamped(to: effectiveCapabilityDevice) },
+                        set: { preset in
+                            let clamped = preset.clamped(to: effectiveCapabilityDevice)
+                            Task { await castController.updateExtendPreset(to: clamped) }
+                        }
+                    )) {
+                        ForEach(allowedExtendPresets) { preset in
+                            Text(preset.displayTitle).tag(preset)
+                        }
                     }
-                )) {
-                    ForEach(allowedExtendPresets) { preset in
-                        Text(preset.displayTitle).tag(preset)
-                    }
-                }
-                .controlSize(.small)
-                .disabled(allowedExtendPresets.count <= 1)
+                    .controlSize(.small)
+                    .disabled(allowedExtendPresets.count <= 1)
 
-                if let spec = effectiveCapabilityDevice?.resolutionSpec, allowedExtendPresets.count <= 1 {
-                    Text("当前电视最高支持 \(spec.dimensionsText)，已自动限制清晰度上限以避免浪费带宽。")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
+                    if let spec = effectiveCapabilityDevice?.resolutionSpec, allowedExtendPresets.count <= 1 {
+                        Text("当前电视最高支持 \(spec.dimensionsText)，已自动限制清晰度上限以避免浪费带宽。")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
             }
 
@@ -938,9 +946,7 @@ struct ReceiverQuickPanel: View {
                         Label("接收设置", systemImage: "gearshape")
                     }
                     Spacer()
-                    if receiver.session.standbyHidden && receiver.showStandby {
-                        Button("重开待机画面") { receiver.session.showStandby() }
-                    } else if let window = receiver.session.display.window {
+                    if let window = receiver.session.display.window {
                         Button {
                             NSApp.activate(ignoringOtherApps: true)
                             window.makeKeyAndOrderFront(nil)

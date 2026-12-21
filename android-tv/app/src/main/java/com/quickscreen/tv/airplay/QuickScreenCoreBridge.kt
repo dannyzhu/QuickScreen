@@ -58,6 +58,16 @@ class QuickScreenCoreBridge(
         private set
 
     private var handlePtr: Long = 0L
+    private var displayState: String? = null
+    fun setDisplayPixels(w: Int, h: Int, hz: Int) {
+        val json = """{"current":{"id":"tv","width":$w,"height":$h,"logicalWidth":$w,"logicalHeight":$h,"hz":$hz},"choices":[]}"""
+        synchronized(handleLock) {
+            if (json == displayState) return
+            displayState = json
+            if (nativeLoaded && handlePtr != 0L) nativeSetDisplayState(handlePtr, json)
+        }
+    }
+
     private var cachedSupportedCodecs: List<String> = listOf("h265", "h264")
     private var eventThread: Thread? = null
     private var videoThread: Thread? = null
@@ -139,6 +149,7 @@ class QuickScreenCoreBridge(
 
         synchronized(handleLock) {
             handlePtr = ptr
+            displayState?.let { nativeSetDisplayState(ptr, it) }
             diagnosticsAvailable = if (nativeSetDiagnosticId(ptr, deviceId) == 0) false else null
             if (diagnosticsAvailable != null) {
                 val active = ptr
@@ -493,6 +504,7 @@ class QuickScreenCoreBridge(
     private external fun nativePollVideoFrame(handlePtr: Long, timeoutMs: Int, outMeta: LongArray): ByteArray?
     private external fun nativePollAudioFrame(handlePtr: Long, timeoutMs: Int, outPtsMs: LongArray): ByteArray?
     private external fun nativeUpdatePolicy(handlePtr: Long, pinOrNull: String?, preemptionPolicy: Int): Int
+    private external fun nativeSetDisplayState(handle: Long, json: String): Int
     private external fun nativeSetSupportedCodecs(handle: Long, codecsCsv: String): Int
     private external fun nativeSetExternalBusy(handlePtr: Long, casterNameOrNull: String?): Int
     private external fun nativePreemptActive(handlePtr: Long, byClientName: String): Int

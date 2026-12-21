@@ -159,6 +159,7 @@ final class AirPlaySessionTests: XCTestCase {
         for _ in 0..<40 where s.player.isActive { try await Task.sleep(for:.milliseconds(25)) }
         try checkStandby()
         // The app on the phone can exit without ever issuing /stop.
+        s.display.select(.fullscreen)
         do {
             let controller = try connectAirPlayTestSocket(port: port)
             defer { close(controller) }
@@ -174,11 +175,13 @@ final class AirPlaySessionTests: XCTestCase {
             try sendAirPlayPost("play", port: port, session: session, target: source)
             for _ in 0..<80 where s.player.position < 0.15 { try await Task.sleep(for: .milliseconds(50)) }
             XCTAssertGreaterThan(s.player.position, 0.1)
+            XCTAssertEqual(s.display.presentation, .fullscreen)
         }
         for _ in 0..<60 where s.player.isActive { try await Task.sleep(for: .milliseconds(50)) }
         XCTAssertFalse(s.player.isActive)
         XCTAssertTrue(s.source.isEmpty)
         try checkStandby()
+        XCTAssertEqual(s.display.presentation, .fullscreen)
         // Lock during active playback without receiving /stop first.
         s.air.onURL?(try XCTUnwrap(URL(string: source)))
         for _ in 0..<60 where !s.player.isActive { try await Task.sleep(for: .milliseconds(20)) }
@@ -187,6 +190,76 @@ final class AirPlaySessionTests: XCTestCase {
         XCTAssertFalse(s.player.isActive)
         XCTAssertNil(s.display.window)
         XCTAssertNil(s.air.port)
+    }
+
+    func testAirPlayKeepsManualFullscreenAcrossMirrorAndStandby() async throws {
+        try checkEnvironment()
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let env = ProcessInfo.processInfo.environment
+        let native = env["QS_RECEIVER_SPACE"] == "1" && env["QS_RECEIVER_SPACE_INTERACTIVE"] == "1"
+        let s = MacReceivingSession(directory: directory, display: ReceiverWindow(present: native))
+        var config = s.service.settings
+        config.showStandby = true
+        config.preferredDisplayMode = .window
+        config.dlna = false
+        try s.service.save(config)
+        try s.start()
+        defer { s.stop() }
+        let window = try XCTUnwrap(s.display.window)
+        func choose(_ title: String) throws {
+            let menu = try XCTUnwrap(window.contentView?.menu)
+            let item = try XCTUnwrap(menu.item(withTitle: title))
+            menu.performActionForItem(at: menu.index(of: item))
+        }
+        let pump = Task { @MainActor in
+            while native && !Task.isCancelled {
+                while let event = NSApp.nextEvent(matching: .any, until: .distantPast, inMode: .default, dequeue: true) {
+                    NSApp.sendEvent(event)
+                }
+                try? await Task.sleep(for: .milliseconds(10))
+            }
+        }
+        defer { pump.cancel() }
+        if native {
+            let entered = expectation(forNotification: NSWindow.didEnterFullScreenNotification, object: window)
+            window.toggleFullScreen(nil)
+            await fulfillment(of: [entered], timeout: 5)
+        } else {
+            try choose("全屏")
+        }
+        let exit = expectation(forNotification: NSWindow.willExitFullScreenNotification, object: window)
+        exit.isInverted = true
+        XCTAssertEqual(s.display.presentation, .fullscreen)
+        let data = try QualityBridge.sample()
+        let length = data.prefix(4).reduce(0) { $0 * 256 + Int($1) }
+        let video = try XCTUnwrap(s.air.onVideo)
+        video(data.subdata(in: 4..<(4 + length)), true, 0)
+        XCTAssertEqual(s.source, "AirPlay")
+        XCTAssertEqual(s.display.presentation, .fullscreen, "mirror start")
+        for _ in 0..<75 where s.frameCount == 0 { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertGreaterThan(s.frameCount, 0)
+        XCTAssertEqual(s.display.presentation, .fullscreen, "first frame")
+        if !native {
+            try choose("窗口")
+            try choose("全屏")
+        }
+        XCTAssertEqual(s.display.presentation, .fullscreen)
+        s.air.onEnd?()
+        XCTAssertTrue(s.display.showingStandby)
+        XCTAssertTrue(s.display.window === window)
+        XCTAssertEqual(s.display.presentation, .fullscreen, "mirror stop")
+        await fulfillment(of: [exit], timeout: native ? 1.2 : 0.05)
+        if native { XCTAssertTrue(window.styleMask.contains(.fullScreen)) }
+        XCTAssertEqual(s.service.settings.preferredDisplayMode, .window)
+        s.applyPreferredDisplayMode()
+        XCTAssertEqual(s.display.presentation, .window)
+        if native {
+            for _ in 0..<100 where window.styleMask.contains(.fullScreen) {
+                try await Task.sleep(for: .milliseconds(40))
+            }
+            XCTAssertFalse(window.styleMask.contains(.fullScreen))
+        }
     }
 
     func testSyntheticMirrorCallbacksDisplayVideoAndClear() async throws {
@@ -199,7 +272,13 @@ final class AirPlaySessionTests: XCTestCase {
         let data = try QualityBridge.sample()
         var config = s.service.settings
         config.debug = true
+        config.showStandby = true
         try s.service.save(config)
+        let standby = try XCTUnwrap(s.display.window)
+        standby.performClose(nil)
+        XCTAssertFalse(s.service.settings.showStandby)
+        XCTAssertNil(s.display.window)
+        XCTAssertTrue(s.airReady)
         let callback = try XCTUnwrap(s.air.onVideo)
         var pos = 0
         for i in 0..<6 {

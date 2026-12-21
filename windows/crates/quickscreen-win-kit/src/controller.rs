@@ -1,4 +1,5 @@
 mod profile;
+mod screens;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -75,6 +76,10 @@ impl Default for CastControllerConfig {
 }
 
 struct ControllerState {
+    screen_options: crate::DisplayOptions,
+    base_quality: StreamQualityTier,
+    pending_screen: Option<(String, crate::DisplayOptions)>,
+    remote: Option<quickscreen_core::session::DisplayState>,
     state: CastSessionState,
     last_error: Option<String>,
     telemetry: TelemetrySnapshot,
@@ -114,6 +119,25 @@ struct ControllerState {
 }
 
 impl ControllerState {
+    fn matched(
+        &self,
+        device: &DiscoveredDevice,
+        codec: Option<VideoCodec>,
+    ) -> Option<VirtualDisplayPreset> {
+        if let Some(remote) = &self.remote {
+            let s = remote.current.as_ref()?;
+            return device.resolve_pixels(
+                s.width,
+                s.height,
+                s.hz,
+                s.logical_width,
+                self.screen_options,
+                codec,
+            );
+        }
+        device.matched_display(self.screen_options, codec)
+    }
+
     fn report_video_target(&self, kbps: u32, timing: Option<(&FrameTiming, VideoRateReadback)>) {
         let Some(tx) = &self.video_profile else { return };
         tx.send_if_modified(|current| {
@@ -231,6 +255,10 @@ impl CastController {
             connection_history: Default::default(),
             rt_handle: Mutex::new(TokioHandle::try_current().ok()),
             inner: Mutex::new(ControllerState {
+                screen_options: Default::default(),
+                base_quality: Default::default(),
+                pending_screen: None,
+                remote: None,
                 state: CastSessionState::Idle,
                 last_error: None,
                 telemetry: TelemetrySnapshot::default(),
@@ -571,6 +599,13 @@ impl CastController {
             g.connect_operation_id = g.connect_operation_id.wrapping_add(1);
             let op_id = g.connect_operation_id;
             g.active_connect_owner_id = Some(op_id);
+            g.remote = None;
+            g.screen_options = g
+                .pending_screen
+                .as_ref()
+                .filter(|(id, _)| id == &device.id)
+                .map(|(_, options)| *options)
+                .unwrap_or_default();
             g.pending_connect_device_awaiting_window = None;
             g.pending_pin_plan = None;
             g.last_error = None;
@@ -1112,6 +1147,12 @@ impl CastController {
         }
 
         let result: Result<(), String> = async {
+            let driver_preset = self
+                .inner
+                .lock()
+                .unwrap()
+                .matched(&session.device, Some(session.codec))
+                .unwrap_or(plan.extend_preset);
             let (capture_target, desired_audio_scope, active_display_id, active_window) =
                 match plan.mode {
                     CastMode::Extend => {
@@ -1126,14 +1167,14 @@ impl CastController {
                                 .create_display(
                                     &session.device.id,
                                     &session.device.room_name,
-                                    plan.extend_preset,
+                                    driver_preset,
                                 )
                                 .map_err(|e| e.to_string())?;
                             handle.display_id
                         } else if let Some(existing) = self.virtual_display.active_display() {
                             self.inner.lock().unwrap().virtual_display_owner_op_id = Some(op_id);
                             self.virtual_display
-                                .update_preset(plan.extend_preset)
+                                .update_preset(driver_preset)
                                 .map_err(|e| e.to_string())?;
                             existing.display_id
                         } else {
@@ -1143,7 +1184,7 @@ impl CastController {
                                 .create_display(
                                     &session.device.id,
                                     &session.device.room_name,
-                                    plan.extend_preset,
+                                    driver_preset,
                                 )
                                 .map_err(|e| e.to_string())?;
                             handle.display_id
@@ -1280,6 +1321,7 @@ impl CastController {
                 )
             };
 
+            let (width, height, fps) = self.driver_dimensions(plan.mode, (width, height, fps));
             self.session_clock.reset();
             self.transport
                 .send_switch_mode(plan.mode, width, height, fps)
@@ -1495,6 +1537,15 @@ impl CastController {
         let maybe_update = {
             let mut g = self.inner.lock().unwrap();
             g.quality_tier = tier;
+            if let CastSessionState::Streaming { session } = &g.state {
+                let d = session.device.clone();
+                if g.matched(&d, Some(session.codec)).is_some() {
+                    g.screen_options.quality = Some(tier);
+                    if let Err(e) = self.save_screen(&g, &d) {
+                        g.last_error = Some(e);
+                    }
+                }
+            }
             let computed = g.active_session.as_ref().map(|session| {
                 (
                     StreamQualityTier::recommended_bitrate_kbps(
@@ -1920,12 +1971,27 @@ impl CastController {
         plan: CaptureTargetPlan,
     ) -> Result<(), String> {
         self.capture_runtime_handle();
-        let (width, height, fps, generation) = {
+        let remote = self.transport.display_state(&welcome.session_id).await;
+        let (width, height, fps, generation, driver_preset) = {
             let mut g = self.inner.lock().unwrap();
             if g.connect_operation_id != op_id
                 || !Self::plan_matches_current_selection_locked(&g, &plan)
             {
                 return Ok(());
+            }
+            if remote.as_ref().is_some_and(|r| r.current.is_none()) {
+                return Err("目标显示器已断开，请在接收端重新选择".into());
+            }
+            g.remote = remote;
+            g.base_quality = g.quality_tier;
+            if let Some((_, options)) = g.pending_screen.take().filter(|(id, _)| id == &device.id) {
+                g.screen_options = options;
+                if let Err(error) = self.save_screen(&g, &device) {
+                    g.last_error = Some(error)
+                }
+            } else {
+                g.screen_options = self.load_screen(&g, &device);
+                g.quality_tier = g.screen_options.quality.unwrap_or(g.base_quality);
             }
             let dims = Self::desired_resolution_locked(
                 &g,
@@ -1934,7 +2000,14 @@ impl CastController {
                 Some(welcome.selected_codec),
             );
             g.capture_generation = g.capture_generation.wrapping_add(1);
-            (dims.0, dims.1, dims.2, g.capture_generation)
+            (
+                dims.0,
+                dims.1,
+                dims.2,
+                g.capture_generation,
+                g.matched(&device, Some(welcome.selected_codec))
+                    .unwrap_or(plan.extend_preset),
+            )
         };
 
         let (capture_target, desired_audio_scope, active_display_id, active_window) =
@@ -1950,7 +2023,7 @@ impl CastController {
                     self.inner.lock().unwrap().virtual_display_owner_op_id = Some(op_id);
                     let handle = self
                         .virtual_display
-                        .create_display(&device.id, &device.room_name, plan.extend_preset)
+                        .create_display(&device.id, &device.room_name, driver_preset)
                         .map_err(|e| e.to_string())?;
                     (
                         CaptureTarget::Display {
@@ -2037,6 +2110,18 @@ impl CastController {
                 }
             };
 
+        let (width, height, fps) = self.driver_dimensions(plan.mode, (width, height, fps));
+        if plan.mode == CastMode::Extend
+            && matches!(driver_preset, VirtualDisplayPreset::Matched { .. })
+        {
+            self.transport
+                .send_switch_mode(plan.mode, width, height, fps)
+                .await
+                .map_err(|e| e.to_string())?;
+            if !self.check_pre_session_epoch(op_id, generation, &plan) {
+                return Ok(());
+            }
+        }
         let session = ActiveCastSession {
             device,
             session_id: welcome.session_id,
@@ -2103,7 +2188,9 @@ impl CastController {
         if let Some(history) = self.connection_history.get() {
             history.remember_connection(&session.device);
         }
+        let id = session.session_id.clone();
         self.inner.lock().unwrap().state = CastSessionState::Streaming { session };
+        self.watch_display(op_id, id);
         self.notify_change();
         Ok(())
     }
@@ -2472,6 +2559,8 @@ impl CastController {
             g.pending_connect_device_awaiting_window = None;
             g.capture_generation = g.capture_generation.wrapping_add(1);
             g.active_session = None;
+            g.switching_generation = None;
+            g.remote = None;
             g.video_profile = None;
             g.active_audio_scope = None;
             g.audio_share_status = AudioShareStatus::Off;
@@ -2897,6 +2986,8 @@ impl CastController {
             let d_owner = expected_display_op_id.or(g.virtual_display_owner_op_id);
             g.capture_generation = g.capture_generation.wrapping_add(1);
             g.active_session = None;
+            g.switching_generation = None;
+            g.remote = None;
             g.video_profile = None;
             g.active_audio_scope = None;
             g.audio_share_status = AudioShareStatus::Off;
@@ -2955,6 +3046,22 @@ impl CastController {
         }
     }
 
+    fn driver_dimensions(&self, mode: CastMode, requested: (u32, u32, u32)) -> (u32, u32, u32) {
+        if mode == CastMode::Extend {
+            if let Some(VirtualDisplayPreset::Matched {
+                width, height, hz, ..
+            }) = self.virtual_display.active_display().map(|d| d.preset)
+            {
+                return (
+                    width.min(requested.0),
+                    height.min(requested.1),
+                    hz.min(requested.2),
+                );
+            }
+        }
+        requested
+    }
+
     fn desired_resolution_locked(
         g: &ControllerState,
         plan: &CaptureTargetPlan,
@@ -2975,6 +3082,13 @@ impl CastController {
 
         match plan.mode {
             CastMode::Extend => {
+                if let Some(preset) = target_device.and_then(|d| g.matched(d, preferred_codec)) {
+                    return (
+                        preset.pixel_width(),
+                        preset.pixel_height(),
+                        preset.refresh_rate_hz(),
+                    );
+                }
                 let preset = plan.extend_preset.clamped(target_device);
                 let desired_w = preset.pixel_width();
                 let desired_h = preset.pixel_height();
@@ -3431,6 +3545,9 @@ impl AppCoordinator {
         let target_fingerprint = selected_device_id.as_deref()
             .and_then(|id| self.cert_store.expected_fingerprint(id, None)).unwrap_or_default();
         UiAppStateSnapshot {
+            display_match: active_or_target
+                .as_ref()
+                .and_then(|device| self.controller.display_match(device)),
             diagnostic_target: self.diagnostic_target.lock().unwrap().clone(),
             profile_status: profiles.status(selected_device_id.as_deref().unwrap_or_default(), &target_fingerprint).into(),
             profile_notice: profiles.notice.clone(),

@@ -122,10 +122,27 @@ public struct DevicePreferenceRecord: Codable, Sendable, Equatable {
     }
 }
 
+public struct DesktopPreference: Codable, Equatable, Sendable {
+    public var shortEdge: Int
+    public var scale: Int
+    public var quality: StreamQualityTier
+    public init(shortEdge: Int = 0, scale: Int = 0, quality: StreamQualityTier = .high) {
+        self.shortEdge = shortEdge
+        self.scale = scale
+        self.quality = quality
+    }
+}
+
 /// A failed write leaves both in-memory state and the last successfully saved file intact.
 @MainActor
 public final class DevicePreferences {
+    private struct Screens: Codable {
+        let fingerprint: String
+        var values: [String: DesktopPreference]
+    }
+
     private struct File: Codable {
+        var screens: [String: Screens]?
         var devices: [String: DevicePreferenceRecord] = [:]
         var defaults: CastPreferences?
     }
@@ -177,10 +194,33 @@ public final class DevicePreferences {
         try commit(next)
     }
 
-    public func clear(_ identity: DevicePreferenceIdentity) throws {
-        guard record(for: identity) != nil else { return }
+    public func screen(for identity: DevicePreferenceIdentity, displayID: String) -> DesktopPreference? {
+        guard let group = file.screens?[identity.id], group.fingerprint == identity.fingerprint,
+              let entry = group.values[displayID], [0,1080,1440,2160].contains(entry.shortEdge),
+              [0,100,150,200].contains(entry.scale) else { return nil }
+        return entry
+    }
+
+    public func saveScreen(_ preference: DesktopPreference, for identity: DevicePreferenceIdentity, displayID: String) throws {
+        guard !displayID.isEmpty, displayID.utf8.count <= 96 else { return }
         var next = file
-        next.devices.removeValue(forKey: identity.id)
+        var groups = next.screens ?? [:]
+        var group = groups[identity.id] ?? Screens(fingerprint: identity.fingerprint, values: [:])
+        if group.fingerprint != identity.fingerprint {
+            group = Screens(fingerprint: identity.fingerprint, values: [:])
+        }
+        group.values[displayID] = preference
+        groups[identity.id] = group
+        next.screens = groups
+        try commit(next)
+    }
+
+    public func clear(_ identity: DevicePreferenceIdentity) throws {
+        var next = file
+        if record(for: identity) != nil { next.devices.removeValue(forKey: identity.id) }
+        if next.screens?[identity.id]?.fingerprint == identity.fingerprint {
+            next.screens?.removeValue(forKey: identity.id)
+        }
         try commit(next)
     }
 

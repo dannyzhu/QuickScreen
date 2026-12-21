@@ -198,6 +198,18 @@ public final class MediaSendQueue: @unchecked Sendable {
         }
     }
 
+    /// A resize invalidates the video encoder but keeps the audio tap and timeline.
+    func clearPendingVideo() {
+        let previous = lock.withLock {
+            videoGeneration &+= 1
+            waitingForKeyframeSince = nil
+            videoQueue.removeAll(keepingCapacity: true)
+            defer { videoTask = nil }
+            return videoTask
+        }
+        previous?.cancel()
+    }
+
     /// Cancel the old capture's audio work without disturbing video.
     public func clearPendingAudio() {
         let previous = lock.withLock { invalidateAudioLocked(keepCapacity: true) }

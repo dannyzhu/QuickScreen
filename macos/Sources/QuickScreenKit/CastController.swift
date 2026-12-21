@@ -95,7 +95,8 @@ private struct CaptureTargetPlan: Sendable, Equatable {
     let window: ShareableWindowInfo?
     let mirrorDisplayID: UInt32?
     let mirrorAspectMode: MirrorAspectMode
-    let extendPreset: VirtualDisplayPreset
+    let requestedPreset: VirtualDisplayPreset
+    var extendPreset: VirtualDisplayPreset
     let mirrorResolutionPreset: MirrorResolutionPreset
     let windowResolutionPreset: MirrorResolutionPreset
     let audioEnabled: Bool
@@ -190,7 +191,29 @@ public final class CastController {
     @ObservationIgnored private var profileTask: Task<Void, Never>?
 
     private var graceTask: Task<Void, Never>?
-    private var activeSession: ActiveCastSession?
+    private var activeSession: ActiveCastSession? {
+        didSet { if activeSession == nil { clearRemoteDisplay() } }
+    }
+    public private(set) var remoteDisplay: DisplayState?
+    public private(set) var desktopShortEdge = 0
+    // A preset chosen before the handshake still applies when the receiver
+    // publishes its display. Explicit per-screen choices (including auto) win.
+    private var desktopScaleOverride: Int?
+    private var presetScale: Int {
+        switch selectedPreset {
+        case .uhd4KHiDPI: 200
+        case .uhd4K2KHiDPI: 150
+        case .uhd4K60: 100
+        default: 0
+        }
+    }
+    public var desktopScale: Int { desktopScaleOverride ?? presetScale }
+    @ObservationIgnored public var screenPreferences: DevicePreferences?
+    @ObservationIgnored private var desktopDefault: DesktopPreference?
+    @ObservationIgnored private var pendingDesktopEdit = false
+    @ObservationIgnored private var displayPoll: Task<Void, Never>?
+    @ObservationIgnored private var lastDisplayData: Data?
+
     private var activeAudioScope: AudioCaptureScope?
     private var captureGeneration: UInt64 = 0
     private var switchingGeneration: UInt64?
@@ -351,7 +374,106 @@ public final class CastController {
         }
     }
 
+    private func clearRemoteDisplay() {
+        displayPoll?.cancel()
+        displayPoll = nil
+        lastDisplayData = nil
+        remoteDisplay = nil
+    }
+
+    public func resetDesktopOptions() {
+        guard activeSession == nil else { return }
+        desktopScaleOverride = nil
+        desktopShortEdge = 0
+        pendingDesktopEdit = false
+        desktopDefault = nil
+    }
+
+    private func identity(_ device: DiscoveredDevice) -> DevicePreferenceIdentity? {
+        DevicePreferenceIdentity(device, verifiedFingerprint: certStore?.expectedFingerprint(for: device))
+    }
+
+    private var desktopOptions: DesktopPreference {
+        DesktopPreference(shortEdge: desktopShortEdge, scale: desktopScale, quality: qualityTier)
+    }
+
+    private func rememberDesktop() {
+        guard let device = activeSession?.device, let target = remoteDisplay?.current,
+              let owner = identity(device), let screenPreferences else { return }
+        do { try screenPreferences.saveScreen(desktopOptions, for: owner, displayID: target.id) }
+        catch { lastError = "无法保存目标显示器偏好。" }
+    }
+
+    private func loadDesktop(_ device: DiscoveredDevice) {
+        guard let target = remoteDisplay?.current else { return }
+        if desktopDefault == nil { desktopDefault = DesktopPreference(scale: presetScale, quality: qualityTier) }
+        if pendingDesktopEdit { return }
+        let saved = identity(device).flatMap { screenPreferences?.screen(for: $0, displayID: target.id) }
+        guard let pref = saved ?? desktopDefault else { return }
+        desktopScaleOverride = pref.scale
+        desktopShortEdge = pref.shortEdge
+        qualityTier = pref.quality
+    }
+
+    public func updateDesktop(shortEdge: Int? = nil, scale: Int? = nil) async {
+        let before = desktopOptions
+        if let shortEdge, [0,1080,1440,2160].contains(shortEdge) { desktopShortEdge = shortEdge }
+        if let scale, [0,100,150,200].contains(scale) { desktopScaleOverride = scale }
+        guard before != desktopOptions else { return }
+        guard case .streaming(let session) = state else {
+            pendingDesktopEdit = true
+            return
+        }
+        rememberDesktop()
+        if session.mode == .extend, let fit = desktopFit(for: session.device, codec: session.codec),
+           virtualDisplay.activeDisplay?.preset != fit.preset {
+            await switchMode(to: .extend)
+        }
+    }
+
+    public var activeDesktopFit: DesktopFit? {
+        guard case .streaming(let session) = state, session.mode == .extend,
+              case .matched(let fit) = virtualDisplay.activeDisplay?.preset else { return nil }
+        return fit
+    }
+
+    public func desktopFit(for device: DiscoveredDevice, codec: VideoCodec? = nil) -> DesktopFit? {
+        let target = remoteDisplay == nil ? device.displayHint : remoteDisplay?.current
+        let cap = (codec ?? activeSession?.codec).map { device.resolutionSpec(for: $0) } ?? device.resolutionSpec
+        return target?.fit(cap: cap, shortEdge: desktopShortEdge == 0 ? 2160 : desktopShortEdge,
+                           scalePercent: desktopScale)
+    }
+
+    public func selectRemoteDisplay(_ id: String) async {
+        guard case .streaming = state, let displays = remoteDisplay, displays.current?.id != id,
+              displays.choices.contains(where: { $0.id == id }) else { return }
+        do { try await transport.selectDisplay(id: id) }
+        catch { lastError = error.localizedDescription }
+    }
+
+    private func readDisplay() {
+        guard let data = transport.displayStateJSON(), data != lastDisplayData, data.count <= 65536,
+              let value = try? JSONDecoder().decode(DisplayState.self, from: data),
+              value.choices.count <= 32, value.current == nil || value.current?.fit() != nil else { return }
+        lastDisplayData = data
+        remoteDisplay = value
+    }
+
+    public func refreshRemoteDisplay() async {
+        guard switchingGeneration == nil, case .streaming(let session) = state else { return }
+        let previous = remoteDisplay?.current
+        readDisplay()
+        guard previous != remoteDisplay?.current, remoteDisplay?.current != nil, session.mode == .extend else { return }
+        let oldTier = qualityTier
+        if previous?.id != remoteDisplay?.current?.id { loadDesktop(session.device) }
+        if oldTier != qualityTier { updateQualityTier(to: qualityTier) }
+        guard let fit = desktopFit(for: session.device, codec: session.codec),
+              virtualDisplay.activeDisplay?.preset != fit.preset else { return }
+        await switchMode(to: .extend)
+    }
+
     public func connect(to device: DiscoveredDevice) async {
+        clearRemoteDisplay()
         let prevOwner = transportOwnerOpID
         let prevDisplayOwner = virtualDisplayOwnerOpID
         connectOperationID &+= 1
@@ -642,27 +764,36 @@ public final class CastController {
             refreshPhysicalDisplays()
         }
         selectedMode = newMode
-        let plan = makeCaptureTargetPlan(
+        if newMode == .extend && session.mode != .extend { loadDesktop(session.device) }
+        var plan = makeCaptureTargetPlan(
             mode: newMode,
             device: session.device,
             mirrorDisplayID: newMode == .mirror ? selectedMirrorDisplayID : nil,
             window: plannedWindow
         )
 
-        // Strict privacy & atomicity: STOP existing audio and screen capture FIRST before starting the new target.
+        // An extended-desktop resize keeps the same system audio scope. All
+        // other target changes must revoke both capture callbacks first.
+        let resize = session.mode == .extend && plan.mode == .extend && activeAudioScope == .systemGlobal
+            && audioToTVEnabled && primaryAudioGate.get()
         captureGeneration &+= 1
         let generation = captureGeneration
         switchingGeneration = generation
         defer {
             if switchingGeneration == generation { switchingGeneration = nil }
         }
-        setCaptureToken(nil)
-        primaryAudioGate.set(false)
-        fallbackAudioGate.set(false)
-        sendQueue.reset()
-        audioCapturer.stopCapture()
-        activeAudioScope = nil
-        audioShareStatus = .off
+        if resize {
+            setCaptureToken(ActiveCaptureToken(opID: opID, generation: generation))
+            sendQueue.clearPendingVideo()
+        } else {
+            setCaptureToken(nil)
+            primaryAudioGate.set(false)
+            fallbackAudioGate.set(false)
+            sendQueue.reset()
+            audioCapturer.stopCapture()
+            activeAudioScope = nil
+            audioShareStatus = .off
+        }
         await screenCapturer.stopCapture()
         guard connectOperationID == opID, captureGeneration == generation, activeSession != nil, planMatchesCurrentSelection(plan) else { return }
 
@@ -679,23 +810,23 @@ public final class CastController {
                     await destroyOwnedVirtualDisplayAsync(expectedOwner: opID)
                     guard connectOperationID == opID, captureGeneration == generation, activeSession != nil, planMatchesCurrentSelection(plan) else { return }
                     virtualDisplayOwnerOpID = opID
-                    let handle = try virtualDisplay.createDisplay(
-                        forDeviceID: session.device.id,
-                        name: session.device.roomName,
-                        preset: plan.extendPreset
-                    )
+                    let handle = try virtualDisplay.createDisplay(forDeviceID: session.device.id, name: session.device.roomName, preset: plan.extendPreset)
                     displayID = handle.displayID
                 } else if let existing = virtualDisplay.activeDisplay {
                     virtualDisplayOwnerOpID = opID
-                    try virtualDisplay.updatePreset(plan.extendPreset)
+                    do {
+                        try virtualDisplay.updatePreset(plan.extendPreset)
+                    } catch {
+                        guard case .matched = plan.extendPreset, session.mode == .extend,
+                              connectOperationID == opID, captureGeneration == generation else { throw error }
+                        try virtualDisplay.updatePreset(existing.preset)
+                        plan.extendPreset = existing.preset
+                        lastError = "系统无法启用新分辨率，已恢复原副屏 \(session.width)×\(session.height)。可选择较低档位。"
+                    }
                     displayID = existing.displayID
                 } else {
                     virtualDisplayOwnerOpID = opID
-                    let handle = try virtualDisplay.createDisplay(
-                        forDeviceID: session.device.id,
-                        name: session.device.roomName,
-                        preset: plan.extendPreset
-                    )
+                    let handle = try virtualDisplay.createDisplay(forDeviceID: session.device.id, name: session.device.roomName, preset: plan.extendPreset)
                     displayID = handle.displayID
                 }
                 captureTarget = .display(id: displayID)
@@ -789,14 +920,12 @@ public final class CastController {
                 return
             }
 
-            await configureAudioForActiveSession(
-                mode: plan.mode,
-                scope: desiredAudioScope,
-                appName: activeWindow?.appName,
-                audioEnabled: audioToTVEnabled,
-                opID: opID,
-                generation: generation
-            )
+            if !resize || !audioToTVEnabled {
+                await configureAudioForActiveSession(
+                    mode: plan.mode, scope: desiredAudioScope, appName: activeWindow?.appName,
+                    audioEnabled: audioToTVEnabled, opID: opID, generation: generation
+                )
+            }
             guard connectOperationID == opID, captureGeneration == generation, activeSession != nil, planMatchesCurrentSelection(plan) else {
                 if captureGeneration == generation {
                     await stopOwnedCaptureResources(expectedOpID: opID)
@@ -902,6 +1031,7 @@ public final class CastController {
 
     public func updateQualityTier(to tier: StreamQualityTier) {
         qualityTier = tier
+        if activeSession?.mode == .extend { rememberDesktop() }
         if let session = activeSession {
             let targetKbps = StreamQualityTier.recommendedBitrateKbps(
                 width: session.width,
@@ -1084,7 +1214,8 @@ public final class CastController {
             window: mode == .appWindow ? window : nil,
             mirrorDisplayID: mode == .mirror ? mirrorDisplayID : nil,
             mirrorAspectMode: mirrorAspectMode,
-            extendPreset: selectedPreset.clamped(to: device),
+            requestedPreset: selectedPreset,
+            extendPreset: desktopFit(for: device, codec: activeSession?.codec)?.preset ?? selectedPreset.clamped(to: device),
             mirrorResolutionPreset: mirrorResolutionPreset.clamped(to: device),
             windowResolutionPreset: windowResolutionPreset.clamped(to: device),
             audioEnabled: audioToTVEnabled
@@ -1095,7 +1226,7 @@ public final class CastController {
         guard selectedMode == plan.mode else { return false }
         switch plan.mode {
         case .extend:
-            return selectedPreset == plan.extendPreset
+            return selectedPreset == plan.requestedPreset
         case .mirror:
             if mirrorAspectMode != plan.mirrorAspectMode { return false }
             if mirrorResolutionPreset != plan.mirrorResolutionPreset { return false }
@@ -1209,7 +1340,12 @@ public final class CastController {
             throw CancellationError()
         }
 
-        let dims = desiredResolution(for: plan, targetDevice: device, preferredCodec: welcome.selectedCodec)
+        readDisplay()
+        if plan.mode == .extend { loadDesktop(device) }
+        var plan = plan
+        if plan.mode == .extend, let fit = desktopFit(for: device, codec: welcome.selectedCodec) {
+            plan.extendPreset = fit.preset
+        }
         captureGeneration &+= 1
         let generation = captureGeneration
 
@@ -1236,11 +1372,23 @@ public final class CastController {
                 }
             }
             virtualDisplayOwnerOpID = opID
-            let handle = try virtualDisplay.createDisplay(
-                forDeviceID: device.id,
-                name: device.roomName,
-                preset: plan.extendPreset
-            )
+            func create(_ preset: VirtualDisplayPreset) throws -> VirtualDisplayHandle {
+                try virtualDisplay.createDisplay(forDeviceID: device.id, name: device.roomName, preset: preset)
+            }
+            let handle: VirtualDisplayHandle
+            do {
+                handle = try create(plan.extendPreset)
+            } catch {
+                guard case .matched = plan.extendPreset, !(error is CancellationError),
+                      connectOperationID == opID, captureGeneration == generation,
+                      let target = remoteDisplay?.current ?? device.displayHint,
+                      let lower = target.fit(cap: device.resolutionSpec(for: welcome.selectedCodec),
+                                             shortEdge: 1080, scalePercent: 100),
+                      lower.preset != plan.extendPreset else { throw error }
+                handle = try create(lower.preset)
+                plan.extendPreset = lower.preset
+                lastError = "系统无法启用所选模式，已按原比例使用 \(lower.width)×\(lower.height)。"
+            }
             captureTarget = .display(id: handle.displayID)
             desiredAudioScope = .systemGlobal
             activeDisplayID = handle.displayID
@@ -1337,6 +1485,11 @@ public final class CastController {
             throw CancellationError()
         }
 
+        let dims = desiredResolution(for: plan, targetDevice: device, preferredCodec: welcome.selectedCodec)
+        if plan.mode == .extend, case .matched = plan.extendPreset {
+            try await transport.sendSwitchMode(mode: .extend, width: dims.width, height: dims.height, fps: dims.fps)
+            guard connectOperationID == opID, captureGeneration == generation else { throw CancellationError() }
+        }
         let session = ActiveCastSession(
             device: device,
             sessionID: welcome.sessionID,
@@ -1410,6 +1563,19 @@ public final class CastController {
         }
 
         state = .streaming(session: session)
+        if pendingDesktopEdit && plan.mode == .extend {
+            rememberDesktop()
+            pendingDesktopEdit = false
+        }
+        if remoteDisplay != nil {
+            displayPoll = Task { [weak self] in
+                while !Task.isCancelled {
+                    do { try await Task.sleep(for: .milliseconds(400)) } catch { return }
+                    guard let self, self.connectOperationID == opID else { return }
+                    await self.refreshRemoteDisplay()
+                }
+            }
+        }
         onConnected?(session.device)
     }
 
@@ -1468,11 +1634,14 @@ public final class CastController {
         primaryAudioGate.set(false)
         let gate = AtomicBoolBox(true)
         primaryAudioGate = gate
-        let token = ActiveCaptureToken(opID: opID, generation: generation)
+        let tokens = activeCaptureToken
         let queue = sendQueue
         do {
             try await audioCapturer.startCapture(scope: scope, muteLocalOutput: !dualAudioEnabled) { packet in
-                gate.ifEnabled { queue.enqueueAudio(packet, token: token) }
+                gate.ifEnabled {
+                    guard let current = tokens.get(), current.opID == opID else { return }
+                    queue.enqueueAudio(packet, token: current)
+                }
             }
             guard connectOperationID == opID, captureGeneration == generation, gate.get() else { return }
             activeAudioScope = scope
@@ -2030,6 +2199,7 @@ public final class CastController {
 
         switch plan.mode {
         case .extend:
+            if case .matched(let fit) = plan.extendPreset { return (fit.width, fit.height, fit.hz) }
             let preset = plan.extendPreset.clamped(to: resolvedDevice)
             let desiredW = preset.pixelWidth
             let desiredH = preset.pixelHeight

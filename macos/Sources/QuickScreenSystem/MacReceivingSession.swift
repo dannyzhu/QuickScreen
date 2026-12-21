@@ -30,7 +30,51 @@ public final class MacReceivingSession {
     @ObservationIgnored private var appliedVolume: Int?
     @ObservationIgnored private var appliedMute: Bool?
     public let display: ReceiverWindow
-    public private(set) var standbyHidden = false
+    private var route = ReceiverDisplayRoute()
+    private let lastScreenFile: URL
+    @ObservationIgnored var readMonitors: @MainActor () -> [ReceiverMonitor] = ReceiverMonitor.connected
+    @ObservationIgnored private var displayChange: Task<Void, Never>?
+    @ObservationIgnored private var enteredFullscreen = false
+    public var monitors: [ReceiverMonitor] { route.monitors }
+    public var displayState: DisplayState { route.state }
+
+    private func routeDisplay(fullscreen: Bool = false, select: String? = nil) {
+        let config = service.settings
+        let previous = route.lastAuto
+        let remote = route.remote
+        let switchToAuto = route.preference != config.outputScreen && config.outputScreen == "auto"
+        route.allowed = config.allowDisplaySelection
+        route.preference = config.outputScreen
+        route.update(readMonitors(), window: display.window?.frame, enteredFullscreen: fullscreen || switchToAuto)
+        if let select, source == "Direct" { _ = route.select(select) }
+        service.localScreens = route.monitors.map {
+            ["id": $0.id, "label": "\($0.name) · \($0.target.width)×\($0.target.height)"]
+        }
+        service.updateDisplayState(route.state)
+        display.followsWindow = config.outputScreen == "auto" && route.remote == nil && remote == nil
+        let wasUnavailable = display.screenUnavailable
+        display.screenID = route.current?.number ?? UInt32.max
+        if enabled, let id = route.lastAuto, id != previous || !FileManager.default.fileExists(atPath: lastScreenFile.path) {
+            try? Data(id.utf8).write(to: lastScreenFile, options: .atomic)
+        }
+        if wasUnavailable, !display.screenUnavailable, enabled {
+            if player.isActive { display.showMedia(player, fullscreen: display.presentation == .fullscreen) }
+            else if source.isEmpty { idle() }
+            else { service.requestKeyFrame() }
+        }
+    }
+
+    private func scheduleDisplayChange(entered: Bool) {
+        enteredFullscreen = enteredFullscreen || entered
+        displayChange?.cancel()
+        displayChange = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(1)) } catch { return }
+            guard let self else { return }
+            let fullscreen = self.enteredFullscreen && self.display.presentation == .fullscreen
+            self.enteredFullscreen = false
+            self.routeDisplay(fullscreen: fullscreen)
+        }
+    }
     public var wallpaper: URL? {
         didSet {
             service.hasLocalWallpaper = wallpaper != nil
@@ -39,7 +83,6 @@ public final class MacReceivingSession {
         }
     }
     public var nativeLogo: URL? { didSet { display.standbyLogo = service.logoURL ?? nativeLogo } }
-    public func showStandby() { standbyHidden = false; idle() }
     public let playback = DirectPlayback()
     // SwiftUI observes this snapshot, not the AVPlayer or decoder internals.
     public struct MediaControls: Equatable {
@@ -72,6 +115,7 @@ public final class MacReceivingSession {
 
     public init(directory: URL, display: ReceiverWindow = ReceiverWindow()) {
         self.display = display
+        lastScreenFile = directory.appendingPathComponent("last-output")
         let controller = ReceiverPlayer()
         player = controller
         dlna = MacDLNA(player: controller)
@@ -122,10 +166,16 @@ public final class MacReceivingSession {
         }
         display.onStop = { [weak self] in
             guard let self else { return }
-            if self.source.isEmpty { self.standbyHidden = true }
-            self.endSession()
+            if self.source.isEmpty && self.display.showingStandby {
+                self.service.dismissStandby()
+            } else {
+                self.endSession()
+            }
         }
-        display.onScreenUnavailable = { [weak self] in self?.stop() }
+        service.onSelectDisplay = { [weak self] id in self?.routeDisplay(select: id) }
+        display.onDisplayChange = { [weak self] fullscreen in self?.scheduleDisplayChange(entered: fullscreen) }
+        route.lastAuto = try? String(contentsOf: lastScreenFile, encoding: .utf8)
+        routeDisplay()
         player.canStart = { [weak self] in self?.canReceiveMedia == true }
         dlna.allowTakeover = { [weak self] in self?.service.settings.policy == .lastWins }
         dlna.allowed = { [weak self] in
@@ -141,7 +191,7 @@ public final class MacReceivingSession {
             }
             self.begin(self.dlna.ownsStream ? "DLNA" : "AirPlay")
             self.service.setExternal(true)
-            self.display.showMedia(self.player, fullscreen: self.service.settings.preferredDisplayMode == .fullscreen)
+            self.display.showMedia(self.player, fullscreen: self.display.presentation == .fullscreen)
             self.syncServices()
         }
         player.onEnd = { [weak self] in
@@ -256,7 +306,7 @@ public final class MacReceivingSession {
             // A sender can wait indefinitely before its first picture. Remove
             // the previous presentation synchronously, including a paused item.
             if service.settings.showStandby {
-                display.show(player: nil, fullscreen: service.settings.preferredDisplayMode == .fullscreen)
+                display.show(player: nil, fullscreen: display.presentation == .fullscreen)
             } else { display.hide() }
         }
         player.stop()
@@ -271,6 +321,8 @@ public final class MacReceivingSession {
         playback.stop()
         remote.revoke()
         source = name
+        routeDisplay()
+        route.casting = true
         restorePresentation()
         streamMetrics = ReceiverStreamMetrics()
         frameCount = 0
@@ -279,8 +331,8 @@ public final class MacReceivingSession {
 
     private func submit(_ image: CVPixelBuffer) {
         guard enabled, !source.isEmpty, !service.sending else { return }
-        if frameCount == 0 {
-            display.show(player: nil, fullscreen: service.settings.preferredDisplayMode == .fullscreen)
+        if frameCount == 0 || display.window == nil {
+            display.show(player: nil, fullscreen: display.presentation == .fullscreen)
         }
         guard display.display(image) else { streamMetrics.drop(); return }
         frameCount += 1
@@ -290,6 +342,9 @@ public final class MacReceivingSession {
     private func clear() {
         remote.revoke()
         source = ""
+        if route.remote != nil { display.hide() }
+        route.casting = false
+        routeDisplay()
         player.stop()
         updateHUD()
         streamMetrics = ReceiverStreamMetrics()
@@ -299,11 +354,13 @@ public final class MacReceivingSession {
         syncServices()
     }
 
-    // Context-menu changes belong to the current presentation. New casts
-    // and standby start with the saved defaults, including after a PiP cast.
+    // An existing native fullscreen Space belongs to the window, not the
+    // content being swapped. A new window still uses the saved mode.
     private func restorePresentation() {
         display.alwaysOnTop = service.settings.alwaysOnTop
-        applyPreferredDisplayMode()
+        if display.window == nil || display.presentation != .fullscreen {
+            applyPreferredDisplayMode()
+        }
     }
 
     public func applyPreferredDisplayMode() {
@@ -319,6 +376,7 @@ public final class MacReceivingSession {
 
     private func applySettings() {
         let config = service.settings
+        routeDisplay()
         updateStandbyPlaylist()
         let previous = display.standbyStyle
         if previous != config { display.standbyStyle = config }
@@ -339,7 +397,6 @@ public final class MacReceivingSession {
             playback.muted = config.muted
             player.muted = config.muted
         }
-        if !config.showStandby { standbyHidden = false }
         updateHUD()
     }
 
@@ -362,6 +419,16 @@ public final class MacReceivingSession {
             }
         }
         var values = systemMetrics.lines(window: display.window, host: service.endpoint?.host ?? "")
+        if let target = route.current?.target {
+            let mode = switch display.presentation {
+            case .window: "窗口"
+            case .fullscreen: "全屏"
+            case .pip: "画中画"
+            }
+            let policy = route.remote != nil ? "发送端选择" :
+                route.preference == "auto" ? "自动" : route.preference == "primary" ? "主屏" : "指定"
+            values[0] += " | 目标屏幕 \(target.width)×\(target.height) · 逻辑 \(target.logicalWidth)×\(target.logicalHeight) · \(mode) · \(policy)"
+        }
         if idle {
             values.append(status)
         } else if player.isActive {
@@ -426,14 +493,14 @@ public final class MacReceivingSession {
 
     private func idle() {
         guard source.isEmpty else { return }
-        if !paused, !standbyHidden, let d = service.endpoint, !service.sending,
+        if !paused, let d = service.endpoint, !service.sending,
            service.settings.showStandby {
             restorePresentation()
             display.standbyManagementURL = service.guideURL
             display.standbyPIN = service.temporaryPin
             display.standbyAirPlay = airReady
             display.standby(name: d.roomName, code: d.quickConnectCode ?? "", host: "\(d.host):\(d.port)",
-                            fullscreen: service.settings.preferredDisplayMode == .fullscreen, wallpaper: wallpaper)
+                            fullscreen: display.presentation == .fullscreen, wallpaper: wallpaper)
         } else { display.hide() }
         updateHUD()
     }
@@ -462,7 +529,6 @@ public final class MacReceivingSession {
         guard !enabled else { return }
         if let host { try service.start(host: host, port: port) }
         else { try service.startLAN() }
-        standbyHidden = false
         applySettings()
         requestedHost = host
         requestedPort = port
@@ -496,9 +562,9 @@ public final class MacReceivingSession {
         if airReady && !air.isRunning { syncServices() }
     }
 
-    isolated deinit { hudTicker?.cancel(); monitor?.cancel(); pendingURL?.cancel() }
+    isolated deinit { displayChange?.cancel(); hudTicker?.cancel(); monitor?.cancel(); pendingURL?.cancel() }
 
-    public func refresh() { syncServices() }
+    public func refresh() { routeDisplay(); syncServices() }
 
     public func stop() {
         monitor?.cancel()
