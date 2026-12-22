@@ -30,6 +30,7 @@ Options:
 
 Environment variables:
   SIGN_IDENTITY       Developer ID Application identity (default: Hangzhou Wujie Tongshun)
+  OPENSSL_SOURCE_ARCHIVE Optional local openssl-3.6.3.tar.gz (verified against a pinned hash)
   NOTARY_PROFILE      Keychain profile name for xcrun notarytool (required with --notarize)
 EOF
 }
@@ -148,6 +149,8 @@ fi
 # ---------------------------------------------------------------------------
 # 3. Resolve Version, Generate Xcode Project & Build Universal Release QuickScreen.app
 # ---------------------------------------------------------------------------
+log "Building Universal AirPlay helper"
+"$MACOS_DIR/AirPlayHelper/build-universal.sh" "$WORK_DIR"
 VERSION="$("$BUMP_SCRIPT")"
 log "Build version: ${VERSION}"
 
@@ -176,6 +179,8 @@ STAGE_DIR="$WORK_DIR/stage"
 mkdir -p "$STAGE_DIR"
 APP_PATH="$STAGE_DIR/QuickScreen.app"
 ditto "$BUILT_APP" "$APP_PATH"
+HELPER="$APP_PATH/Contents/Helpers/quickscreen-airplay"
+"$MACOS_DIR/AirPlayHelper/stage.sh" "$APP_PATH" "$WORK_DIR/quickscreen-airplay"
 xattr -cr "$APP_PATH"
 touch "$APP_PATH"
 
@@ -196,11 +201,19 @@ log "Signing QuickScreen.app inside-out"
 ENTITLEMENTS="$MACOS_DIR/Resources/QuickScreen.entitlements"
 SIGN_MODE="developer-id"
 
+sign_helper() {
+  local digest
+  codesign --force "$@" "$HELPER" || return 1
+  digest="$(shasum -a 256 "$HELPER" | awk '{print $1}')" || return 1
+  plutil -replace QSAirPlayHelperSHA256 -string "$digest" "$APP_PATH/Contents/Info.plist"
+}
+
 sign_with_developer_id() {
+  sign_helper --options runtime --timestamp --sign "$SIGN_IDENTITY" || return 1
   local fw
   for fw in "$APP_PATH/Contents/Frameworks"/*.framework; do
     [[ -d "$fw" ]] || continue
-    codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$fw"
+    codesign --force --options runtime --timestamp --sign "$SIGN_IDENTITY" "$fw" || return 1
   done
   codesign --force --options runtime --timestamp \
     --entitlements "$ENTITLEMENTS" \
@@ -209,6 +222,7 @@ sign_with_developer_id() {
 }
 
 sign_adhoc() {
+  sign_helper --sign -
   local fw
   for fw in "$APP_PATH/Contents/Frameworks"/*.framework; do
     [[ -d "$fw" ]] || continue
@@ -231,6 +245,10 @@ fi
 
 log "Verifying QuickScreen.app signature (mode: $SIGN_MODE)"
 codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+codesign --verify --strict "$HELPER"
+[[ "$(shasum -a 256 "$HELPER" | awk '{print $1}')" == \
+   "$(plutil -extract QSAirPlayHelperSHA256 raw "$APP_PATH/Contents/Info.plist")" ]] ||
+  fail "Signed AirPlay helper does not match the application manifest"
 
 # ---------------------------------------------------------------------------
 # 5. Package Compressed DMG + Sign + Optional Notarize + SHA-256

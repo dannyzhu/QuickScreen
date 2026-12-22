@@ -1,6 +1,6 @@
 # macOS AirPlay 接收辅助进程
 
-此组件供本机开发验证。自 v1.1.54 起，`scripts/build-macos-debug.sh` 生成的本地 arm64 Debug 应用与 DMG 内置接收组件。单独的 Xcode、SwiftPM 和正式发布构建不自动打包此组件。QuickScreen 启动时不会自动接收。仅在用户开启接收、允许 AirPlay 且无需 PIN 时启动独立子进程。关闭或父进程退出时，子进程释放监听端口并撤销 Bonjour 广播。请在可信局域网内使用。测试期间也会短暂注册 AirPlay 和 RAOP 服务。
+自 v1.1.54 起，`scripts/build-macos-debug.sh` 生成的本地 arm64 Debug 应用与 DMG 内置接收组件。自 v1.1.82 起，`scripts/build-dmg.sh` 也会内置 Universal 接收组件。单独的 Xcode、SwiftPM 构建仍需自行准备组件。QuickScreen 启动时不会自动接收。仅在用户开启接收、允许 AirPlay 且无需 PIN 时启动独立子进程。关闭或父进程退出时，子进程释放监听端口并撤销 Bonjour 广播。请在可信局域网内使用。测试期间也会短暂注册 AirPlay 和 RAOP 服务。
 
 ## 本机构建与安装
 
@@ -52,4 +52,8 @@ QS_TEST_INSTALLED_AIRPLAY=1 QS_LAN_TEST=1 swift test --filter AirPlaySessionTest
 - [libplist](../../android-tv/app/src/main/cpp/third_party/libplist/COPYING.LESSER) 随附 LGPL v2.1 许可文本。
 - 其他依赖包括本机 OpenSSL 3 的静态 libcrypto、系统 DNS-SD、AudioToolbox、CoreFoundation、Security 和 zlib。各依赖按其随附许可使用。
 
-构建产物仅用于本机验证。第三方源代码、许可、分发义务和签名需单独审核，当前不发布二进制文件。
+## Mac 正式包
+
+在仓库根目录运行 `scripts/build-dmg.sh --strict-release`。打包脚本校验 OpenSSL 3.6.3 源码归档的 SHA-256，分别构建 arm64 与 x86_64 接收组件，并检查动态依赖。可通过 `OPENSSL_SOURCE_ARCHIVE` 指定同一归档的绝对路径。应用先签名辅助程序，再将签名后的摘要写入 Info.plist，最后签名主程序。组件的许可文件位于 `Contents/Resources/AirPlayLicenses`。
+
+Developer ID 签名和 Apple 公证是两个步骤。提供钥匙串公证配置名后，打包时可设置 `NOTARY_PROFILE` 并加上 `--notarize`。已有签名的 DMG 也可直接提交公证，装订并验证票据后应重新计算 DMG 的 SHA-256。
