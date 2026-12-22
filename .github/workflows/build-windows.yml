@@ -6,6 +6,12 @@ on:
     paths:
       - "core/**"
       - "windows/**"
+      - "macos/AirPlayHelper/**"
+      - "android-tv/app/src/main/cpp/**"
+      - "scripts/prepare-win-*.sh"
+      - "scripts/verify-win-receiver.py"
+      - "scripts/build-windows.sh"
+      - "scripts/nsis-cleanup.py"
       - ".gitattributes"
       - "scripts/test-vdd-install.ps1"
       - "VERSION"
@@ -14,6 +20,12 @@ on:
     paths:
       - "core/**"
       - "windows/**"
+      - "macos/AirPlayHelper/**"
+      - "android-tv/app/src/main/cpp/**"
+      - "scripts/prepare-win-*.sh"
+      - "scripts/verify-win-receiver.py"
+      - "scripts/build-windows.sh"
+      - "scripts/nsis-cleanup.py"
       - ".gitattributes"
       - "scripts/test-vdd-install.ps1"
       - "VERSION"
@@ -72,23 +84,135 @@ jobs:
           git diff --exit-code -- internal/qsengine/qsengine_native.go internal/qsengine/rust/src/mygo.rs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           go tool mygo vet .
-          go test ./...
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Build native MyGo Windows x64 release
         working-directory: windows
         run: |
-          go tool mygo build -platform windows/amd64 -o build
+          go tool mygo build -platform windows/amd64 -skip-installer -o build
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Copy-Item ../android-tv/app/src/main/assets/licenses/Opus.txt build/windows-amd64/Opus.txt
+
+      - name: Test Go against the built Windows receiver engine
+        working-directory: windows
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          New-Item -Force -ItemType Directory .mygo/native/windows-amd64 | Out-Null
+          Copy-Item build/windows-amd64/Qsengine.dll .mygo/native/windows-amd64/ -Force
+          go test ./...
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          go test -tags receiverprobe ./internal/direct -run TestSilentReceiverProbe
+
+      - name: Prepare Bash build tools
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MSYS
+          path-type: inherit
+          install: make perl tar gzip xz diffutils coreutils curl unzip libarchive python
+
+      - name: Build and verify offline receiver components
+        shell: msys2 {0}
+        run: |
+          set -euo pipefail
+          tools=llvm-mingw-20261215-ucrt-x86_64
+          curl --fail -sSL --retry 3 -o "$tools.zip" "https://github.com/mstorsjo/llvm-mingw/releases/download/20261215/$tools.zip"
+          echo "3a8a99a53ba23f48e8f9c41214e3170a97aeb1b0b7d9dd2eb4e2c514669a2797  $tools.zip" | sha256sum -c -
+          unzip -q "$tools.zip"
+          export PATH="$PWD/$tools/bin:$PATH"
+          stage=windows/build/windows-amd64
+          sed -i 's/\r$//' scripts/prepare-win-*.sh windows/AirPlayHelper/build.sh
+          bash scripts/prepare-win-airplay.sh x64 "$stage"
+          bash scripts/prepare-win-player.sh x64 "$stage"
+          python3 scripts/verify-win-receiver.py x64 "$stage"
+
+      - name: Decode synthetic Direct and AirPlay mirror streams using the packaged Windows DLLs
+        working-directory: windows
+        shell: pwsh
+        env:
+          QS_TEST_WINDOWS_PLAYER: "1"
+          CGO_ENABLED: "0"
+        run: |
+          $probe = "build/windows-amd64/receiver-media-test.exe"
+          go test -tags receiverprobe -c -o $probe ./internal/player
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          try {
+            & $probe -test.run '^(TestDirectThroughToDecoder|TestMirror.*)$' -test.v -test.timeout 45s
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Remove-Item $probe -Force
+          }
+
+      - name: Check application quit with the receiver window
+        working-directory: windows
+        shell: pwsh
+        env:
+          QS_TEST_WINDOWS_PLAYER: "1"
+          CGO_ENABLED: "0"
+        run: |
+          $probe = "build/windows-amd64/receiver-quit-test.exe"
+          go test -tags receiverprobe -c -o $probe .
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          try {
+            & $probe -test.run '^TestReceiverWindowAllowsApplicationQuit$' -test.v -test.timeout 45s
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Remove-Item $probe -Force
+          }
+
+      - name: Exercise staged AirPlay helper on Windows
+        shell: pwsh
+        working-directory: windows
+        env:
+          QS_TEST_AIRPLAY_PIPE: "1"
+          CGO_ENABLED: "0"
+        run: |
+          $probe = "build/windows-amd64/receiver-pipe-test.exe"
+          go test -c -o $probe ./internal/airplay
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          try {
+            & $probe -test.run '^TestStagedHiddenHelperRemainsResponsive$' -test.v -test.timeout 20s
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Remove-Item $probe -Force
+          }
+          python -B AirPlayHelper/test_adapter.py build/windows-amd64/quickscreen-airplay.exe `
+            WindowsServiceTests.test_control_pipe_stays_open_after_ready `
+            WindowsServiceTests.test_screen_sender_can_read_device_info `
+            WindowsServiceTests.test_url_and_remote_controls `
+            WindowsServiceTests.test_announced_port_answers_rtsp_and_quits_on_parent_exit
+
+      - name: Package complete NSIS installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $nsis = "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
+          if (!(Test-Path $nsis)) { choco install nsis -y --no-progress }
+          $stage = (Resolve-Path 'windows/build/windows-amd64').Path
+          if (!(Test-Path "$stage\vdd\install-vdd.ps1")) {
+            Copy-Item windows/installer/vdd "$stage\vdd" -Recurse
+          }
+          $version = (Get-Content VERSION -Raw).Trim()
+          $icon = Join-Path $env:RUNNER_TEMP 'quickscreen.ico'
+          $cleanup = Join-Path $env:RUNNER_TEMP 'cleanup.nsh'
+          $installer = Join-Path $env:RUNNER_TEMP 'setup.exe'
+          Add-Type -AssemblyName System.Drawing
+          $png = [System.Drawing.Image]::FromFile((Resolve-Path 'windows/resources/icon.png').Path)
+          $small = [System.Drawing.Bitmap]::new($png,256,256)
+          $small.Save("$icon.png",[System.Drawing.Imaging.ImageFormat]::Png)
+          $small.Dispose()
+          $png.Dispose()
+          python -c "import struct,sys,pathlib;p=pathlib.Path(sys.argv[1]);b=pathlib.Path(str(p)+'.png').read_bytes();p.write_bytes(struct.pack('<HHHBBBBHHII',0,1,1,0,0,0,0,1,32,len(b),22)+b)" $icon
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/nsis-cleanup.py $stage $cleanup
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $nsis "/DPAYLOAD_CLEANUP=$cleanup" "/DAPP_ARCH=x64" "/DAPP_VERSION=$version" "/DSTAGE_DIR=$stage" "/DOUT_FILE=$installer" "/DICON_FILE=$icon" windows/installer/QuickScreen.nsi
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Move-Item $installer "$stage\QuickScreen-Windows-$version-x64-Setup.exe"
 
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
         with:
           name: quickscreen-windows-x64-mygo
-          path: |
-            windows/build/windows-amd64/QuickScreen.exe
-            windows/build/windows-amd64/Qsengine.dll
-            windows/build/windows-amd64/Opus.txt
-            windows/build/windows-amd64/*.exe
-            windows/build/windows-amd64/vdd/**
+          path: windows/build/windows-amd64/
           if-no-files-found: error

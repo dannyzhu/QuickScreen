@@ -42,6 +42,9 @@ func (a *App) TrayView(c *ui.Context, openMain func(), openQuickCode func(), qui
 
 			ui.Box(c).Height(1).Background(p.Border)
 
+			if a.OnReceive != nil {
+				a.trayReceiveView(c, p)
+			}
 			// Active session block OR quick connect device list with explicit Connect buttons
 			if a.Snap.IsActiveOrConnecting() {
 				devName := "电视"

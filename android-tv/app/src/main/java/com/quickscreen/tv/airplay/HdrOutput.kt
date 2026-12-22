@@ -50,6 +50,7 @@ internal fun needsNativeHdr(transfer: Int?, mime: String?, codecs: String?): Boo
 internal class HdrOutput(
     private val onNative: (() -> Unit)?,
     private val delegate: HlsPlaylistParserFactory = DefaultHlsPlaylistParserFactory(),
+    private val failedVariants: Set<String> = emptySet(),
 ) : HlsPlaylistParserFactory by delegate {
     val inspectSamples get() = onNative != null
     @Volatile var hasUhd = false
@@ -63,9 +64,17 @@ internal class HdrOutput(
     override fun createPlaylistParser(): ParsingLoadable.Parser<HlsPlaylist> {
         val parser = delegate.createPlaylistParser()
         return ParsingLoadable.Parser { uri, input ->
-            parser.parse(uri, input).also {
-                hdrIds = if (it is HlsMultivariantPlaylist) hdrVariantIds(it.tags) else emptySet()
-            }
+            val master = parser.parse(uri, input)
+            hdrIds = if (master is HlsMultivariantPlaylist) hdrVariantIds(master.tags) else emptySet()
+            if (master !is HlsMultivariantPlaylist || failedVariants.isEmpty()) return@Parser master
+            val kept = master.variants.filterNot { it.format.id in failedVariants }
+            if (kept.isEmpty()) return@Parser master
+            // Preserve original IDs/VIDEO-RANGE associations and all non-video renditions.
+            HlsMultivariantPlaylist(
+                master.baseUri, master.tags, kept, master.videos, master.audios, master.subtitles,
+                master.closedCaptions, master.muxedAudioFormat, master.muxedCaptionFormats,
+                master.hasIndependentSegments, master.variableDefinitions, master.sessionKeyDrmInitData,
+            )
         }
     }
 

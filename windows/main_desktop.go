@@ -26,7 +26,7 @@ var embeddedAppIconPNG []byte
 
 // version is the fallback app version (major.minor.patch) when not packaged
 // by mygo build (which injects mygo.json's "version" into mygo.App.Version()).
-var version = "1.1.53"
+var version = "1.1.77"
 
 func resolvedAppVersion() string {
 	if v := strings.TrimSpace(mygo.App.Version()); v != "" {
@@ -36,6 +36,7 @@ func resolvedAppVersion() string {
 }
 
 type desktop struct {
+	receiver *receiverController
 	a        *app.App
 	be       *app.EngineBackend
 	main     *mygo.Window
@@ -154,7 +155,7 @@ func main() {
 		demo := slices.Contains(os.Args[1:], "--demo") || os.Getenv("QUICKSCREEN_DEMO") == "1"
 		initialSnap, err := d.be.Start(resolvedAppVersion(), demo, func(snap app.Snapshot) {
 			if d.a != nil {
-				d.a.ApplySnapshot(snap)
+				d.acceptSnapshot(snap)
 			}
 		})
 		if err != nil {
@@ -198,7 +199,14 @@ func main() {
 			_ = d.main.SetIcon(iconBytes)
 		}
 		d.main.SetSkipTaskbar(initialSnap.TrayOnlyMode)
-		d.main.OnFocus(d.a.RefreshServer)
+		if !demo {
+			d.setupReceiver()
+		}
+		d.main.OnFocus(func() {
+			if d.receiver != nil {
+				d.receiver.send("status", nil)
+			}
+		})
 
 		// Closing the main window hides to system tray so active casts stay alive.
 		d.main.OnClose(func(e *mygo.CloseEvent) {

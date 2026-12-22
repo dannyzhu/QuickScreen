@@ -21,6 +21,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdbool.h>
+#include <time.h>
 #include <assert.h>
 
 #include "raop.h"
@@ -35,6 +36,14 @@ typedef enum playlist_type_e {
 
 struct media_item_s {
     char *uri;
+    int request_id;
+    bool failed;
+    const char *line;
+    int priority;
+    bool video, audio, preferred;
+    // Attribute spans in the immutable, locally rewritten master.
+    const char *group;
+    size_t group_len;
     char *playlist;
     int num;
     int count;
@@ -55,6 +64,9 @@ struct airplay_video_s {
     const char *lang;
     const char *lang_subtitles;
     const char *lang_system;
+    uint64_t fcup_begin_ms;
+    int startup_ms, inflight;
+    bool started;
     int next_uri;
     int FCUP_RequestID;
     float start_position_seconds;
@@ -972,7 +984,251 @@ void destroy_media_data_store(airplay_video_t *airplay_video) {
         }
     }
     free (media_data_store);
+    airplay_video->media_data_store = NULL;
     airplay_video->num_uri = 0;
+}
+
+static uint64_t fcup_now_ms(void) {
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now)) return 0;
+    return (uint64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+bool fcup_cache_complete(const airplay_video_t *v) {
+    if (!v->uri_prefix) return true; // direct HTTP playback
+    if (!v->started || v->inflight || v->next_uri != v->num_uri) return false;
+    for (int i = 0; i < v->num_uri; ++i)
+        if (v->media_data_store[i].failed) return false;
+    return true;
+}
+
+void begin_fcup(airplay_video_t *video) {
+    video->next_uri = 0;
+    video->started = false;
+    video->fcup_begin_ms = fcup_now_ms();
+}
+
+int fcup_start_ms(const airplay_video_t *video) {
+    return video->started ? video->startup_ms : -1;
+}
+
+static bool fcup_path_matches(const airplay_video_t *v, const media_item_t *item,
+                              const char *path, size_t n) {
+    size_t prefix = strlen(v->uri_prefix);
+    return !strncmp(item->uri, v->uri_prefix, prefix) &&
+           strlen(item->uri + prefix) == n && !memcmp(item->uri + prefix, path, n);
+}
+
+bool fcup_pending(const airplay_video_t *v, const char *path) {
+    for (int i = 0; i < v->num_uri; i++) {
+        const media_item_t *item = v->media_data_store + i;
+        if (fcup_path_matches(v, item, path, strlen(path))) return !item->playlist && !item->failed;
+    }
+    return false;
+}
+
+static bool same_audio(const media_item_t *video, const media_item_t *audio) {
+    return video->group_len && audio->audio && video->group_len == audio->group_len &&
+           !memcmp(video->group, audio->group, video->group_len);
+}
+
+static media_item_t *fcup_local_item(airplay_video_t *v, const char *uri, size_t n) {
+    size_t prefix = strlen(v->local_uri_prefix);
+    if (n <= prefix || memcmp(uri, v->local_uri_prefix, prefix)) return NULL;
+    for (int i = 0; i < v->num_uri; i++) {
+        media_item_t *item = v->media_data_store + i;
+        if (fcup_path_matches(v, item, uri + prefix, n - prefix)) return item;
+    }
+    return NULL;
+}
+
+// The playlist's order remains the player's choice. Only change FCUP request
+// order, so subtitles and extra languages cannot block the first playable pair.
+static void plan_fcup(airplay_video_t *v) {
+    const char *line = v->master_playlist;
+    if (!line || !v->uri_prefix) return;
+    media_item_t *first = NULL;
+    for (; *line;) {
+        const char *lf = strchr(line, '\n');
+        const char *end = lf ? lf : line + strlen(line);
+        const char *next = lf ? lf + 1 : end;
+        if (end > line && end[-1] == '\r') end--;
+        bool stream = !strncmp(line, "#EXT-X-STREAM-INF:", 18);
+        bool media = !strncmp(line, EXT_X_MEDIA, strlen(EXT_X_MEDIA));
+        if (stream || media) {
+            const char *attrs = line + (stream ? 18 : strlen(EXT_X_MEDIA));
+            hls_attr_t a, group = {0};
+            bool audio = false, preferred = false, avc = false;
+            int height = 0;
+            media_item_t *item = NULL;
+            while (next_hls_attr(&attrs, end, &a) == 1) {
+                if (hls_attr_is(&a, stream ? "AUDIO" : "GROUP-ID")) group = a;
+                if (hls_attr_is(&a, "TYPE")) audio = hls_value_is(&a, "AUDIO");
+                if (hls_attr_is(&a, "DEFAULT")) preferred = hls_value_is(&a, "YES");
+                if (hls_attr_is(&a, "URI") && a.value_len > 2 && a.value[0] == '"')
+                    item = fcup_local_item(v, a.value + 1, a.value_len - 2);
+                if (hls_attr_is(&a, "RESOLUTION")) {
+                    const char *x = memchr(a.value, 'x', a.value_len);
+                    if (x && a.stop - x <= 6) height = (int)strtol(x + 1, NULL, 10);
+                }
+                if (hls_attr_is(&a, "CODECS")) {
+                    for (const char *p = a.value; a.stop - p >= 4; ++p)
+                        if (!memcmp(p, "avc1", 4) || !memcmp(p, "avc3", 4)) avc = true;
+                }
+            }
+            if (stream) {
+                size_t len = strcspn(next, "\r\n");
+                item = fcup_local_item(v, next, len);
+            }
+            if (item) item->line = line;
+            if (item && (stream || audio)) {
+                item->group = group.value;
+                item->group_len = group.value_len;
+                item->video = stream;
+                item->audio = !stream;
+                item->preferred = preferred;
+                if (stream) {
+                    item->priority = (height == 1080 ? 6 : height == 720 ? 5 : height > 1080 ? 3 : 2)
+                                     + (avc && height <= 1080 ? 2 : 0);
+                    if (!first || first->priority < item->priority) first = item;
+                } else item->priority = 1;
+            }
+        }
+        line = next;
+    }
+    if (!first) return;
+    media_item_t *audio = NULL;
+    for (int i = 0; i < v->num_uri; ++i) {
+        media_item_t *item = v->media_data_store + i;
+        if (same_audio(first, item) && (!audio || item->preferred)) audio = item;
+    }
+    if (audio) audio->priority = 10;
+    first->priority = 9;
+    // Stable sort. References by index are created only after this step.
+    for (int i = 1; i < v->num_uri; ++i) {
+        media_item_t item = v->media_data_store[i];
+        int j = i;
+        while (j && item.priority > v->media_data_store[j-1].priority) {
+            v->media_data_store[j] = v->media_data_store[j-1];
+            --j;
+        }
+        v->media_data_store[j] = item;
+    }
+    for (int i = 0; i < v->num_uri; ++i) v->media_data_store[i].num = i;
+}
+
+// The reverse HTTP connection and /action callbacks run on the same event
+// loop. Keep at most two requests outstanding. Never wait here for a reply.
+int fcup_next_request(airplay_video_t *v) {
+    if (v->next_uri >= v->num_uri || v->inflight >= 2) return -1;
+    int idx = v->next_uri++;
+    v->media_data_store[idx].request_id = get_next_FCUP_RequestID(v);
+    v->inflight++;
+    return idx;
+}
+
+int fcup_request_id(const airplay_video_t *v, int idx) {
+    return v->media_data_store[idx].request_id;
+}
+
+int fcup_match_response(airplay_video_t *v, const char *url, int request_id) {
+    for (int i = 0; i < v->next_uri; i++) {
+        media_item_t *item = v->media_data_store + i;
+        if (!item->request_id || (request_id && request_id != item->request_id)) continue;
+        if (!strcmp(url, item->uri)) return i;
+    }
+    return -1;
+}
+
+void fcup_complete(airplay_video_t *v, int idx, char *playlist) {
+    media_item_t *item = v->media_data_store + idx;
+    item->request_id = 0;
+    v->inflight--;
+    float duration;
+    bool endlist;
+    int count = playlist ? analyze_media_playlist(playlist, &duration, &endlist) : 0;
+    if (count && store_media_playlist(v, playlist, &count, &duration, &endlist, idx) >= 0)
+        return;
+    free(playlist);
+    item->failed = true;
+    // Losing the default audio must not make the player wait for every
+    // video variant before the next language in that group is requested.
+    if (item->audio && !v->started) {
+        for (int i = v->next_uri; i < v->num_uri; ++i) {
+            media_item_t *candidate = v->media_data_store + i;
+            if (!same_audio(item, candidate)) continue;
+            media_item_t *next = v->media_data_store + v->next_uri;
+            media_item_t saved = *candidate;
+            *candidate = *next;
+            *next = saved;
+            candidate->num = i;
+            next->num = v->next_uri;
+            break;
+        }
+    }
+}
+
+// Exclude known failures from subsequent master reads. Preserve outstanding
+// tracks for adaptive switching, including the original subtitle attributes.
+char *fcup_copy_master(airplay_video_t *v) {
+    if (!v->master_playlist) return NULL;
+    char *copy = strdup(v->master_playlist);
+    if (!copy) return NULL;
+    const char *src = v->master_playlist;
+    char *out = copy;
+    while (*src) {
+        const char *next = strchr(src, '\n');
+        next = next ? next+1 : src+strlen(src);
+        bool drop = false;
+        for (int i = 0; i < v->num_uri; ++i) {
+            media_item_t *item = v->media_data_store + i;
+            if (item->line != src) continue;
+            drop = item->failed;
+            if (item->video) {
+                bool external = false, available = false;
+                for (int j = 0; j < v->num_uri; ++j) {
+                    media_item_t *audio = v->media_data_store + j;
+                    if (!same_audio(item, audio)) continue;
+                    external = true;
+                    if (!audio->failed) available = true;
+                }
+                if (external && !available) drop = true;
+                if (drop) {
+                    const char *lf = strchr(next, '\n');
+                    next = lf ? lf + 1 : next + strlen(next);
+                }
+            }
+            break;
+        }
+        if (!drop) {
+            memcpy(out, src, next-src);
+            out += next-src;
+        }
+        src = next;
+    }
+    *out = 0;
+    return copy;
+}
+
+bool fcup_start_ready(airplay_video_t *v) {
+    if (v->started || !v->num_uri) return false;
+    media_item_t *items = v->media_data_store;
+    bool playable = false;
+    for (int i = 0; i < v->num_uri && !playable; ++i) {
+        if (!items[i].video || !items[i].playlist) continue;
+        bool external = false;
+        for (int j = 0; j < v->num_uri; ++j) {
+            if (!same_audio(items+i, items+j)) continue;
+            external = true;
+            if (items[j].playlist) playable = true;
+        }
+        if (!external) playable = true;
+    }
+    // For nonstandard masters with no identifiable video retain legacy behavior.
+    if (!playable && (v->next_uri < v->num_uri || v->inflight)) return false;
+    v->started = true;
+    v->startup_ms = (int)(fcup_now_ms() - v->fcup_begin_ms);
+    return true;
 }
 
 void create_media_data_store(airplay_video_t * airplay_video, char ** uri_list, int num_uri) {  
@@ -995,6 +1251,7 @@ void create_media_data_store(airplay_video_t * airplay_video, char ** uri_list, 
     }
     airplay_video->media_data_store = media_data_store;
     airplay_video->num_uri = num_uri;
+    plan_fcup(airplay_video);
 }
 
 // Parses H.264 hex level to deduce FPS if FRAME-RATE tag is missing
@@ -1281,15 +1538,6 @@ int store_media_playlist(airplay_video_t *airplay_video, char * media_playlist, 
     } else if (media_data_store[num].playlist) {
         return -2;
     }
-    /* dont store duplicate media paylists */
-    for (int i = 0; i < num ; i++) {
-        if (strcmp(media_data_store[i].uri, media_data_store[num].uri) == 0) {
-            assert(strcmp(media_data_store[i].playlist, media_playlist) == 0);
-            media_data_store[num].num = i;
-            free (media_playlist);
-            return 1;
-        }
-    }
     media_item_t *media_item = &media_data_store[num];
     media_item->playlist = media_playlist;
     media_item->count = *count;
@@ -1305,7 +1553,7 @@ char * get_media_playlist(airplay_video_t *airplay_video, int *count, float *dur
         return NULL;
     }
     for (int i = 0; i < airplay_video->num_uri; i++) {
-        if (strstr(media_data_store[i].uri, uri)) {
+        if (fcup_path_matches(airplay_video, &media_data_store[i], uri, strlen(uri))) {
             *count = media_data_store[media_data_store[i].num].count;
             *duration = media_data_store[media_data_store[i].num].duration;
             return media_data_store[media_data_store[i].num].playlist;
@@ -1357,7 +1605,7 @@ int create_media_uri_table(const char *url_prefix, const char *master_playlist_d
             return 1;
         }
         end += sizeof("m3u8");
-        count++;
+        if (++count > 256) return -1;
         ptr = strstr(end, url_prefix);
     }
     table  = (char **)  calloc(count, sizeof(char *));
@@ -1383,9 +1631,10 @@ int create_media_uri_table(const char *url_prefix, const char *master_playlist_d
             exit(1);
         }
 	    memcpy(uri , ptr, len);
-        table[count] = uri;
-        uri =  NULL;	
-	    count ++;
+        int i = 0;
+        while (i < count && strcmp(uri, table[i])) ++i;
+        if (i == count) table[count++] = uri;
+        else free(uri);
 	    ptr = strstr(end, url_prefix);
     }
     *num_uri = count;

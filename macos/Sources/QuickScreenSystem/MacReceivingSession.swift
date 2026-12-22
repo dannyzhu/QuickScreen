@@ -17,7 +17,7 @@ public final class MacReceivingSession {
     public let service: MacReceiver
     public let player: ReceiverPlayer
     public let dlna: MacDLNA
-    public let air = MacAirPlay()
+    public let air: MacAirPlay
     public private(set) var dlnaReady = false
     public private(set) var airReady = false
     private var protocolName = ""
@@ -113,7 +113,8 @@ public final class MacReceivingSession {
         return source.isEmpty ? "等待投屏" : "正在接收 · " + source
     }
 
-    public init(directory: URL, display: ReceiverWindow = ReceiverWindow()) {
+    public init(directory: URL, display: ReceiverWindow = ReceiverWindow(), air: MacAirPlay = MacAirPlay()) {
+        self.air = air
         self.display = display
         lastScreenFile = directory.appendingPathComponent("last-output")
         let controller = ReceiverPlayer()
@@ -441,7 +442,8 @@ public final class MacReceivingSession {
             values += streamMetrics.lines(direct: direct, picture: display.pictureSize, output: frameCount,
                                           playback: direct?.audioEnabled == true ? playback.playbackStats : nil)
         }
-        let text = ReceiverHUD.text(values, standby: idle, direct: source == "Direct" && !player.isActive)
+        let text = ReceiverHUD.text(values, standby: idle, direct: source == "Direct" && !player.isActive,
+                                    startup: source == "AirPlay" ? player.startupHUD : nil)
         if display.debugText != text { display.debugText = text }
     }
 

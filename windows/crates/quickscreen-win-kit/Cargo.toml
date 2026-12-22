@@ -17,3 +17,8 @@ tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-threa
 
 [dev-dependencies]
 tempfile = "3"
+
+# Windows ARM64 has NEON. libopus' runtime ARM probe lacks a MinGW
+# implementation, so let opusic-sys use the target's static features.
+[target.'cfg(all(windows, target_arch = "aarch64", target_env = "gnu"))'.dependencies]
+opusic-sys = { version = "0.7.9", features = ["no-runtime-feature-detection"] }

@@ -30,6 +30,7 @@
 		1E78B26D108FA7E07DC774CD /* alpine.jpg in Resources */ = {isa = PBXBuildFile; fileRef = A505FAE3999B33342FBDCF55 /* alpine.jpg */; };
 		1F589C7DCCAF54B511B377B4 /* CoreBridge.framework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = F6CE4BA51618F1DB4F4AF9CC /* CoreBridge.framework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 		200602DE546511D73AC4B542 /* ReceiverPlayerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DB04DE32EFA475D3AA889DA8 /* ReceiverPlayerTests.swift */; };
+		206D833571D48EA7F5A031CD /* AirPlayRecoveryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A4C1235624F049AEB2C51957 /* AirPlayRecoveryTests.swift */; };
 		215D7F4F59B91CA405A45761 /* ShareableWindowEnumerator.swift in Sources */ = {isa = PBXBuildFile; fileRef = E4B028B83B9DEDB6BE604883 /* ShareableWindowEnumerator.swift */; };
 		22BA1966EE4E3AA2A356362B /* MacReceiver.swift in Sources */ = {isa = PBXBuildFile; fileRef = CD8CC48303141AFC2E12438B /* MacReceiver.swift */; };
 		2428B51F31194F2305486736 /* SenderTools.swift in Sources */ = {isa = PBXBuildFile; fileRef = 739CCB5320A133EFB29AE01E /* SenderTools.swift */; };
@@ -56,6 +57,7 @@
 		3DF7FE8329DA1D959D5A0793 /* CoreBridge.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = F6CE4BA51618F1DB4F4AF9CC /* CoreBridge.framework */; };
 		4374659E71B1EDF084785AB1 /* ReceiverSettingsPage.swift in Sources */ = {isa = PBXBuildFile; fileRef = E4D2BA24AC180A3E181FD137 /* ReceiverSettingsPage.swift */; };
 		44EBB9E4A4000506751BCEC4 /* Module.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3C41AD188AF35321E991B03B /* Module.swift */; };
+		469E595724EF6CA3824AB3D3 /* ReceiverStartupMetrics.swift in Sources */ = {isa = PBXBuildFile; fileRef = E3F5B55D08213F5E54D4AF01 /* ReceiverStartupMetrics.swift */; };
 		497A27FE3DE65F035EC6B52D /* QuickScreenKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = F672A24B4EFADDF8BE23D9B0 /* QuickScreenKit.framework */; };
 		4BB975DCFF19EC9B5A2488F2 /* QuickScreenSystem.framework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = 69A1E8E37C6DDEF5F49E027B /* QuickScreenSystem.framework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 		4D9B5CE2C05064E2C038E036 /* MacAirPlay.swift in Sources */ = {isa = PBXBuildFile; fileRef = A41F4B9CDEE81E81AC64BD46 /* MacAirPlay.swift */; };
@@ -352,6 +354,7 @@
 		9B97C2EE1C0A911221A1ECA0 /* coast.jpg */ = {isa = PBXFileReference; lastKnownFileType = image.jpeg; path = coast.jpg; sourceTree = "<group>"; };
 		A336A408F356CEDC990D96CD /* VirtualDisplayManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VirtualDisplayManager.swift; sourceTree = "<group>"; };
 		A41F4B9CDEE81E81AC64BD46 /* MacAirPlay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacAirPlay.swift; sourceTree = "<group>"; };
+		A4C1235624F049AEB2C51957 /* AirPlayRecoveryTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AirPlayRecoveryTests.swift; sourceTree = "<group>"; };
 		A505FAE3999B33342FBDCF55 /* alpine.jpg */ = {isa = PBXFileReference; lastKnownFileType = image.jpeg; path = alpine.jpg; sourceTree = "<group>"; };
 		A78F98F8CD455816432757DD /* ReceiverPageTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReceiverPageTests.swift; sourceTree = "<group>"; };
 		A85A6CCA34C6282AE18B1CDE /* WireProtocolTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WireProtocolTests.swift; sourceTree = "<group>"; };
@@ -382,6 +385,7 @@
 		E108050B6D6C05D65B793E7E /* DisplayFit.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DisplayFit.swift; sourceTree = "<group>"; };
 		E2A1C9296430DF79750D3AC3 /* DisplayFitTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DisplayFitTests.swift; sourceTree = "<group>"; };
 		E2D4E1904A32A1DF54072666 /* DirectVideoProfileTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectVideoProfileTests.swift; sourceTree = "<group>"; };
+		E3F5B55D08213F5E54D4AF01 /* ReceiverStartupMetrics.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReceiverStartupMetrics.swift; sourceTree = "<group>"; };
 		E4B028B83B9DEDB6BE604883 /* ShareableWindowEnumerator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareableWindowEnumerator.swift; sourceTree = "<group>"; };
 		E4D2BA24AC180A3E181FD137 /* ReceiverSettingsPage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReceiverSettingsPage.swift; sourceTree = "<group>"; };
 		E5DA7F57D9767366642AD780 /* ReceiverHUD.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReceiverHUD.swift; sourceTree = "<group>"; };
@@ -497,6 +501,7 @@
 				9AF007786589EF6CDE7C0C2C /* ReceiverSettingsLogic.swift */,
 				E4D2BA24AC180A3E181FD137 /* ReceiverSettingsPage.swift */,
 				CB27B4FC5E7FCBBF99833AF7 /* ReceiverSettingsStyle.swift */,
+				E3F5B55D08213F5E54D4AF01 /* ReceiverStartupMetrics.swift */,
 				8F8E9F6D6E7C2FAE6534B365 /* ReceiverStreamMetrics.swift */,
 				ECD9EEF5ED028C71894D8F8A /* ReceiverSystemMetrics.swift */,
 				3673D6EE043C17B968ECEB90 /* ReceiverWindow.swift */,
@@ -555,6 +560,7 @@
 		6C1D2BD0218DEF88BC16887D /* QuickScreenSystemTests */ = {
 			isa = PBXGroup;
 			children = (
+				A4C1235624F049AEB2C51957 /* AirPlayRecoveryTests.swift */,
 				C2324B5B0971AA87311419AB /* AirPlaySessionTests.swift */,
 				3BE29EA05F696382AF13513F /* DirectPlaybackTests.swift */,
 				C203406D726F445A229A650A /* MacAirPlayTests.swift */,
@@ -1070,6 +1076,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				206D833571D48EA7F5A031CD /* AirPlayRecoveryTests.swift in Sources */,
 				2D4BD1EA32738562A55E8ACC /* AirPlaySessionTests.swift in Sources */,
 				92E39683C1C5926BE12FF3A5 /* DirectPlaybackTests.swift in Sources */,
 				E9E0F8C7A99FE531B6C11C37 /* MacAirPlayTests.swift in Sources */,
@@ -1131,6 +1138,7 @@
 				F4EE0CF23344CC47B500F6E4 /* ReceiverSettingsLogic.swift in Sources */,
 				4374659E71B1EDF084785AB1 /* ReceiverSettingsPage.swift in Sources */,
 				64CD00C43690F7717719A729 /* ReceiverSettingsStyle.swift in Sources */,
+				469E595724EF6CA3824AB3D3 /* ReceiverStartupMetrics.swift in Sources */,
 				1D9493E3A735CF2E82BF1D9E /* ReceiverStreamMetrics.swift in Sources */,
 				3B18AE18E973CEC5790C5718 /* ReceiverSystemMetrics.swift in Sources */,
 				7B640DF7835DCFC6642CB8A5 /* ReceiverWindow.swift in Sources */,

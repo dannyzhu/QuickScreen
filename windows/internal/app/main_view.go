@@ -13,6 +13,26 @@ func (a *App) View(c *ui.Context) {
 	c.Root().Background(p.Panel)
 
 	ui.Column(c).Fill().Background(p.Panel).Children(func() {
+		if a.OnReceive != nil {
+			ui.Row(c).FillWidth().Center().PaddingY(7).Children(func() {
+				ui.Box(c).Width(244).Children(func() {
+					label := "接收"
+					if a.Receive.Enabled {
+						label = "接收 · 运行中"
+					}
+					active := "send"
+					if a.receivingTab {
+						active = "receive"
+					}
+					segmentedBar(c, "tabs", []segOption{{"send", "发送"}, {"receive", label}}, active, func(id string) { a.receivingTab = id == "receive" })
+				})
+			})
+			ui.Box(c).Height(1).Background(p.Border)
+			if a.receivingTab {
+				a.receiveView(c, p)
+				return
+			}
+		}
 		ui.Row(c).Grow(1).MinHeight(0).AlignItems(ui.Stretch).Children(func() {
 			a.sidebarView(c, p)
 			ui.Box(c).Width(1).Shrink(0).Background(p.Border)
@@ -83,7 +103,9 @@ func (a *App) sidebarView(c *ui.Context, p *Palette) {
 					}
 				})
 			})
-			a.serverCard(c, p)
+			if a.OnReceive == nil {
+				a.serverCard(c, p)
+			}
 		})
 }
 

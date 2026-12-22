@@ -50,7 +50,19 @@ final class LocalMedia {
                         output.write(self.rfile.read(int(self.headers["Content-Length"])))
                     self.send_response(200)
                     self.end_headers()
+                def end_headers(self):
+                    if self.path == "/master.m3u8":
+                        self.send_header("X-QuickScreen-FCUP-Ms", "137")
+                    return super().end_headers()
                 def send_head(self):
+                    if self.path == "/pending.m3u8":
+                        from pathlib import Path
+                        Path("pending-seen").touch()
+                        self.send_response(503)
+                        self.send_header("Cache-Control", "no-store")
+                        self.send_header("Retry-After", "1")
+                        self.end_headers()
+                        return
                     if self.path == "/redirect.mp4":
                         self.send_response(302)
                         self.send_header("Location", "file:///denied")

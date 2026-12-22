@@ -1,6 +1,17 @@
 import AVFoundation
 import XCTest
-import QuickScreenSystem
+import CryptoKit
+@testable import QuickScreenSystem
+
+@MainActor
+func installedAirPlayForTesting() throws -> MacAirPlay {
+    guard let path = ProcessInfo.processInfo.environment["QS_TEST_APP_PATH"] else { return MacAirPlay() }
+    let bundle = try XCTUnwrap(Bundle(url: URL(fileURLWithPath: path)))
+    let adapter = MacAirPlay(bundle: bundle, userHelper: URL(fileURLWithPath: "/nonexistent"))
+    XCTAssertTrue(adapter.usesBundledHelper)
+    XCTAssertTrue(adapter.isAvailable)
+    return adapter
+}
 
 final class MacAirPlayTests: XCTestCase {
     @MainActor
@@ -11,6 +22,45 @@ final class MacAirPlayTests: XCTestCase {
         XCTAssertFalse(adapter.isRunning)
         adapter.stop()
         adapter.stop()
+    }
+
+    @MainActor
+    func testBundledHelperIsRequiredAndVerifiedEvenWithLegacyCopy() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: root) }
+        let app = root.appendingPathComponent("QuickScreen.app")
+        let binary = app.appendingPathComponent("Contents/Helpers/quickscreen-airplay")
+        let legacy = root.appendingPathComponent("Library/Application Support/QuickScreen/AirPlay/quickscreen-airplay")
+        let data = Data("test fixture".utf8)
+        for file in [binary, legacy] {
+            try fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            XCTAssertTrue(fm.createFile(atPath: file.path, contents: data, attributes: [.posixPermissions: 0o755]))
+        }
+        let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        let plist = ["CFBundleIdentifier": "test.\(UUID().uuidString)", "QSAirPlayHelperSHA256": digest]
+        try PropertyListEncoder().encode(plist).write(to: app.appendingPathComponent("Contents/Info.plist"))
+        let bundle = try XCTUnwrap(Bundle(url: app))
+        let receiver = MacAirPlay(bundle: bundle, userHelper: legacy)
+        XCTAssertTrue(receiver.usesBundledHelper)
+        XCTAssertTrue(receiver.isAvailable)
+        try Data("modified".utf8).write(to: binary)
+        XCTAssertFalse(receiver.isAvailable)
+        XCTAssertThrowsError(try receiver.start(name: "QuickScreen Test"))
+        try fm.removeItem(at: binary)
+        XCTAssertFalse(MacAirPlay(bundle: bundle, userHelper: legacy).isAvailable)
+        try fm.createSymbolicLink(at: binary, withDestinationURL: legacy)
+        XCTAssertFalse(MacAirPlay(bundle: bundle, userHelper: legacy).isAvailable)
+        XCTAssertTrue(MacAirPlay(bundle: .main, userHelper: legacy).isAvailable)
+    }
+
+    @MainActor
+    private func integrationReceiver() throws -> MacAirPlay {
+        let env = ProcessInfo.processInfo.environment
+        if env["QS_TEST_APP_PATH"] != nil || env["QS_TEST_INSTALLED_AIRPLAY"] == "1" {
+            return try installedAirPlayForTesting()
+        }
+        return MacAirPlay(helperURL: helper)
     }
 
     private var helper: URL {
@@ -24,8 +74,7 @@ final class MacAirPlayTests: XCTestCase {
         guard ProcessInfo.processInfo.environment["QS_TEST_AIRPLAY"] == "1" else {
             throw XCTSkip("Optional helper test. Build helper and set QS_TEST_AIRPLAY=1.")
         }
-        let adapter = ProcessInfo.processInfo.environment["QS_TEST_INSTALLED_AIRPLAY"] == "1"
-            ? MacAirPlay() : MacAirPlay(helperURL: helper)
+        let adapter = try integrationReceiver()
         defer { adapter.stop() }
         for _ in 0..<2 {
             try adapter.start(name: "QuickScreen Local Test")
@@ -48,8 +97,7 @@ final class MacAirPlayTests: XCTestCase {
     @MainActor
     func testReportsBufferingAndReadyPlaybackStates() async throws {
         try XCTSkipUnless(ProcessInfo.processInfo.environment["QS_TEST_AIRPLAY"] == "1")
-        let adapter = ProcessInfo.processInfo.environment["QS_TEST_INSTALLED_AIRPLAY"] == "1"
-            ? MacAirPlay() : MacAirPlay(helperURL: helper)
+        let adapter = try integrationReceiver()
         defer { adapter.stop() }
         try adapter.start(name: "QuickScreen Local Test")
         let port = try XCTUnwrap(adapter.port)
@@ -75,8 +123,7 @@ final class MacAirPlayTests: XCTestCase {
         guard ProcessInfo.processInfo.environment["QS_TEST_AIRPLAY"] == "1" else {
             throw XCTSkip("Requires optional AirPlay helper")
         }
-        let adapter = ProcessInfo.processInfo.environment["QS_TEST_INSTALLED_AIRPLAY"] == "1"
-            ? MacAirPlay() : MacAirPlay(helperURL: helper)
+        let adapter = try integrationReceiver()
         defer { adapter.stop() }
         var events: [String] = []
         adapter.onURL = { events.append($0.absoluteString) }
@@ -101,7 +148,7 @@ final class MacAirPlayTests: XCTestCase {
         let player = ReceiverPlayer(allowLoopback: true)
         let layer = AVPlayerLayer(player: player.player)
         defer { player.stop(); layer.player = nil }
-        let adapter = MacAirPlay()
+        let adapter = try integrationReceiver()
         defer { adapter.stop() }
         adapter.onURL = { url in
             guard url == media.url else { return }

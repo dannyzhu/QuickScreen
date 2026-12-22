@@ -848,10 +848,7 @@ private final class VideoView: ReceiverSurfaceView {
     // sample layer through format changes, without flushing on a missing frame.
     func follow(_ item: AVPlayerItem) {
         guard let screen = window?.screen ?? NSScreen.main else { return }
-        let output = AVPlayerItemVideoOutput(pixelBufferAttributes: nil)
-        item.add(output)
-        followedItem = item
-        frames = output
+        attachFrames(item)
         direct.isHidden = true
         layer?.insertSublayer(direct, above: playerLayer)
         let tick = Tick()
@@ -862,12 +859,24 @@ private final class VideoView: ReceiverSurfaceView {
         link.add(to: .main, forMode: .common)
     }
 
+    // FCUP can replace a failed item in the same session. Keep the display
+    // link, window, and last submitted picture until a new pixel arrives.
+    private func attachFrames(_ item: AVPlayerItem) {
+        if let frames { followedItem?.remove(frames) }
+        let output = AVPlayerItemVideoOutput(pixelBufferAttributes: nil)
+        item.add(output)
+        followedItem = item
+        frames = output
+        lastFrameTime = nil
+    }
+
     private func render(at hostTime: CFTimeInterval) {
-        guard let item = followedItem, let output = frames,
-              let player = playerLayer.player, player.currentItem === item else {
+        guard let player = playerLayer.player, let item = player.currentItem else {
             detachFrames()
             return
         }
+        if followedItem !== item { attachFrames(item) }
+        guard let output = frames else { return }
         var actual = CMTime.invalid
         let time = output.itemTime(forHostTime: hostTime)
         guard time.isNumeric, output.hasNewPixelBuffer(forItemTime: time),
@@ -880,7 +889,9 @@ private final class VideoView: ReceiverSurfaceView {
             }
             return
         }
+        mediaMetrics?.startup.firstPixel()
         guard submit(pixel) else { return }
+        if !nativeCaptions { mediaMetrics?.startup.firstSubmission(target: hostTime) }
         if !hud.isHidden { mediaMetrics?.presented(target: time.seconds, actual: actual.seconds) }
         lastFrameTime = hostTime
         // AVPlayer composites the user's subtitle styling on its own layer.
@@ -922,6 +933,9 @@ private final class VideoView: ReceiverSurfaceView {
             readyObservation = playerLayer.observe(\.isReadyForDisplay, options: [.initial, .new]) { [weak self] _, _ in
                 Task { @MainActor in
                     guard let self, self.playerLayer.isReadyForDisplay else { return }
+                    if self.frames == nil || self.nativeCaptions {
+                        self.mediaMetrics?.startup.firstSubmission(target: CACurrentMediaTime())
+                    }
                     self.loading.isHidden = true
                     self.readyObservation = nil
                 }

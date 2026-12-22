@@ -43,6 +43,16 @@ void set_playback_location(airplay_video_t *airplay_video, const char *location,
 const char *get_playback_location(airplay_video_t *airplay_video);
 
 int get_next_FCUP_RequestID(airplay_video_t *airplay_video);    
+int fcup_next_request(airplay_video_t *v);
+int fcup_request_id(const airplay_video_t *v, int idx);
+int fcup_match_response(airplay_video_t *v, const char *url, int request_id);
+void fcup_complete(airplay_video_t *v, int idx, char *playlist);
+char *fcup_copy_master(airplay_video_t *v);
+bool fcup_cache_complete(const airplay_video_t *video);
+void begin_fcup(airplay_video_t *video);
+bool fcup_start_ready(airplay_video_t *video);
+int fcup_start_ms(const airplay_video_t *video);
+bool fcup_pending(const airplay_video_t *video, const char *path);
 void set_next_media_uri_id(airplay_video_t *airplay_video, int id);
 int get_next_media_uri_id(airplay_video_t *airplay_video);
 int get_num_media_uri(airplay_video_t *airplay_video);

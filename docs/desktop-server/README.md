@@ -1,6 +1,6 @@
 # QuickScreen 2.0 · 桌面接收端设计与进展
 
-**状态**　已在 feature/desktop-server 分支启动第一期。见 [首批开发构建与实测](10-first-build.md)。Mac 已进入接收实测，见 [Mac 开发版与验收记录](11-mac-receiver.md)。Windows 保留首批构建的诊断入口。
+**状态**　已在 feature/desktop-server 分支启动第一期。见 [首批开发构建与实测](10-first-build.md)。Mac 已进入接收实测，见 [Mac 开发版与验收记录](11-mac-receiver.md)。Windows 已生成 ARM64 和 x64 接收端开发包，实机验收待完成，见 [Windows 开发版与验收记录](12-windows-receiver.md)。三端共用的请求顺序、容错和计时口径见 [AirPlay 直投起播验证](13-airplay-startup.md)。
 
 **基线**　QuickScreen 1.1.2，提交 `bbaf660`。本文只描述拟交付行为。既有实现、建议参数和待验证能力分别标注。
 

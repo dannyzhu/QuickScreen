@@ -82,6 +82,7 @@ data class TvDiagnosticsSnapshot(
     val networkQualityTier: NetworkQualityTier = NetworkQualityTier.IDLE,
     val networkQualityLatencyLine: String? = null,
     val videoTracksLine: String? = null,
+    val startupLine: String? = null,
     val extraDetailLine: String? = null,
     val directMedia: DirectMediaHud? = null,
     val audioRows: List<Pair<String, String>> = emptyList(),
@@ -447,6 +448,7 @@ class TvDiagnosticsCollector(
             bitrateBandwidthLine = snapshot?.bitrateBandwidthLine,
             networkQualityTier = snapshot?.networkQualityTier ?: NetworkQualityTier.GOOD,
             networkQualityLatencyLine = snapshot?.networkQualityLatencyLine,
+            startupLine = exoDiag?.startup?.takeIf { session.state == CastState.CASTING_AP_VIDEO },
             videoTracksLine = exoDiag?.availableVideo?.takeIf {
                 session.state == CastState.CASTING_AP_VIDEO && it.isNotBlank()
             },
@@ -1119,6 +1121,7 @@ private fun DiagnosticsHudPanel(
             HudRow(label = "投屏状态", value = data.castHeaderLine, highlight = data.isCasting)
             data.videoStreamLine?.let { HudRow(label = "传入流", value = it, maxLines = 2) }
             data.videoTracksLine?.let { HudRow(label = "源→可用", value = it, maxLines = 3) }
+            data.startupLine?.let { HudRow(label = "起播 ms", value = it, maxLines = 4) }
             data.bitrateBandwidthLine?.let { HudRow(label = "码率带宽", value = it) }
             data.directMedia?.rows(session, visible)?.forEach { (label, text) ->
                 HudRow(label = label, value = text, maxLines = Int.MAX_VALUE)

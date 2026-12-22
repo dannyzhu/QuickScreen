@@ -63,7 +63,8 @@ struct MediaTransferWindow {
         let size: CGSize
     }
 
-    private var hls: Bool
+    let startup = ReceiverStartupMetrics()
+    private(set) var hls: Bool
     private var variants: [Rendition] = []
     private var played: [Codec:Int] = [:]
     private var sampledAt: TimeInterval?
@@ -248,5 +249,10 @@ struct MediaTransferWindow {
     func mediaHUD(source: String) -> [String] {
         guard let item = player.currentItem else { return [] }
         return mediaMetrics.sample(item: item, source: source, player: self)
+    }
+
+    var startupHUD: String? {
+        guard isActive, mediaMetrics.hls else { return nil }
+        return mediaMetrics.startup.line(recoveries: recoveryCount)
     }
 }

@@ -15,7 +15,8 @@ final class AirPlaySessionTests: XCTestCase {
         try checkEnvironment()
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
-        let s = MacReceivingSession(directory: directory, display: ReceiverWindow(present: false))
+        let s = MacReceivingSession(directory: directory, display: ReceiverWindow(present: false),
+                                    air: try installedAirPlayForTesting())
         var config = s.service.settings
         config.debug = true
         try s.service.save(config)
@@ -198,7 +199,8 @@ final class AirPlaySessionTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: directory) }
         let env = ProcessInfo.processInfo.environment
         let native = env["QS_RECEIVER_SPACE"] == "1" && env["QS_RECEIVER_SPACE_INTERACTIVE"] == "1"
-        let s = MacReceivingSession(directory: directory, display: ReceiverWindow(present: native))
+        let s = MacReceivingSession(directory: directory, display: ReceiverWindow(present: native),
+                                    air: try installedAirPlayForTesting())
         var config = s.service.settings
         config.showStandby = true
         config.preferredDisplayMode = .window
@@ -266,7 +268,8 @@ final class AirPlaySessionTests: XCTestCase {
         try checkEnvironment()
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
-        let s = MacReceivingSession(directory: directory, display: ReceiverWindow(present: false))
+        let s = MacReceivingSession(directory: directory, display: ReceiverWindow(present: false),
+                                    air: try installedAirPlayForTesting())
         try s.start()
         defer { s.stop() }
         let data = try QualityBridge.sample()

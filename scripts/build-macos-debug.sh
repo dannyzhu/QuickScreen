@@ -27,6 +27,7 @@ Options:
   -h, --help          Show this help
 
 Environment variables:
+  OPENSSL_ROOT        OpenSSL 3 prefix with static libcrypto for the bundled AirPlay helper
   SIGN_IDENTITY       Code signing identity (default: "${SIGN_IDENTITY}"; falls back to ad-hoc "-")
 EOF
 }
@@ -81,6 +82,14 @@ XCODEPROJ="$MACOS_DIR/QuickScreen.xcodeproj"
 CORE_ARCHS="$(lipo -archs "$CORE_LIB")"
 echo "Reusing $CORE_LIB (archs: $CORE_ARCHS)"
 [[ "$CORE_ARCHS" == *"arm64"* ]] || fail "libquickscreen_core.a does not contain arm64 slice: $CORE_ARCHS"
+
+log "Building the local Debug AirPlay helper"
+MACOSX_DEPLOYMENT_TARGET=14.2 "$MACOS_DIR/AirPlayHelper/build.sh"
+AIRPLAY_BIN="$MACOS_DIR/AirPlayHelper/build/quickscreen-airplay"
+[[ -x "$AIRPLAY_BIN" ]] || fail "Missing AirPlay helper"
+lipo -verify_arch arm64 "$AIRPLAY_BIN" || fail "AirPlay helper lacks arm64"
+otool -L "$AIRPLAY_BIN" | awk 'NR > 1 && $1 !~ /^\/(usr\/lib|System\/Library)\// {print $1; exit 1}' \
+  || fail "AirPlay helper must use only system dynamic libraries"
 
 VERSION="$("$BUMP_SCRIPT")"
 log "Build version: ${VERSION}"
@@ -139,6 +148,17 @@ log "Staging Debug QuickScreen.app to $DEBUG_APP"
 mkdir -p "$DEBUG_OUT_DIR"
 rm -rf "$DEBUG_APP"
 ditto "$BUILT_APP" "$DEBUG_APP"
+HELPER="$DEBUG_APP/Contents/Helpers/quickscreen-airplay"
+mkdir -p "$DEBUG_APP/Contents/Helpers"
+install -m 755 "$AIRPLAY_BIN" "$HELPER"
+NOTICES="$DEBUG_APP/Contents/Resources/AirPlayLicenses"
+VENDOR="$ROOT_DIR/android-tv/app/src/main/cpp/third_party"
+mkdir -p "$NOTICES"
+cp "$VENDOR/uxplay/LICENSE" "$NOTICES/UxPlay.txt"
+cp "$VENDOR/uxplay/lib/llhttp/LICENSE-MIT" "$NOTICES/llhttp.txt"
+cp "$VENDOR/uxplay/lib/playfair/LICENSE.md" "$NOTICES/playfair.md"
+cp "$VENDOR/libplist/COPYING.LESSER" "$NOTICES/libplist.txt"
+cp "$MACOS_DIR/AirPlayHelper/OpenSSL-LICENSE.txt" "$NOTICES/OpenSSL.txt"
 xattr -cr "$DEBUG_APP"
 touch "$DEBUG_APP"
 
@@ -155,10 +175,14 @@ USED_IDENTITY="$SIGN_IDENTITY"
 
 sign_app() {
   local identity="$1"
-  local item
+  local item digest
+  codesign --force --sign "$identity" "$HELPER" || return 1
+  # Seal the exact signed binary in the enclosing app's signed Info.plist.
+  digest="$(shasum -a 256 "$HELPER" | awk '{print $1}')" || return 1
+  plutil -replace QSAirPlayHelperSHA256 -string "$digest" "$DEBUG_APP/Contents/Info.plist" || return 1
   for item in "$DEBUG_APP/Contents/Frameworks"/*.framework "$DEBUG_APP/Contents/Frameworks"/*.dylib "$DEBUG_APP/Contents/MacOS"/*.dylib; do
     [[ -e "$item" ]] || continue
-    codesign --force --sign "$identity" "$item"
+    codesign --force --sign "$identity" "$item" || return 1
   done
   codesign --force \
     --entitlements "$ENTITLEMENTS" \
@@ -206,6 +230,10 @@ DMG_PATH="$DIST_DEBUG_DIR/$DMG_NAME"
 DMG_STAGE="$WORK_DIR/dmg-stage"
 mkdir -p "$DMG_STAGE"
 ditto "$DEBUG_APP" "$DMG_STAGE/QuickScreen.app"
+STAGED_HELPER="$DMG_STAGE/QuickScreen.app/Contents/Helpers/quickscreen-airplay"
+[[ -x "$STAGED_HELPER" && "$(shasum -a 256 "$STAGED_HELPER" | awk '{print $1}')" == \
+  "$(plutil -extract QSAirPlayHelperSHA256 raw "$DMG_STAGE/QuickScreen.app/Contents/Info.plist")" ]] \
+  || fail "Missing or mismatched AirPlay helper in DMG staging area"
 ln -s /Applications "$DMG_STAGE/Applications"
 
 log "Packaging $DMG_PATH"

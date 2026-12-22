@@ -77,6 +77,10 @@ class ServiceTests(unittest.TestCase):
         finally:
             client.close()
 
+    def assert_resume(self, url):
+        self.assertEqual(self.event(), (b"U", url.encode()))
+        self.assertEqual(self.event(), (b"S", b"2.5"))
+
     def test_fcup_delivers_reordered_master_and_all_renditions(self):
         # Simulate a phone whose playback ID differs from its original PTTH ID.
         channel = self.reverse(str(uuid.uuid4()))
@@ -118,13 +122,16 @@ class ServiceTests(unittest.TestCase):
         }, expected=200)
         seen = set()
         with channel.makefile("rb") as event:
-            for path, playlist in sources.items():
+            remaining = dict(sources)
+            for index in range(len(sources)):
                 self.assertEqual(event.readline(), b"POST /event HTTP/1.1\r\n")
                 headers = http.client.parse_headers(event)
                 self.assertEqual(headers.get("X-Apple-Session-ID"), session)
                 request = plistlib.loads(event.read(int(headers["Content-Length"])))
                 self.assertEqual(request["type"], "unhandledURLRequest")
                 params = request["request"]
+                path = params["FCUP_Response_URL"][len(prefix):]
+                playlist = remaining.pop(path)
                 self.assertEqual(params["FCUP_Response_URL"], prefix + path)
                 request_id = params["FCUP_Response_RequestID"]
                 self.assertNotIn(request_id, seen)
@@ -136,8 +143,15 @@ class ServiceTests(unittest.TestCase):
                                "FCUP_Response_URL": prefix + path, "FCUP_Response_Data": playlist.encode()},
                 }, expected=200)
 
-        self.assertEqual(self.event(), (b"U", (local + "/master.m3u8").encode()))
-        self.assertEqual(self.event(), (b"S", b"2.5"))
+                if index == 2:
+                    # Delay every optional response. A/V startup must already be possible.
+                    self.assertEqual(sources.keys() - remaining.keys(),
+                                     {"/master.m3u8", "/full.m3u8", "/audio.m3u8"})
+                    self.assert_resume(local + "/master.m3u8")
+                    self.assertEqual(self.http("/full.m3u8", None, expected=200), media("full", False).encode())
+                    self.http("/english.m3u8", None, expected=503)
+                    self.http("/unknown.m3u8", None, expected=404)
+
         order = ["full", "low", "uhd", "hd"]
         self.assertEqual(self.http("/master.m3u8", None, expected=200), master(local, order).encode())
         for name in [*tracks, *order]:
@@ -149,6 +163,70 @@ class ServiceTests(unittest.TestCase):
         channel.close()
         self.assertEqual(self.event(), (b"E", b""))
         self.assertIsNone(self.service.poll())
+
+    def test_fcup_stop_while_master_in_flight(self):
+        session = str(uuid.uuid4())
+        channel = self.reverse(session)
+        prefix = "mlhls://fixture.invalid"
+        self.http("/play", session, {"uuid": str(uuid.uuid4()),
+                  "Content-Location": prefix + "/master.m3u8"}, expected=200)
+        with channel.makefile("rb") as event:
+            self.assertEqual(event.readline(), b"POST /event HTTP/1.1\r\n")
+            headers = http.client.parse_headers(event)
+            req = plistlib.loads(event.read(int(headers["Content-Length"])))["request"]
+            channel.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+            self.http("/stop", session, {"reason": "user"}, expected=200)
+            self.http("/action", session, {"type": "unhandledURLResponse",
+                      "params": dict(req, FCUP_Response_StatusCode=200, FCUP_Response_Data=(
+                          f"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000\n{prefix}/late.m3u8\n").encode())})
+            self.http("/master.m3u8", None, expected=404)
+            with selectors.DefaultSelector() as ready:
+                ready.register(channel, selectors.EVENT_READ)
+                self.assertFalse(ready.select(0.1), "FCUP continued after stop")
+
+    def test_fcup_out_of_order_failure_and_nested_paths(self):
+        session = str(uuid.uuid4())
+        channel = self.reverse(session)
+        prefix = "mlhls://fixture.invalid"
+        master = ('#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="en",NAME="Audio",'
+                  f'URI="{prefix}/en/a.m3u8",DEFAULT=YES,AUTOSELECT=YES\n' +
+                  ''.join(f'#EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION={size},AUDIO="en"\n'
+                          f'{prefix}/{path}.m3u8\n' for size, path in
+                          [('1920x1080','missing'), ('1280x720','group/ok'), ('3840x2160','ok')]))
+        self.http("/play", session, {"uuid": str(uuid.uuid4()),
+                  "Content-Location": prefix + "/master.m3u8"}, expected=200)
+        with channel.makefile("rb") as event:
+            def request():
+                self.assertEqual(event.readline(), b"POST /event HTTP/1.1\r\n")
+                headers = http.client.parse_headers(event)
+                data = plistlib.loads(event.read(int(headers["Content-Length"])))["request"]
+                channel.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                return data["FCUP_Response_URL"], data["FCUP_Response_RequestID"]
+
+            def respond(req, body, code=200):
+                self.http("/action", session, {"type": "unhandledURLResponse",
+                          "params": {"FCUP_Response_URL": req[0], "FCUP_Response_RequestID": req[1],
+                                     "FCUP_Response_StatusCode": code,
+                                     "FCUP_Response_Data": body.encode()}}, expected=200)
+
+            respond(request(), master)
+            audio, missing = request(), request()
+            self.assertEqual(audio[0], prefix + "/en/a.m3u8")
+            self.assertEqual(missing[0], prefix + "/missing.m3u8")
+            respond(missing, "", 404)
+            fallback = request()
+            self.assertEqual(fallback[0], prefix + "/group/ok.m3u8")
+            media = "#EXTM3U\n#EXTINF:5,\nhttps://segments.invalid/"
+            respond(fallback, media + "video\n")
+            self.http("/ok.m3u8", None, expected=503)
+            respond(audio, media + "sound\n")
+            self.assertEqual(self.event()[0], b"U")
+            self.assertNotIn(b"missing", self.http("/master.m3u8", None, expected=200))
+            self.http("/missing.m3u8", None, expected=404)
+            respond(request(), media + "uhd\n")
+            self.assertIn(b"/uhd", self.http("/ok.m3u8", None, expected=200))
+            self.assertIn(b"/video", self.http("/group/ok.m3u8", None, expected=200))
+            self.assertIn(b"/sound", self.http("/en/a.m3u8", None, expected=200))
 
     def test_reverse_disconnect_only_stops_current_phone(self):
         session = str(uuid.uuid4())

@@ -23,6 +23,33 @@ Unicode true
 !define APP_NAME "QuickScreen"
 !define APP_PUBLISHER "QuickScreen Open Source"
 !define APP_EXE "QuickScreen.exe"
+!define AIRPLAY_EXE "quickscreen-airplay.exe"
+!macro RequireReceiverFile FILE
+  !if ! /FileExists "${STAGE_DIR}\${FILE}"
+    !error "Incomplete receiver package: ${FILE}"
+  !endif
+!macroend
+!insertmacro RequireReceiverFile "${AIRPLAY_EXE}"
+!insertmacro RequireReceiverFile "libmpv-2.dll"
+!insertmacro RequireReceiverFile "vulkan-1.dll"
+!insertmacro RequireReceiverFile "Qsengine.dll"
+
+; Negotiated media ports vary by session. Restrict these rules to the
+; installed programs on the same subnet, never the public network profile.
+!macro ReceiverFirewall OP
+  !insertmacro ReceiverRule ${OP} "QuickScreen Receiver TCP" "${APP_EXE}" TCP
+  !insertmacro ReceiverRule ${OP} "QuickScreen Receiver UDP" "${APP_EXE}" UDP
+  !insertmacro ReceiverRule ${OP} "QuickScreen AirPlay TCP" "${AIRPLAY_EXE}" TCP
+  !insertmacro ReceiverRule ${OP} "QuickScreen AirPlay UDP" "${AIRPLAY_EXE}" UDP
+!macroend
+!macro ReceiverRule OP RULE EXE PROTOCOL
+  nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="${RULE}" program="$INSTDIR\${EXE}"'
+  Pop $0
+  !if "${OP}" == "add"
+    nsExec::ExecToLog 'netsh advfirewall firewall add rule name="${RULE}" dir=in action=allow protocol=${PROTOCOL} localport=1024-65535 remoteip=localsubnet program="$INSTDIR\${EXE}" enable=yes profile=private,domain'
+    Pop $0
+  !endif
+!macroend
 !define APP_REG_KEY "Software\QuickScreen"
 !define UNINSTALL_REG_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\QuickScreen"
 
@@ -132,8 +159,8 @@ Section "QuickScreen 主程序与防火墙配置（必需）" SecCore
   CreateShortcut "$SMPROGRAMS\${APP_NAME}\安装虚拟副屏驱动 (IddCx).lnk" "powershell.exe" '-NoProfile -ExecutionPolicy Bypass -File "$INSTDIR\vdd\install-vdd.ps1"' "$INSTDIR\${APP_EXE}" 0
   CreateShortcut "$SMPROGRAMS\${APP_NAME}\卸载 ${APP_NAME}.lnk" "$INSTDIR\Uninstall.exe" "" "$INSTDIR\Uninstall.exe" 0
 
-  ; Configure Windows Defender Firewall rules (TCP 9870, UDP 9871, mDNS UDP 5353)
-  DetailPrint "正在配置 Windows 防火墙规则 (TCP 9870 / UDP 9871 / mDNS UDP 5353)..."
+  !insertmacro ReceiverFirewall add
+  DetailPrint "正在为专用和域网络配置局域网投屏规则…"
   nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="QuickScreen Direct Control (TCP 9870)"'
   Pop $0
   nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="QuickScreen Direct Media (UDP 9871)"'
@@ -171,7 +198,7 @@ SectionEnd
 
 ; Component descriptions
 !insertmacro MUI_FUNCTION_DESCRIPTION_BEGIN
-  !insertmacro MUI_DESCRIPTION_TEXT ${SecCore} "安装 QuickScreen 原生桌面客户端（MyGo GPU 界面 + Rust 投屏引擎 Qsengine.dll）、虚拟副屏辅助脚本，并自动放行局域网发现与投屏端口（TCP 9870 / UDP 9871 / mDNS UDP 5353）。"
+  !insertmacro MUI_DESCRIPTION_TEXT ${SecCore} "安装 QuickScreen 原生桌面客户端（MyGo GPU 界面 + Rust 投屏引擎 Qsengine.dll）、虚拟副屏辅助脚本，并自动放行局域网发现与投屏端口（含同子网接收、DLNA 与 AirPlay，仅限专用和域网络）。"
   !insertmacro MUI_DESCRIPTION_TEXT ${SecDesktop} "在桌面创建 QuickScreen 快捷方式。"
   !insertmacro MUI_DESCRIPTION_TEXT ${SecVdd} "可选：注册开源已签名 IddCx 虚拟显示器驱动以启用无线扩展副屏。不安装此组件仍可正常使用镜像屏幕与单个应用窗口共享。"
 !insertmacro MUI_FUNCTION_DESCRIPTION_END
@@ -181,7 +208,7 @@ Section "Uninstall"
   nsExec::ExecToLog 'taskkill /F /IM "${APP_EXE}"'
   Pop $0
 
-  ; Remove Windows Defender Firewall rules
+  !insertmacro ReceiverFirewall delete
   DetailPrint "正在移除 Windows 防火墙规则..."
   nsExec::ExecToLog 'netsh advfirewall firewall delete rule name="QuickScreen Direct Control (TCP 9870)"'
   Pop $0

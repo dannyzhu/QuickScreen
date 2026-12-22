@@ -177,6 +177,10 @@ http_handler_stop(raop_conn_t *conn, http_request_t *request, http_response_t *r
     raop_t *raop = conn->raop;
     logger_log(raop->logger, LOGGER_INFO, "client HTTP request POST stop");
     raop->hls_pending = false;
+    // Detach the old FCUP session before accepting late /action replies.
+    // A subsequent /play must not inherit a partly loaded playlist.
+    if (raop->current_video >= 0)
+        raop_destroy_airplay_video(raop, raop->current_video);
 
     raop->callbacks.on_video_stop(raop->callbacks.cls);
 }
@@ -571,7 +575,7 @@ http_handler_action(raop_conn_t *conn, http_request_t *request, http_response_t 
         uint_val = 0;
         int fcup_response_datalen = 0;
 
-        if  (logger_debug) {
+        {
             plist_t req_params_fcup_response_statuscode_node = plist_dict_get_item(req_params_node,
                                                                       "FCUP_Response_StatusCode");
             if (req_params_fcup_response_statuscode_node) {
@@ -602,54 +606,45 @@ http_handler_action(raop_conn_t *conn, http_request_t *request, http_response_t 
         }
         logger_log(raop->logger, LOGGER_DEBUG, "FCUP_Response_URL =  %s", fcup_response_url);
 	
-        plist_t req_params_fcup_response_data_node = plist_dict_get_item(req_params_node, "FCUP_Response_Data");
-        if (!PLIST_IS_DATA(req_params_fcup_response_data_node)){
+        const char *prefix = get_uri_prefix(airplay_video);
+        if (!prefix || !*prefix) goto post_action_error;
+        bool master = !strncmp(fcup_response_url, prefix, strlen(prefix)) &&
+                      !strcmp(fcup_response_url + strlen(prefix), "/master.m3u8");
+        int idx = master ? -1 : fcup_match_response(airplay_video, fcup_response_url, request_id);
+        if ((master && get_num_media_uri(airplay_video)) || (!master && idx < 0))
             goto post_action_error;
-        }
 
+        plist_t data_node = plist_dict_get_item(req_params_node, "FCUP_Response_Data");
         uint_val = 0;
+        const char *bytes = NULL;
+        if ((!fcup_response_statuscode || fcup_response_statuscode == 200) && PLIST_IS_DATA(data_node)) {
 #ifdef PLIST_210
-        const char *fcup_response_data = NULL;
-        fcup_response_data = plist_get_data_ptr(req_params_fcup_response_data_node, &uint_val);
+            bytes = plist_get_data_ptr(data_node, &uint_val);
 #else
-        char *fcup_response_data = NULL;       
-        fcup_response_data = plist_get_data_val(req_params_fcup_response_data_node, &fcup_response_data, &uint_val);
+            char *owned = NULL;
+            plist_get_data_val(data_node, &owned, &uint_val);
+            bytes = owned;
 #endif
-        fcup_response_datalen = (int) uint_val;
+        }
         char *playlist = NULL;
-        if (!fcup_response_data) {
-            goto post_action_error;
-        } else {
-            playlist = (char *) malloc(fcup_response_datalen + 2);
-            if (!playlist) {
-                printf("Memory allocation failed (playlist)\n");
-                exit(1);
+        if (bytes && uint_val >= 8 && uint_val <= 4*1024*1024 &&
+            !memcmp(bytes, "#EXTM3U", 7) && (bytes[7] == '\n' || bytes[7] == '\r') &&
+            !memchr(bytes, 0, uint_val)) {
+            fcup_response_datalen = (int)uint_val;
+            playlist = malloc(fcup_response_datalen + 2);
+            if (playlist) {
+                memcpy(playlist, bytes, fcup_response_datalen);
+                if (playlist[fcup_response_datalen - 1] != '\n')
+                    playlist[fcup_response_datalen++] = '\n';
+                playlist[fcup_response_datalen] = 0;
             }
-            playlist[fcup_response_datalen] = '\0';
-            memcpy(playlist, fcup_response_data, fcup_response_datalen);
-            // ensure playlist ends in '\n' (required by RFC 8216, and needed in filtering)
-            if (playlist[fcup_response_datalen - 1] != '\n') {
-                playlist[fcup_response_datalen] = '\n';
-                playlist[fcup_response_datalen + 1] = '\0';                
-            }
+        }
 #ifndef PLIST_210
-            plist_mem_free(fcup_response_data);
+        if (bytes) plist_mem_free((void *)bytes);
 #endif
-        }
-        assert(playlist);
-        if (strncmp(playlist,"#EXTM3U\n", strlen("#EXTM3U\n"))) {
-            logger_log(raop->logger, LOGGER_ERR,"playlist is not a valid M3U8 playlist");
-            free(playlist);
-            goto  post_action_error;
-        }
-        int playlist_len = strlen(playlist);
-    
-        if (logger_debug) {
-            logger_log(raop->logger, LOGGER_DEBUG, "begin FCUP Response data:\n%s\nend FCUP Response data", playlist);
-        }
-
-        char *ptr = strstr(fcup_response_url, "/master.m3u8");
-        if (ptr) {
+        if (master) {
+            if (!playlist) goto post_action_error;
+            int playlist_len;
             /* this is a master playlist */
 
             /* filter to remove unplayable streams described in custom profile: needed on low-power devices (Raspberry PI models) */
@@ -674,41 +669,25 @@ http_handler_action(raop_conn_t *conn, http_request_t *request, http_response_t 
                 goto post_action_error;
             }
             playlist_len = strlen(playlist);
-            create_media_uri_table(uri_prefix, playlist, playlist_len, &uri_list, &num_uri);	
+            if (create_media_uri_table(uri_prefix, playlist, playlist_len, &uri_list, &num_uri) || !num_uri) {
+                free(playlist);
+                goto post_action_error;
+            }
             char *new_master = adjust_master_playlist (playlist, playlist_len,  uri_prefix, uri_local_prefix);
             free(playlist);
             store_master_playlist(airplay_video, new_master);
             create_media_data_store(airplay_video, uri_list, num_uri);
             free (uri_list);
-            num_uri =  get_num_media_uri(airplay_video);
-            set_next_media_uri_id(airplay_video, 0);
         } else {
-            /* this is a media playlist */
-            float duration = 0.0f;
-            bool endlist = false;
-            int count = analyze_media_playlist(playlist, &duration, &endlist);
-            int uri_num = get_next_media_uri_id(airplay_video);
-            --uri_num;    // (next num is current num + 1)
-            int ret = store_media_playlist(airplay_video, playlist, &count, &duration, &endlist, uri_num);
-            if (ret == 1) {
-                logger_log(raop->logger, LOGGER_DEBUG,"media_playlist is a duplicate: do not store");
-            } else if (count) {
-                logger_log(raop->logger, LOGGER_DEBUG,
-                           "\n%s:\nreceived media playlist has %5d chunks, total duration %9.3f secs\n",
-                            fcup_response_url, count, duration);
-            }
+            fcup_complete(airplay_video, idx, playlist);
         }
-
         plist_mem_free(fcup_response_url);
-
-        int num_uri = get_num_media_uri(airplay_video);
-        int uri_num = get_next_media_uri_id(airplay_video);
-        if (uri_num <  num_uri) {
-            fcup_request((void *) conn, get_media_uri_by_num(airplay_video, uri_num),
-                                                             apple_session_id,
-                                                             get_next_FCUP_RequestID(airplay_video));
-            set_next_media_uri_id(airplay_video, ++uri_num);
-        } else {
+        while ((idx = fcup_next_request(airplay_video)) >= 0) {
+            if (fcup_request(conn, get_media_uri_by_num(airplay_video, idx),
+                             apple_session_id, fcup_request_id(airplay_video, idx)) < 0)
+                fcup_complete(airplay_video, idx, NULL);
+        }
+        if (fcup_start_ready(airplay_video)) {
             raop->callbacks.on_video_play(raop->callbacks.cls,
                                                 get_playback_location(airplay_video),
                                                 get_start_position_seconds(airplay_video));
@@ -796,7 +775,8 @@ http_handler_play(raop_conn_t *conn, http_request_t *request, http_response_t *r
     int id = -1;
     id = get_playlist_by_uuid(raop, playback_uuid);
 
-    if (id >= 0 && !get_playback_location(raop->airplay_video[id])) {
+    if (id >= 0 && (!get_playback_location(raop->airplay_video[id]) ||
+                    !fcup_cache_complete(raop->airplay_video[id]))) {
         raop_destroy_airplay_video(raop, id);
         id = -1;
     }
@@ -939,7 +919,7 @@ http_handler_play(raop_conn_t *conn, http_request_t *request, http_response_t *r
         *end = '\0';
         set_uri_prefix(airplay_video, uri_prefix, strlen(uri_prefix));
         free (uri_prefix);
-        set_next_media_uri_id(airplay_video, 0);
+        begin_fcup(airplay_video);
         fcup_request((void *) conn, playback_location, apple_session_id, get_next_FCUP_RequestID(airplay_video));
     } else {
         logger_log(raop->logger, LOGGER_ERR, "Content-Location has unsupported form:\n%s\n", playback_location);
@@ -998,17 +978,15 @@ http_handler_hls(raop_conn_t *conn,  http_request_t *request, http_response_t *r
         return;
     }
     if (!strcmp(url, "/master.m3u8")){
-        char * master_playlist  = get_master_playlist(airplay_video);
+        char *master_playlist = fcup_copy_master(airplay_video);
         if (master_playlist) {
-            size_t len = strlen(master_playlist);
-            char * data = (char *) malloc(len + 1);
-            if (!data) {
-                printf("Memory allocation failed (data)\n");
-                exit(1);
+            if (fcup_start_ms(airplay_video) >= 0) {
+                char elapsed[24];
+                snprintf(elapsed, sizeof(elapsed), "%d", fcup_start_ms(airplay_video));
+                http_response_add_header(response, "X-QuickScreen-FCUP-Ms", elapsed);
             }
-            memcpy(data, master_playlist, len);
-            data[len] = '\0';
-            *response_data = data;
+            size_t len = strlen(master_playlist);
+            *response_data = master_playlist;
             *response_datalen = (int ) len;
         } else {
             logger_log(raop->logger, LOGGER_ERR,"requested master playlist %s not found", url); 
@@ -1018,6 +996,12 @@ http_handler_hls(raop_conn_t *conn,  http_request_t *request, http_response_t *r
         int chunks = 0;
         float duration = 0.0f;
         char *media_playlist = get_media_playlist(airplay_video, &chunks, &duration, url);
+        if (!media_playlist && fcup_pending(airplay_video, url)) {
+            http_response_init(response, "HTTP/1.1", 503, "Service Unavailable");
+            http_response_add_header(response, "Retry-After", "1");
+            http_response_add_header(response, "Cache-Control", "no-store");
+            return;
+        }
         if (media_playlist) {
             char *data  = adjust_yt_condensed_playlist(media_playlist, chunks);
             if (data) {

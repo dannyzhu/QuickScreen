@@ -1,0 +1,121 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>QuickScreen</title>
+<style>
+:root {color-scheme:light dark; font:16px system-ui; --blue:#0869ce; --red:#b52135; --line:#80808042}
+@media(prefers-color-scheme:dark){:root {--red:#ff98a5}}
+* {box-sizing:border-box}
+body {margin:auto; max-width:32rem; padding:26px 18px}
+h1 {font-size:1.65rem; letter-spacing:-.04em; margin:0}
+p {margin:6px 0 22px; color:GrayText}
+[hidden] {display:none !important}
+label {display:grid; gap:8px; font-weight:600; margin:18px 0}
+button, select {width:100%; min-height:48px; border:1px solid var(--line); border-radius:12px;
+  font:inherit; background:Canvas; color:CanvasText; padding:.55rem; cursor:pointer}
+input {width:100%; min-height:36px; margin:0; accent-color:var(--blue)}
+#toggle {background:var(--blue); color:white; font-weight:650}
+#end {color:var(--red); font-weight:600; margin-top:10px}
+output {font-variant-numeric:tabular-nums}
+</style>
+<h1>QuickScreen</h1>
+<p role="status" id="status">…</p>
+<main hidden id="controls">
+  <section hidden id="media">
+    <button id="toggle"></button>
+    <label id="timeline"><output id="time" for="seek"></output><input id="seek" type="range" min="0" step="0.1"></label>
+    <label><span id="speed"></span><select id="rate"></select></label>
+    <label id="tracks"><span id="captions"></span><select id="subtitle"></select></label>
+    <label id="quality"><span id="resolution"></span><select id="height"></select></label>
+  </section>
+  <label><span id="level"></span><input id="volume" type="range" min="0" max="1" step="0.01"></label>
+  <button id="mute"></button>
+  <label><span id="size"></span><select id="aspect"></select></label>
+  <button id="end"></button>
+</main>
+<script>
+(async () => {
+  'use strict';
+  let ticket=location.hash.slice(1), token='', timer, state={}, serial=0;
+  history.replaceState(null,'','/');
+  const el=id=>document.getElementById(id);
+  const zh=navigator.language.startsWith('zh'), t=(a,b)=>zh?a:b;
+  document.documentElement.lang=zh?'zh-Hans':'en';
+  const text=(id,value)=>el(id).textContent=value;
+  text('speed',t('播放速度','Playback speed'));
+  text('captions',t('字幕','Subtitles'));
+  text('resolution',t('清晰度','Quality'));
+  text('size',t('画面比例','Picture size'));
+  text('end',t('结束本次投屏','End casting'));
+  const options=(id,items)=>{
+    const select=el(id), key=JSON.stringify(items);
+    if(select.dataset.items===key) return;
+    select.replaceChildren(...items.map(([v,label])=>new Option(label,v)));
+    select.dataset.items=key;
+  };
+  options('rate',[1,1.25,1.5,1.75,2].map(v=>[v,v+'×']));
+  options('aspect',[['fit',t('适应屏幕','Fit')],['fill',t('填满屏幕','Fill')],['stretch',t('拉伸','Stretch')]]);
+  const clock=x=>Math.floor(x/60)+':'+String(Math.floor(x%60)).padStart(2,'0');
+  function draw(s) {
+    state=s;
+    el('controls').hidden=false;
+    el('media').hidden=!s.media;
+    text('status',t('本次投屏遥控器','Remote for this session'));
+    text('mute',s.muted?t('解除静音','Unmute'):t('静音','Mute'));
+    text('level',t('音量','Volume')+'  '+Math.round(s.volume*100)+'%');
+    if(s.media) {
+      text('toggle',s.playing?t('暂停','Pause'):t('播放','Play'));
+      el('timeline').hidden=!(s.duration>0);
+      el('seek').max=s.duration;
+      text('time',clock(s.position)+' / '+clock(s.duration));
+      el('tracks').hidden=!s.subtitles.length;
+      el('quality').hidden=!s.heights.length;
+      options('subtitle',[[-1,t('关闭','Off')],...s.subtitles.map((name,i)=>[i,name])]);
+      options('height',[[0,t('自动','Auto')],...s.heights.map(n=>[n,n+'p'])]);
+    }
+    for(const id of ['volume','aspect','rate','subtitle','height','seek']) {
+      const value=s[id==='seek'?'position':id];
+      if(value!==undefined && !el(id).matches(':active')) el(id).value=value;
+    }
+  }
+  function close(message) {
+    serial++;
+    clearInterval(timer);
+    token=ticket='';
+    el('controls').hidden=true;
+    text('status',message);
+  }
+  const failed=()=>close(t('连接已失效，请重新扫码。','Connection expired. Scan a new code.'));
+  async function send(path,body) {
+    const headers={};
+    if(token) headers.Authorization='Bearer '+token;
+    if(body) headers['Content-Type']='application/json';
+    const r=await fetch('/api/v1/remote/'+path,{method:body?'POST':'GET',headers,
+      body:body?JSON.stringify(body):undefined,cache:'no-store',credentials:'omit'});
+    if(!r.ok) throw Error();
+    return r.json();
+  }
+  async function update(action,value='') {
+    const current=++serial;
+    try {
+      const result=await (action?send('command',{action,value:String(value)}):send('state'));
+      if(current!==serial) return;
+      if(result.ended) close(t('投屏已结束','Casting ended'));
+      else draw(result);
+    } catch {if(current===serial) failed()}
+  }
+  el('toggle').onclick=()=>update(state.playing?'pause':'resume');
+  el('mute').onclick=()=>update('mute',!state.muted);
+  el('end').onclick=()=>update('end');
+  for(const id of ['volume','aspect','rate','subtitle','height','seek'])
+    el(id).onchange=()=>update(id,el(id).value);
+  try {
+    if(!ticket) throw Error();
+    token=(await send('claim',{ticket})).token;
+    ticket='';
+    await update();
+    if(token) timer=setInterval(()=>{if(!document.hidden) update()},2000);
+  } catch {failed()}
+  addEventListener('pagehide',failed);
+})();
+</script>

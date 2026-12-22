@@ -6,6 +6,7 @@ import android.media.MediaCrypto
 import android.media.MediaFormat
 import android.os.Build
 import android.os.Handler
+import android.os.SystemClock
 import android.view.SurfaceView
 import android.util.Log
 import android.view.KeyEvent
@@ -55,13 +56,17 @@ import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.HttpDataSource
+import androidx.media3.decoder.DecoderInputBuffer
 import androidx.media3.exoplayer.DecoderReuseEvaluation
 import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlaybackException
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.Renderer
 import androidx.media3.exoplayer.hls.DefaultHlsExtractorFactory
 import androidx.media3.exoplayer.hls.HlsMediaSource
+import androidx.media3.exoplayer.hls.HlsManifest
 import androidx.media3.exoplayer.mediacodec.MediaCodecAdapter
 import androidx.media3.exoplayer.mediacodec.MediaCodecInfo
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
@@ -204,6 +209,7 @@ data class ExoVideoDiagnostics(
     val height: Int = 0,
     val availableVideo: String = "",
     val mediaProtocol: String = "媒体协议未知",
+    val startup: String? = null,
     val trackBitrateBps: Int = 0,
     val estimatedBandwidthBps: Long = 0L,
     val outputFps: Double = 0.0,
@@ -233,7 +239,8 @@ internal fun buildVideoPlaybackStateReport(
 )
 
 @OptIn(UnstableApi::class)
-private class DirectDecoderState {
+private class DirectDecoderState(startedMs: Long) {
+    val startup = PlaybackStartup(startedMs)
     val outputFrames = java.util.concurrent.atomic.AtomicInteger()
     @Volatile var active: MediaCodecInfo? = null
     @Volatile var adaptiveMtkAttempted: Boolean = false
@@ -301,6 +308,28 @@ private fun createAirPlayRenderersFactory(
             ) {
                 super.onCodecInitialized(name, configuration, initializedTimestampMs, initializationDurationMs)
                 decoderState.active = configuration.codecInfo
+                decoderState.startup.decoderInitialized(initializationDurationMs)
+            }
+
+            override fun onQueueInputBuffer(buffer: DecoderInputBuffer) {
+                super.onQueueInputBuffer(buffer)
+                if (!decoderState.startup.hasInput && !buffer.isEndOfStream) {
+                    decoderState.startup.firstInput(SystemClock.elapsedRealtime())
+                }
+            }
+
+            override fun processOutputBuffer(
+                positionUs: Long, elapsedRealtimeUs: Long, codec: MediaCodecAdapter?, buffer: ByteBuffer?,
+                bufferIndex: Int, bufferFlags: Int, sampleCount: Int, presentationTimeUs: Long,
+                isDecodeOnlyBuffer: Boolean, isLastBuffer: Boolean, format: Format,
+            ): Boolean {
+                if (!decoderState.startup.hasOutput && !isDecodeOnlyBuffer) {
+                    decoderState.startup.firstOutput(SystemClock.elapsedRealtime())
+                }
+                return super.processOutputBuffer(
+                    positionUs, elapsedRealtimeUs, codec, buffer, bufferIndex, bufferFlags, sampleCount,
+                    presentationTimeUs, isDecodeOnlyBuffer, isLastBuffer, format,
+                )
             }
 
             override fun codecNeedsSetOutputSurfaceWorkaround(name: String): Boolean =
@@ -559,6 +588,11 @@ private fun createMediaSourceForMimeType(
                 .setMimeType(MimeTypes.APPLICATION_M3U8)
                 .build()
             HlsMediaSource.Factory(dataSourceFactory)
+                .apply {
+                    if (android.net.Uri.parse(mediaUrl).host in relayHosts) {
+                        setLoadErrorHandlingPolicy(AirPlayHlsPolicy())
+                    }
+                }
                 .setExtractorFactory(hlsExtractorFactory)
                 // With the RGB sink, inspect the first sample description before enable
                 // even if a playlist omits VIDEO-RANGE. No separate network probe.
@@ -621,6 +655,8 @@ fun AirPlayVideoPlayerScreen(
     var preferSoftwareVideoDecoder by remember(mediaUrl) { mutableStateOf(false) }
     var surfaceFallback by remember(mediaUrl) { mutableStateOf(false) }
     var failedVideoMimes by remember(mediaUrl) { mutableStateOf(emptySet<String>()) }
+    var failedVariants by remember(mediaUrl) { mutableStateOf(emptySet<String>()) }
+    var resumeVolume by remember(mediaUrl) { mutableFloatStateOf(1f) }
     var audioRetried by remember(mediaUrl) { mutableStateOf(false) }
     var networkRetried by remember(mediaUrl) { mutableStateOf(false) }
     val metrics = context.resources.displayMetrics
@@ -628,7 +664,7 @@ fun AirPlayVideoPlayerScreen(
         Build.MODEL, Build.VERSION.SDK_INT, displayWidth, displayHeight, metrics.widthPixels,
         metrics.heightPixels, surfaceFallback, preferSoftwareVideoDecoder,
     )
-    var hasRenderedFirstFrame by remember(mediaUrl, rgbOutput, surfaceFallback, preferSoftwareVideoDecoder, failedVideoMimes) { mutableStateOf(false) }
+    var hasRenderedFirstFrame by remember(mediaUrl, rgbOutput, surfaceFallback, preferSoftwareVideoDecoder, failedVideoMimes, failedVariants) { mutableStateOf(false) }
     var resumePositionOnRebuildMs by remember(mediaUrl) { mutableLongStateOf(startPositionMs) }
 
     val dataSourceFactory = remember(context) {
@@ -646,18 +682,19 @@ fun AirPlayVideoPlayerScreen(
     }
 
     val limits = videoLimits(displayWidth, displayHeight, retriedWithStrictAvc, preferSoftwareVideoDecoder)
-    val rebuilding = preferSoftwareVideoDecoder || surfaceFallback || failedVideoMimes.isNotEmpty()
-    val decoderState = remember(mediaUrl, startPositionMs, surfaceFallback, preferSoftwareVideoDecoder, failedVideoMimes) {
-        DirectDecoderState()
+    val rebuilding = preferSoftwareVideoDecoder || surfaceFallback || failedVideoMimes.isNotEmpty() || failedVariants.isNotEmpty()
+    val playbackStartedMs = remember(mediaUrl, startPositionMs) { SystemClock.elapsedRealtime() }
+    val decoderState = remember(mediaUrl, startPositionMs, surfaceFallback, preferSoftwareVideoDecoder, failedVideoMimes, failedVariants) {
+        DirectDecoderState(playbackStartedMs)
     }
     val transport = remember(decoderState, rgbOutput) { PlaybackTransport() }
     val nativeOutput = remember(decoderState, rgbOutput) { mutableStateOf(false) }
     val hdrOutput = remember(nativeOutput) {
-        HdrOutput(onNative = if (rgbOutput) ({ nativeOutput.value = true }) else null)
+        HdrOutput(onNative = if (rgbOutput) ({ nativeOutput.value = true }) else null, failedVariants = failedVariants)
     }
     val selector = remember(hdrOutput) { DirectVideoTrackSelector(context, hdrOutput) }
     var lastSpeed by remember(mediaUrl) { mutableFloatStateOf(1f) }
-    val player = remember(mediaUrl, startPositionMs, preferSoftwareVideoDecoder, rgbOutput, surfaceFallback, failedVideoMimes) {
+    val player = remember(mediaUrl, startPositionMs, preferSoftwareVideoDecoder, rgbOutput, surfaceFallback, failedVideoMimes, failedVariants) {
         val pendingTransport = if (!rebuilding) {
             consumeInitialTransport(activeSessionId)
         } else {
@@ -676,7 +713,7 @@ fun AirPlayVideoPlayerScreen(
         val effectiveMime = if (rebuilding) currentMimeType else initialMime
         Log.i(
             "AirPlayVideoPlayer",
-            "Preparing stream url=${sanitizeMediaUrlForLog(mediaUrl)} mode=$activeMode " +
+            "Preparing stream mode=$activeMode " +
                 "mime=${effectiveMime ?: "progressive"} swDecoder=$preferSoftwareVideoDecoder " +
                 "seekMs=$initialSeekMs playWhenReady=$initialPlayWhenReady pending=${pendingTransport != null}",
         )
@@ -698,8 +735,19 @@ fun AirPlayVideoPlayerScreen(
             .setTrackSelector(selector)
             .setMediaSourceFactory(mediaSourceFactory)
             .setBandwidthMeter(bandwidthMeter)
+            .apply {
+                // Lower only the initial gate. Keep Media3's reservoir and full
+                // rebuffer threshold for sustained 4K and variable networks.
+                if (effectiveMime == MimeTypes.APPLICATION_M3U8 && activeMode != "dlna_video") {
+                    setLoadControl(DefaultLoadControl.Builder().setBufferDurationsMs(
+                        DefaultLoadControl.DEFAULT_MIN_BUFFER_MS, DefaultLoadControl.DEFAULT_MAX_BUFFER_MS,
+                        1_000, DefaultLoadControl.DEFAULT_BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS,
+                    ).build())
+                }
+            }
             .build()
             .apply {
+                volume = resumeVolume
                 val trackParamsBuilder = trackSelectionParameters.buildUpon()
                     .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
                 if (retriedWithStrictAvc || preferSoftwareVideoDecoder) {
@@ -709,6 +757,7 @@ fun AirPlayVideoPlayerScreen(
                 if (preferSoftwareVideoDecoder) trackParamsBuilder.setMaxVideoFrameRate(30)
                 trackSelectionParameters = trackParamsBuilder.build()
                 addAnalyticsListener(transport)
+                addAnalyticsListener(decoderState.startup)
                 if (com.quickscreen.tv.BuildConfig.DEBUG) {
                     addAnalyticsListener(object : AnalyticsListener {
                         override fun onVideoInputFormatChanged(
@@ -972,9 +1021,26 @@ fun AirPlayVideoPlayerScreen(
             override fun onPlayerError(error: PlaybackException) {
                 Log.w(
                     "AirPlayVideoPlayer",
-                    "Playback error (${error.errorCodeName}) mime=${currentMimeType ?: "progressive"} url=${sanitizeMediaUrlForLog(mediaUrl)}: ${error.message}",
-                    error,
+                    "Playback error (${error.errorCodeName}) mime=${currentMimeType ?: "progressive"}",
                 )
+                resumeVolume = player.volume
+                if (currentMimeType == MimeTypes.APPLICATION_M3U8 && activeMode != "dlna_video" &&
+                    error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS
+                ) {
+                    val request = generateSequence<Throwable>(error) { it.cause }.take(8)
+                        .filterIsInstance<HttpDataSource.InvalidResponseCodeException>().firstOrNull()
+                    val ladder = (player.currentManifest as? HlsManifest)?.multivariantPlaylist?.variants.orEmpty()
+                    val failed = request?.let { http -> ladder.firstOrNull { it.url == http.dataSpec.uri }?.format?.id }
+                    val next = failed?.let { excludeFailedVariant(ladder.mapNotNull { it.format.id }, it, failedVariants) }
+                    if (next != null) {
+                        resumePositionOnRebuildMs = maxOf(positionMs, player.currentPosition.coerceAtLeast(0L))
+                        playWhenReadyState = player.playWhenReady
+                        failedVariants = next
+                        osdHint = "当前分轨不可用，正在切换清晰度…"
+                        osdVisible = true
+                        return
+                    }
+                }
                 val mime = (error as? ExoPlaybackException)?.rendererFormat?.sampleMimeType
                 val decoderError = error.errorCode == PlaybackException.ERROR_CODE_DECODER_INIT_FAILED ||
                     error.errorCode == PlaybackException.ERROR_CODE_DECODING_FAILED
@@ -1032,7 +1098,7 @@ fun AirPlayVideoPlayerScreen(
                         triedMimeTypes = triedMimeTypes + outcome.mimeType
                         Log.i(
                             "AirPlayVideoPlayer",
-                            "Retrying stream url=${sanitizeMediaUrlForLog(mediaUrl)} nextMime=${outcome.mimeType ?: "progressive"} after=${error.errorCodeName}",
+                            "Retrying stream nextMime=${outcome.mimeType ?: "progressive"} after=${error.errorCodeName}",
                         )
                         val resumePos = maxOf(positionMs, player.currentPosition.coerceAtLeast(0L))
                         player.setMediaSource(
@@ -1142,6 +1208,9 @@ fun AirPlayVideoPlayerScreen(
                         isHardware = decoder?.hardwareAccelerated ?: !preferSoftwareVideoDecoder,
                         availableVideo = availableVideo,
                         mediaProtocol = transport.label(currentMimeType),
+                        startup = if (currentMimeType == MimeTypes.APPLICATION_M3U8 && activeMode != "dlna_video") {
+                            decoderState.startup.summary()
+                        } else null,
                         videoCodec = codecLabel,
                         width = fmt?.width?.takeIf { it > 0 } ?: player.videoSize.width,
                         height = fmt?.height?.takeIf { it > 0 } ?: player.videoSize.height,
@@ -1165,7 +1234,7 @@ fun AirPlayVideoPlayerScreen(
         var activePlayWhenReadyMs = 0L
         while (!hasRenderedFirstFrame && !preferSoftwareVideoDecoder) {
             delay(500L)
-            if (player.playWhenReady) {
+            if (player.playWhenReady && (currentMimeType != MimeTypes.APPLICATION_M3U8 || decoderState.startup.hasInput)) {
                 activePlayWhenReadyMs += 500L
             }
             if (activePlayWhenReadyMs >= 8_000L && !hasRenderedFirstFrame && player.videoFormat != null) {

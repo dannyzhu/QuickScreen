@@ -1,5 +1,5 @@
 #!/bin/bash
-# Local-only, opt-in AirPlay helper. Not invoked by the application build.
+# Used by the local Debug packager and standalone development tests.
 set -euo pipefail
 cd "$(dirname "$0")"
 umask 077
@@ -18,7 +18,7 @@ sources=()
 for src in "$L"/*.c; do
   if [[ "$src" != "$L/httpd.c" && "$src" != "$L/airplay_video.c" ]]; then sources+=("$src"); fi
 done
-xcrun clang -O2 -std=gnu11 -mmacosx-version-min="$(sw_vers -productVersion | cut -d. -f1).0" -fvisibility=hidden \
+xcrun clang -O2 -std=gnu11 -mmacosx-version-min="${MACOSX_DEPLOYMENT_TARGET:-14.2}" -fvisibility=hidden \
   -DSTANDALONE=1 -DTARGET_POSIX=1 -D_REENTRANT=1 -DNOHOLD=1 -DPLIST_210=1 -DPLIST_230=1 \
   -DOPENSSL_API_COMPAT=0x10101000L -DHAVE_CONFIG_H=1 \
   -I"$OPENSSL_ROOT/include" -Icompat -I"$C" -I"$L" -I"$L/llhttp" -I"$L/playfair" -I"$L/fairplay_v2" \

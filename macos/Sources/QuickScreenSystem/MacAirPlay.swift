@@ -1,10 +1,18 @@
 import Foundation
 import Darwin
+import CryptoKit
 
-/// Client for an optional, separately installed receiver process.
+/// Client for the bundled AirPlay process or the standalone development helper.
 @MainActor public final class MacAirPlay {
     private let executable: URL
     private let directoryDepth: Int
+    private let expectedDigest: String?
+    public var usesBundledHelper: Bool { expectedDigest != nil }
+
+    private func trusted(_ info: stat) -> Bool {
+        (info.st_uid == getuid() || (usesBundledHelper && info.st_uid == 0)) && info.st_mode & 0o022 == 0
+    }
+
     public private(set) var isRunning = false
     public var isAvailable: Bool {
         let path = executable.path
@@ -12,21 +20,41 @@ import Darwin
         // Never execute a symlink or a helper writable by another account.
         var info = stat()
         guard lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
-              info.st_uid == getuid(), info.st_mode & 0o022 == 0 else { return false }
+              trusted(info) else { return false }
         var directory = executable
         for _ in 0..<directoryDepth {
             directory.deleteLastPathComponent()
             guard lstat(directory.path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR,
-                  info.st_uid == getuid(), info.st_mode & 0o022 == 0 else { return false }
+                  trusted(info) else { return false }
         }
-        return true
+        guard let expectedDigest else { return true }
+        guard expectedDigest.count == 64, let bytes = try? Data(contentsOf: executable, options: .mappedIfSafe)
+        else { return false }
+        return SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined() == expectedDigest
     }
 
-    public init(helperURL: URL? = nil) {
-        // For the default path, validate every directory from ~/Library down.
-        directoryDepth = helperURL == nil ? 4 : 1
-        executable = helperURL ?? URL.applicationSupportDirectory
-            .appendingPathComponent("QuickScreen/AirPlay/quickscreen-airplay")
+    public convenience init(helperURL: URL? = nil) {
+        self.init(bundle: .main, userHelper: URL.applicationSupportDirectory
+            .appendingPathComponent("QuickScreen/AirPlay/quickscreen-airplay"), override: helperURL)
+    }
+
+    init(bundle: Bundle, userHelper: URL, override: URL? = nil) {
+        let packaged = bundle.bundleURL.appendingPathComponent("Contents/Helpers/quickscreen-airplay")
+        let digest = bundle.infoDictionary?["QSAirPlayHelperSHA256"]
+        if let override {
+            executable = override
+            expectedDigest = nil
+            directoryDepth = 1
+        } else if digest != nil || FileManager.default.fileExists(atPath: packaged.path) {
+            // A damaged packaged installation must never fall back to an unrelated user copy.
+            executable = packaged
+            expectedDigest = digest as? String ?? ""
+            directoryDepth = 2
+        } else {
+            executable = userHelper
+            expectedDigest = nil
+            directoryDepth = 4 // From ~/Library down.
+        }
     }
 
     public private(set) var port: UInt16?

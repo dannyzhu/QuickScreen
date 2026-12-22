@@ -72,8 +72,11 @@ struct DesktopReceiverView: View {
                         }
                         if session.service.requiresPin {
                             Text("启用 PIN 时仅允许 Direct 投屏。").font(.callout).foregroundStyle(.secondary)
-                        } else if config.airPlay && !session.air.isAvailable {
-                            Text("AirPlay 需要独立安装接收组件。").font(.callout).foregroundStyle(.secondary)
+                        } else if config.airPlay && !session.airReady && !session.air.isAvailable {
+                            Text(session.air.usesBundledHelper
+                                ? "AirPlay 组件缺失或校验失败，请从原始 DMG 重新安装完整的 QuickScreen。"
+                                : "缺少可用的 AirPlay 组件，请安装包含 AirPlay 的 QuickScreen 版本。")
+                                .font(.callout).foregroundStyle(.secondary)
                         }
                     }.padding(12)
                 }

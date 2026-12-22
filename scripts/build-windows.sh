@@ -84,6 +84,9 @@ if [[ "$ARCH" == arm64 ]]; then
   require_cmd aarch64-w64-mingw32-ar
   require_cmd llvm-readobj
   export CC_aarch64_pc_windows_gnullvm=aarch64-w64-mingw32-clang
+  # opusic-sys disables the runtime probe here. Its NEON declarations
+  # additionally require MAY_HAVE even for statically enabled NEON.
+  export CFLAGS_aarch64_pc_windows_gnullvm="${CFLAGS_aarch64_pc_windows_gnullvm:-} -DOPUS_ARM_MAY_HAVE_NEON -DOPUS_ARM_MAY_HAVE_NEON_INTR"
   export AR_aarch64_pc_windows_gnullvm=aarch64-w64-mingw32-ar
   export CARGO_TARGET_AARCH64_PC_WINDOWS_GNULLVM_LINKER=aarch64-w64-mingw32-clang
 else
@@ -94,6 +97,10 @@ fi
 require_cmd makensis
 require_cmd zip
 require_cmd sips
+require_cmd llvm-readobj
+require_cmd curl
+require_cmd perl
+require_cmd make
 require_cmd python3
 
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/quickscreen-win-build.XXXXXX")"
@@ -153,6 +160,11 @@ mkdir -p "$STAGE_DIR/vdd"
 
 cp "$EXE_PATH" "$STAGE_DIR/QuickScreen.exe"
 cp "$DLL_PATH" "$STAGE_DIR/Qsengine.dll"
+
+log "Staging offline receiver, player and notices"
+"$ROOT_DIR/scripts/prepare-win-player.sh" "$ARCH" "$STAGE_DIR"
+"$ROOT_DIR/scripts/prepare-win-airplay.sh" "$ARCH" "$STAGE_DIR"
+python3 "$ROOT_DIR/scripts/verify-win-receiver.py" "$ARCH" "$STAGE_DIR"
 cp "$ROOT_DIR/android-tv/app/src/main/assets/licenses/Opus.txt" "$STAGE_DIR/Opus.txt"
 if [[ -f "$WIN_OUT/icon.png" ]]; then
   cp "$WIN_OUT/icon.png" "$STAGE_DIR/icon.png"

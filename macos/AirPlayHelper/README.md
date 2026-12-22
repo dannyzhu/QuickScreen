@@ -1,12 +1,21 @@
 # macOS AirPlay 接收辅助进程
 
-此组件供本机开发验证，默认应用构建和安装包不包含它。QuickScreen 启动时不会自动接收。仅在用户开启接收、允许 AirPlay 且无需 PIN 时启动独立子进程。关闭或父进程退出时，子进程释放监听端口并撤销 Bonjour 广播。请在可信局域网内使用。测试期间也会短暂注册 AirPlay 和 RAOP 服务。
+此组件供本机开发验证。自 v1.1.54 起，`scripts/build-macos-debug.sh` 生成的本地 arm64 Debug 应用与 DMG 内置接收组件。单独的 Xcode、SwiftPM 和正式发布构建不自动打包此组件。QuickScreen 启动时不会自动接收。仅在用户开启接收、允许 AirPlay 且无需 PIN 时启动独立子进程。关闭或父进程退出时，子进程释放监听端口并撤销 Bonjour 广播。请在可信局域网内使用。测试期间也会短暂注册 AirPlay 和 RAOP 服务。
 
 ## 本机构建与安装
 
 需要 Xcode 命令行工具、Python 3、当前架构的 OpenSSL 3 开发头文件与静态 libcrypto。脚本依次检查 MacPorts 和 Homebrew 安装位置，也可设置 OPENSSL_ROOT 指向本机可信安装前缀。播放器集成测试需要 ffmpeg。
 
-从仓库根目录执行以下命令。不带参数时仅构建并执行离线测试，不开启网络监听。第二条命令会额外启动临时服务测试协议。安装命令也会重新构建并测试。
+本地 Debug DMG 使用与主程序一致的 macOS 14.2 部署目标。构建机的静态 libcrypto 也应支持该目标，可用 `OPENSSL_ROOT` 指向相应的构建目录。脚本会检查架构和动态依赖，先签名组件，再把组件摘要写入主程序的 Info.plist 并签名主程序。运行时只使用包内组件，校验失败不会回退到用户目录。测试机只需退出旧版并将 DMG 内的整个应用拖到「应用程序」替换。
+
+从已挂载的 Debug DMG 验证接收组件和临时局域网会话时，使用以下命令。测试会短暂广播接收服务。
+
+```bash
+cd macos
+QS_TEST_APP_PATH="/Volumes/QuickScreen Debug/QuickScreen.app" QS_TEST_AIRPLAY=1 QS_TEST_INSTALLED_AIRPLAY=1 QS_LAN_TEST=1 swift test --filter 'MacAirPlayTests|AirPlaySessionTests'
+```
+
+仅需为未打包的开发构建单独安装时，从仓库根目录执行以下命令。不带参数时仅构建并执行离线测试，不开启网络监听。第二条命令会额外启动临时服务测试协议。安装命令也会重新构建并测试。
 
 ```bash
 macos/AirPlayHelper/build.sh

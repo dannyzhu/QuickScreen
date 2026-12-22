@@ -7,12 +7,13 @@ import AppKit
                          "投屏状态", "传入流", "源→可用", "码率带宽", "质量延迟", "传输统计"]
     private static let audioLabels = ["音频通道", "音频档位", "音频接收", "音频解码", "音频播放", "音频恢复", "声画同步"]
 
-    static func text(_ values: [String], standby: Bool = false, direct: Bool = false) -> String {
+    static func text(_ values: [String], standby: Bool = false, direct: Bool = false, startup: String? = nil) -> String {
         var visibleLabels = labels + audioLabels.prefix(max(0, values.count - labels.count))
         if direct { visibleLabels[9] = "视频链路" }
-        let lines = visibleLabels.prefix(standby ? 8 : visibleLabels.count).enumerated().map { i, label in
+        var lines = visibleLabels.prefix(standby ? 8 : visibleLabels.count).enumerated().map { i, label in
             label + ": " + (values.indices.contains(i) ? values[i] : "—")
         }
+        if let startup, !standby, !direct { lines.append("起播累计: " + startup) }
         return (["QuickScreen 性能与链路调试"] + lines).joined(separator: "\n")
     }
 

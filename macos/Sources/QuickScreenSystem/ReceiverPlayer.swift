@@ -116,7 +116,7 @@ public final class ReceiverPlayer {
     /// separately signalled by AVPlayerLayer.isReadyForDisplay.
     public var isReady: Bool { player.currentItem?.status == .readyToPlay }
     public var isBuffering: Bool {
-        isPlaying && (!isReady || player.timeControlStatus != .playing)
+        isPlaying && (recoveryPosition != nil || !isReady || player.timeControlStatus != .playing)
     }
     public var isPlaying: Bool { isActive && (isFCUP ? wantsPlayback : player.rate != 0) }
     public var volume: Float {
@@ -139,7 +139,7 @@ public final class ReceiverPlayer {
     }
     public var position: Double { seconds(player.currentTime()) }
     /// Preserve the sender's requested starting point while FCUP loads.
-    public var reportPosition: Double { isFCUP ? (pendingSeek ?? position) : position }
+    public var reportPosition: Double { isFCUP ? (pendingSeek ?? recoveryPosition ?? position) : position }
     public var duration: Double { seconds(player.currentItem?.duration ?? .zero) }
     private func seconds(_ time: CMTime) -> Double { time.seconds.isFinite ? max(0, time.seconds) : 0 }
     private func changed() { onChange?() }
@@ -160,7 +160,7 @@ public final class ReceiverPlayer {
     }
 
     private func monitorAirPlay() {
-        guard isFCUP, wantsPlayback, isReady, pendingSeek == nil,
+        guard isFCUP, wantsPlayback, isReady, pendingSeek == nil, recoveryPosition == nil,
               let item = player.currentItem else { return }
         let now = position
         defer { lastPosition = now }
@@ -179,6 +179,41 @@ public final class ReceiverPlayer {
     }
 
     private var observation: Observation?
+    private(set) var recoveryCount = 0
+    private var recoveryPosition: Double?
+
+    // A not-yet-loaded FCUP rendition can return 503. Let AVPlayer recover
+    // on its own first. Only terminal item failures reopen the helper master,
+    // which now omits failed renditions. Never retry a normal end or DLNA URL.
+    private func recover(_ observation: Observation) {
+        guard observation.retry == nil else { return }
+        let delays = [250, 900]
+        guard isFCUP, recoveryCount < delays.count,
+              let url = (player.currentItem?.asset as? AVURLAsset)?.url else { stop(); return }
+        let delay = delays[recoveryCount]
+        recoveryCount += 1
+        recoveryPosition = reportPosition
+        earlySeekID = nil
+        observation.retry = Task { @MainActor [weak self, weak observation] in
+            do { try await Task.sleep(for: .milliseconds(delay)) } catch { return }
+            guard let self, let observation, self.observation === observation else { return }
+            guard self.canStart?() != false else { self.stop(); return }
+            let position = self.reportPosition
+            let cap = self.player.currentItem?.preferredMaximumResolution ?? .zero
+            self.recoveryPosition = nil
+            self.pendingSeek = nil
+            self.stalledTicks = 0
+            self.lastPosition = nil
+            self.options?.cancel()
+            self.subtitles = nil
+            self.selectedSubtitle = nil
+            self.resolutions.removeAll()
+            self.install(url, helper: true, cap: cap)
+            if position > 0 { self.seek(position) }
+            if self.wantsPlayback { self.resume() } else { self.pause() }
+        }
+        changed()
+    }
 
     private final class Observation: @unchecked Sendable {
         var tokens = [NSObjectProtocol]()
@@ -186,7 +221,11 @@ public final class ReceiverPlayer {
         var duration: NSKeyValueObservation?
         var timeControl: NSKeyValueObservation?
         var heartbeat: Task<Void, Never>?
+        var retry: Task<Void, Never>?
+        var startup: Task<Void, Never>?
         deinit {
+            startup?.cancel()
+            retry?.cancel()
             heartbeat?.cancel()
             for token in tokens { NotificationCenter.default.removeObserver(token) }
         }
@@ -195,6 +234,9 @@ public final class ReceiverPlayer {
     private func observe(_ item: AVPlayerItem) {
         let observation = Observation()
         self.observation = observation
+        if #available(macOS 15, *), mediaMetrics.hls {
+            observation.startup = mediaMetrics.startup.monitor(item, helper: isFCUP)
+        }
         observation.heartbeat = Task { @MainActor [weak self, weak observation] in
             while !Task.isCancelled {
                 do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
@@ -203,14 +245,16 @@ public final class ReceiverPlayer {
                 self.changed()
             }
         }
-        let ended: @Sendable () -> Void = { [weak self, weak observation] in
+        let ended: @Sendable (Bool) -> Void = { [weak self, weak observation] failed in
             Task { @MainActor in
                 guard let observation, self?.observation === observation else { return }
-                self?.stop()
+                if failed { self?.recover(observation) } else { self?.stop() }
             }
         }
         for name in [Notification.Name.AVPlayerItemDidPlayToEndTime, .AVPlayerItemFailedToPlayToEndTime] {
-            observation.tokens.append(NotificationCenter.default.addObserver(forName: name, object: item, queue: .main) { _ in ended() })
+            observation.tokens.append(NotificationCenter.default.addObserver(forName: name, object: item, queue: .main) { note in
+                ended(note.name == .AVPlayerItemFailedToPlayToEndTime)
+            })
         }
         let ready: @Sendable () -> Void = { [weak self, weak observation] in
             Task { @MainActor in
@@ -220,7 +264,7 @@ public final class ReceiverPlayer {
             }
         }
         observation.status = item.observe(\.status, options: [.initial, .new]) { item, _ in
-            if item.status == .failed { ended() }
+            if item.status == .failed { ended(true) }
             if item.status == .readyToPlay { ready() }
         }
         observation.timeControl = player.observe(\.timeControlStatus, options: [.new]) { _, _ in ready() }
@@ -246,6 +290,16 @@ public final class ReceiverPlayer {
 
     private func open(_ url: URL, helper: Bool, installed: (AVPlayerItem) -> Void) {
         stop()
+        mediaMetrics = ReceiverMediaMetrics(hls: helper || url.pathExtension.lowercased() == "m3u8")
+        isFCUP = helper
+        let item = install(url, helper: helper)
+        installed(item)
+        onStart?()
+        resume()
+    }
+
+    @discardableResult
+    private func install(_ url: URL, helper: Bool, cap: CGSize = .zero) -> AVPlayerItem {
         var restrictions: AVAssetReferenceRestrictions = [.forbidRemoteReferenceToLocal, .forbidLocalReferenceToRemote]
         if !helper { restrictions.insert(.forbidCrossSiteReference) }
         // YouTube can expose its UHD renditions only as VP9. Register before
@@ -253,12 +307,11 @@ public final class ReceiverPlayer {
         VTRegisterSupplementalVideoDecoderIfAvailable(kCMVideoCodecType_VP9)
         let asset = AVURLAsset(url: url, options: [AVURLAssetReferenceRestrictionsKey: restrictions.rawValue])
         let item = AVPlayerItem(asset: asset)
-        mediaMetrics = ReceiverMediaMetrics(hls: helper || url.pathExtension.lowercased() == "m3u8")
-        isFCUP = helper
         if helper {
             // The helper puts the compatible HD rendition first, keeping
             // higher and lower variants available to AVPlayer from frame one.
-            item.startsOnFirstEligibleVariant = true
+            item.startsOnFirstEligibleVariant = recoveryCount == 0
+            item.preferredMaximumResolution = cap
             // AVPlayer otherwise queued 90+ seconds of low-resolution media
             // on a real FCUP cast before a higher variant reached the screen.
             item.preferredForwardBufferDuration = 12
@@ -267,14 +320,14 @@ public final class ReceiverPlayer {
         loadOptions(item)
         item.textStyleRules = subtitleRules
         player.replaceCurrentItem(with: item)
-        installed(item)
-        onStart?()
-        resume()
+        return item
     }
 
     public func stop() {
         guard isActive else { return }
         observation = nil
+        recoveryCount = 0
+        recoveryPosition = nil
         mediaMetrics = ReceiverMediaMetrics()
         wantsPlayback = false
         lastPosition = nil
@@ -317,6 +370,7 @@ public final class ReceiverPlayer {
         lastPosition = nil
         pendingSeek = max(0, seconds)
         earlySeekID = nil
+        if recoveryPosition != nil { changed(); return }
         guard isFCUP && !isReady && seconds >= 0 && seconds < 86_400 * 30 else {
             applySeekIfReady()
             return
@@ -341,7 +395,7 @@ public final class ReceiverPlayer {
     }
 
     private func applySeekIfReady() {
-        guard earlySeekID == nil, let seconds = pendingSeek, duration > 0, isReady else { return }
+        guard recoveryPosition == nil, earlySeekID == nil, let seconds = pendingSeek, duration > 0, isReady else { return }
         pendingSeek = nil
         player.seek(to: CMTime(seconds: min(duration, max(0, seconds)), preferredTimescale: 600),
                     toleranceBefore: .zero, toleranceAfter: .zero)

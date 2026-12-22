@@ -1,6 +1,7 @@
 package app
 
 import (
+	"quickscreen/internal/receiver"
 	"slices"
 	"strings"
 
@@ -17,11 +18,15 @@ type Host interface {
 
 // App owns the main-thread QuickScreen UI state. Only the UI main thread touches it.
 type App struct {
-	tools   desktopTools
-	Snap    Snapshot
-	Be      Backend
-	Host    Host
-	Bitmaps *bitmapCache
+	Receive                    receiver.State
+	OnReceive                  func(action string, changes map[string]any)
+	receivingTab, trayReceiver bool
+	screenLabel                string
+	tools                      desktopTools
+	Snap                       Snapshot
+	Be                         Backend
+	Host                       Host
+	Bitmaps                    *bitmapCache
 
 	// Quick Code / IP dialog state
 	quickModalOpen   bool
