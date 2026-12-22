@@ -298,8 +298,11 @@ class ServiceTests(unittest.TestCase):
             self.assertIn(b"RTSP/1.0 200", client.recv(4096))
         self.service.stdin.close()
         self.assertEqual(self.service.wait(timeout=3), 0)
+        # Windows can retry loopback SYNs before reporting a closed port.
+        # Require an explicit refusal; a timeout is still a test failure.
         with self.assertRaises(ConnectionRefusedError):
-            socket.create_connection(("127.0.0.1", self.port), timeout=1)
+            with socket.create_connection(("127.0.0.1", self.port), timeout=5):
+                self.fail("AirPlay port still accepts connections after helper exit")
 
 if __name__ == "__main__":
     unittest.main()
