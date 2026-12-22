@@ -2,15 +2,15 @@ package dlna_test
 
 import (
 	"io"
-	"net"
 	"net/http"
+	"net/http/httptest"
 	"quickscreen/internal/dlna"
 	"strings"
 	"sync/atomic"
 	"testing"
 )
 
-func post(t *testing.T, base, name, action, args string, ok bool) string {
+func soapRequest(t *testing.T, base, name, action, args string) *http.Request {
 	t.Helper()
 	urn := "urn:schemas-upnp-org:service:" + name + ":1"
 	payload := `<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body><u:` + action + ` xmlns:u="` + urn + `"><InstanceID>0</InstanceID>` + args + "</u:" + action + "></s:Body></s:Envelope>"
@@ -19,7 +19,12 @@ func post(t *testing.T, base, name, action, args string, ok bool) string {
 		t.Fatal(e)
 	}
 	req.Header.Set("SOAPAction", `"`+urn+"#"+action+`"`)
-	res, e := client.Do(req)
+	return req
+}
+
+func post(t *testing.T, base, name, action, args string, ok bool) string {
+	t.Helper()
+	res, e := client.Do(soapRequest(t, base, name, action, args))
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -75,33 +80,27 @@ func TestPlayAndControls(t *testing.T) {
 }
 
 func TestLockedPlaybackDoesNotTransferToASecondController(t *testing.T) {
-	// Use a second local address only as the source of a connection to loopback.
-	addrs, _ := net.InterfaceAddrs()
-	var ip net.IP
-	for _, a := range addrs {
-		if n, ok := a.(*net.IPNet); ok && n.IP.To4() != nil && n.IP.IsPrivate() {
-			ip = n.IP
-			break
-		}
-	}
-	if ip == nil {
-		t.Skip("no second local address")
-	}
 	var allow atomic.Bool
-	_, base := start(t, func(c dlna.Command) (dlna.State, error) {
+	r, base := start(t, func(c dlna.Command) (dlna.State, error) {
 		return dlna.State{Playing: true, AllowTakeover: allow.Load()}, nil
 	})
 	const action = "SetAVTransportURI"
 	const arg = "<CurrentURI>https://example.invalid/demo.mp4</CurrentURI>"
 	post(t, base, "AVTransport", action, arg, true)
-	old := client.Transport
-	defer func() { client.Transport = old }()
-	tr := &http.Transport{DialContext: (&net.Dialer{LocalAddr: &net.TCPAddr{IP: ip}}).DialContext}
-	defer tr.CloseIdleConnections()
-	client.Transport = tr
-	post(t, base, "AVTransport", action, arg, false)
+	// Exercise the HTTP handler with a second LAN peer. Binding a LAN
+	// source to a loopback destination is not portable on Windows.
+	second := func(want int) {
+		t.Helper()
+		req := soapRequest(t, base, "AVTransport", action, arg)
+		req.RemoteAddr = "192.168.10.24:34567"
+		res := httptest.NewRecorder()
+		r.ServeHTTP(res, req)
+		if res.Code != want {
+			t.Fatalf("second controller: got %d, want %d: %s", res.Code, want, res.Body)
+		}
+	}
+	second(http.StatusInternalServerError)
 	allow.Store(true)
-	post(t, base, "AVTransport", action, arg, true)
-	client.Transport = old
+	second(http.StatusOK)
 	post(t, base, "AVTransport", "Pause", "", false)
 }

@@ -28,6 +28,14 @@ func (r *Renderer) discover(ip net.IP) error {
 					c.Close()
 					return err
 				}
+				// ListenMulticastUDP disables local loopback. Winsock applies
+				// this option to the receiver, including on 127.0.0.1.
+				if ip.IsLoopback() {
+					if err = packet.SetMulticastLoopback(true); err != nil {
+						c.Close()
+						return err
+					}
+				}
 				r.ssdp = c
 				r.targets = []string{r.udn, "upnp:rootdevice", rendererType}
 				for _, s := range services {
