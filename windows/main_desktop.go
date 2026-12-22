@@ -26,7 +26,7 @@ var embeddedAppIconPNG []byte
 
 // version is the fallback app version (major.minor.patch) when not packaged
 // by mygo build (which injects mygo.json's "version" into mygo.App.Version()).
-var version = "1.1.77"
+var version = "1.1.81"
 
 func resolvedAppVersion() string {
 	if v := strings.TrimSpace(mygo.App.Version()); v != "" {
