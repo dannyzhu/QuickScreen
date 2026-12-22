@@ -137,7 +137,7 @@ jobs:
           go test -tags receiverprobe -c -o $probe ./internal/player
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           try {
-            & $probe -test.run '^(TestDirectThroughToDecoder|TestMirror.*)$' -test.v -test.timeout 45s
+            & $probe '-test.run' '^(TestDirectThroughToDecoder|TestMirror.*)$' '-test.v' '-test.timeout' 45s
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } finally {
             Remove-Item $probe -Force
@@ -154,7 +154,7 @@ jobs:
           go test -tags receiverprobe -c -o $probe .
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           try {
-            & $probe -test.run '^TestReceiverWindowAllowsApplicationQuit$' -test.v -test.timeout 45s
+            & $probe '-test.run' '^TestReceiverWindowAllowsApplicationQuit$' '-test.v' '-test.timeout' 45s
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } finally {
             Remove-Item $probe -Force
@@ -171,7 +171,7 @@ jobs:
           go test -c -o $probe ./internal/airplay
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           try {
-            & $probe -test.run '^TestStagedHiddenHelperRemainsResponsive$' -test.v -test.timeout 20s
+            & $probe '-test.run' '^TestStagedHiddenHelperRemainsResponsive$' '-test.v' '-test.timeout' 20s
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } finally {
             Remove-Item $probe -Force
