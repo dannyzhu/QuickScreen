@@ -29,7 +29,10 @@ try {
     & $script
     if ($LASTEXITCODE -ne 1 -or [IO.File]::ReadAllText($app) -ne 'old') { throw "Rollback failed" }
     [IO.Directory]::Delete($blocker)
+    # A normal script return preserves the exit code from the intentional failure above.
+    $global:LASTEXITCODE = 0
     & $script
+    if ($LASTEXITCODE -ne 0) { throw "Successful update returned a failure code" }
     if ([IO.File]::ReadAllText($app) -ne 'new' -or [IO.File]::ReadAllText($extra) -ne 'keep') { throw "Bad portable update" }
     if ([IO.File]::Exists($env:QS_PACKAGE) -or [IO.File]::Exists((Join-Path $root 'failed'))) { throw "Cleanup failed" }
     Write-Output "Portable update checksum, rollback, preservation and success passed"
