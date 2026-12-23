@@ -43,6 +43,7 @@
 		29EAF86CA5ED948F1A144521 /* QuickScreenKit.framework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = F672A24B4EFADDF8BE23D9B0 /* QuickScreenKit.framework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 		2ABB8295D5A5703FE9A973C4 /* QuickScreenKit.framework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = F672A24B4EFADDF8BE23D9B0 /* QuickScreenKit.framework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 		2ADA858244812EDF86CCF9FC /* ReceiverPlaybackMenuTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 98F438FC3544DAF18FFF841F /* ReceiverPlaybackMenuTests.swift */; };
+		2B45A5A4C30E283814B0389C /* OpenSource.txt in Resources */ = {isa = PBXBuildFile; fileRef = 0DD5FDA8118843E35B73B609 /* OpenSource.txt */; };
 		2D4BD1EA32738562A55E8ACC /* AirPlaySessionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C2324B5B0971AA87311419AB /* AirPlaySessionTests.swift */; };
 		2D92CB1F05474C60B4BC197E /* SoftwareVideoPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = 86A638418C5221B183310809 /* SoftwareVideoPolicy.swift */; };
 		2E79A9825F8224363D837F76 /* DirectPlayback.swift in Sources */ = {isa = PBXBuildFile; fileRef = F11D1AF6EFD90376DB6448B8 /* DirectPlayback.swift */; };
@@ -99,6 +100,7 @@
 		974BF1C181F6C5A803BD33FB /* RustCoreFFIIntegrationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AE5A561D25050B3541FBA94A /* RustCoreFFIIntegrationTests.swift */; };
 		98E31B1A3032F8BC45014DD6 /* VirtualDisplayManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = A336A408F356CEDC990D96CD /* VirtualDisplayManager.swift */; };
 		9904A50214C4CF46A3B19ABA /* CoreBridge.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = F6CE4BA51618F1DB4F4AF9CC /* CoreBridge.framework */; };
+		9A3F4663B8A096BBA96F77AC /* SoftwareUpdate.swift in Sources */ = {isa = PBXBuildFile; fileRef = FC0BA9F3A3A81EBF1370B56F /* SoftwareUpdate.swift */; };
 		9A8BBD16868D48305E71186C /* CoreGraphics.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 92FB7BFD97BA1E94CF17F84D /* CoreGraphics.framework */; };
 		9B9081C9A463BD325A23E1E8 /* SystemAudioTapEngineTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 37AA2AFC70DEDF00BFDDDD1D /* SystemAudioTapEngineTests.swift */; };
 		9C3B368B6B5C16A2F8BEE04C /* CryptoKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 7B6C5A7BEEA11FD399024EBD /* CryptoKit.framework */; };
@@ -290,6 +292,7 @@
 		0B706FC32ABDF74AB948B974 /* ReceiverMediaMetrics.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReceiverMediaMetrics.swift; sourceTree = "<group>"; };
 		0D05180303007F803C05FC82 /* QualityBridgeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QualityBridgeTests.swift; sourceTree = "<group>"; };
 		0D51FB087192DC10332BC3EA /* ReceiverLifecycleStressTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReceiverLifecycleStressTests.swift; sourceTree = "<group>"; };
+		0DD5FDA8118843E35B73B609 /* OpenSource.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = OpenSource.txt; sourceTree = "<group>"; };
 		104F4FBDD8CEE736DDF1E3DD /* VideoToolbox.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = VideoToolbox.framework; path = System/Library/Frameworks/VideoToolbox.framework; sourceTree = SDKROOT; };
 		11F456356C5F46D43E7370A6 /* DirectAudioQualityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DirectAudioQualityTests.swift; sourceTree = "<group>"; };
 		161F0357DB75FECC6112F293 /* QuickConnectResolverTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuickConnectResolverTests.swift; sourceTree = "<group>"; };
@@ -405,6 +408,7 @@
 		F6CE4BA51618F1DB4F4AF9CC /* CoreBridge.framework */ = {isa = PBXFileReference; explicitFileType = wrapper.framework; includeInIndex = 0; path = CoreBridge.framework; sourceTree = BUILT_PRODUCTS_DIR; };
 		F84B5E3D28F40DEFAF495807 /* ReceiverDiagnosticDecoderTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReceiverDiagnosticDecoderTests.swift; sourceTree = "<group>"; };
 		FA8E7592ECAB4EA056E46886 /* QualityFFI.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QualityFFI.swift; sourceTree = "<group>"; };
+		FC0BA9F3A3A81EBF1370B56F /* SoftwareUpdate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SoftwareUpdate.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -549,6 +553,14 @@
 			path = src;
 			sourceTree = "<group>";
 		};
+		63B874C77989673E766D2950 /* licenses */ = {
+			isa = PBXGroup;
+			children = (
+				0DD5FDA8118843E35B73B609 /* OpenSource.txt */,
+			);
+			path = licenses;
+			sourceTree = "<group>";
+		};
 		656C6F5BFB63A3237198E04B /* main */ = {
 			isa = PBXGroup;
 			children = (
@@ -656,6 +668,7 @@
 				2C7E8E0DD0ED2A71E3BBC05A /* MainWindowView.swift */,
 				8B16A6E5783056891E83BF83 /* MenuBarPopoverView.swift */,
 				B36E164ECE86F460C35922F3 /* QuickScreenApp.swift */,
+				FC0BA9F3A3A81EBF1370B56F /* SoftwareUpdate.swift */,
 				326D71E6C21E990CE54A2D4A /* WindowPickerSheet.swift */,
 			);
 			path = QuickScreenApp;
@@ -710,6 +723,7 @@
 			isa = PBXGroup;
 			children = (
 				8657BBE39AFA757A9794D745 /* android-tv */,
+				63B874C77989673E766D2950 /* licenses */,
 			);
 			name = quickscreen;
 			path = ..;
@@ -987,6 +1001,7 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				2B45A5A4C30E283814B0389C /* OpenSource.txt in Resources */,
 				6788748043BA0CE234D50800 /* Opus.txt in Resources */,
 				66B57684CD1EE236CB24958A /* QuickScreenIcon.icns in Resources */,
 			);
@@ -1016,6 +1031,7 @@
 				BE068CB3383BDEE4E898CE09 /* MainWindowView.swift in Sources */,
 				6F246D13E9A13498C7E335B4 /* MenuBarPopoverView.swift in Sources */,
 				025894329C699284CBA38340 /* QuickScreenApp.swift in Sources */,
+				9A3F4663B8A096BBA96F77AC /* SoftwareUpdate.swift in Sources */,
 				1B06F4C323463D51496CF3FC /* WindowPickerSheet.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -1251,6 +1267,7 @@
 				LD_RUNPATH_SEARCH_PATHS = "@executable_path/../Frameworks";
 				PRODUCT_BUNDLE_IDENTIFIER = com.quickscreen.macos;
 				PRODUCT_NAME = QuickScreen;
+				QS_DISPLAY_NAME = QuickScreen;
 				SDKROOT = macosx;
 			};
 			name = Release;
@@ -1263,8 +1280,9 @@
 				COMBINE_HIDPI_IMAGES = YES;
 				INFOPLIST_FILE = Resources/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = "@executable_path/../Frameworks";
-				PRODUCT_BUNDLE_IDENTIFIER = com.quickscreen.macos;
+				PRODUCT_BUNDLE_IDENTIFIER = com.quickscreen.macos.debug;
 				PRODUCT_NAME = QuickScreen;
+				QS_DISPLAY_NAME = "QuickScreen Debug";
 				SDKROOT = macosx;
 			};
 			name = Debug;

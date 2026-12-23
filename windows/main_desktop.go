@@ -26,7 +26,7 @@ var embeddedAppIconPNG []byte
 
 // version is the fallback app version (major.minor.patch) when not packaged
 // by mygo build (which injects mygo.json's "version" into mygo.App.Version()).
-var version = "1.1.82"
+var version = "1.1.85"
 
 func resolvedAppVersion() string {
 	if v := strings.TrimSpace(mygo.App.Version()); v != "" {
@@ -170,7 +170,10 @@ func main() {
 
 		d.a = app.New(initialSnap, d.be, d)
 
-		mygo.App.OnWillQuit(func(*mygo.QuitEvent) {
+		mygo.App.OnWillQuit(func(e *mygo.QuitEvent) {
+			if e.SessionEnding {
+				d.a.Updates.Path = ""
+			}
 			d.quitting = true
 			d.closeTrayFlyout()
 			if d.tray != nil {
@@ -184,6 +187,7 @@ func main() {
 				defer cancel()
 				_ = d.be.Shutdown(ctx)
 			}
+			d.applyUpdates()
 		})
 
 		d.main = mygo.NewWindow(mygo.WindowOptions{
@@ -201,6 +205,7 @@ func main() {
 		d.main.SetSkipTaskbar(initialSnap.TrayOnlyMode)
 		if !demo {
 			d.setupReceiver()
+			d.setupUpdates()
 		}
 		d.main.OnFocus(func() {
 			if d.receiver != nil {

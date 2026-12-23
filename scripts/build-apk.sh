@@ -199,7 +199,7 @@ if [[ "$SKIP_TESTS" -eq 0 ]]; then
 fi
 GRADLE_TASKS+=(":app:assembleDebug")
 if [[ "$BUILD_RELEASE" -eq 1 ]]; then
-  GRADLE_TASKS+=(":app:assembleRelease")
+  GRADLE_TASKS+=(":app:releaseLicenseInventory" ":app:assembleRelease")
 fi
 
 echo "==> Running Gradle tasks: ${GRADLE_TASKS[*]}..."
@@ -226,6 +226,8 @@ cp "$DEBUG_SRC" "$DEBUG_DST"
 BUILT_APKS=("$DEBUG_DST")
 
 if [[ "$BUILD_RELEASE" -eq 1 ]]; then
+  cmp "$REPO_ROOT/compliance/android-dependencies.txt" "$ANDROID_DIR/app/build/release-dependencies.txt"
+  python3 "$REPO_ROOT/scripts/verify-licenses.py" "$RELEASE_SRC"
   cp "$RELEASE_SRC" "$RELEASE_DST"
   BUILT_APKS+=("$RELEASE_DST")
 else
@@ -259,11 +261,9 @@ for apk in "${BUILT_APKS[@]}"; do
   for required in \
     "lib/arm64-v8a/libquickscreen_core.so" \
     "lib/arm64-v8a/libquickscreen_jni.so" \
-    "lib/arm64-v8a/libcrypto.so" \
     "lib/arm64-v8a/libc++_shared.so" \
     "lib/armeabi-v7a/libquickscreen_core.so" \
     "lib/armeabi-v7a/libquickscreen_jni.so" \
-    "lib/armeabi-v7a/libcrypto.so" \
     "lib/armeabi-v7a/libc++_shared.so" \
     "web-admin/libheif.mjs" \
     "assets/web-admin/heic.mjs" \

@@ -18,6 +18,7 @@ type Host interface {
 
 // App owns the main-thread QuickScreen UI state. Only the UI main thread touches it.
 type App struct {
+	Updates                    Updates
 	Receive                    receiver.State
 	OnReceive                  func(action string, changes map[string]any)
 	receivingTab, trayReceiver bool

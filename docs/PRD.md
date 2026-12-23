@@ -30,14 +30,7 @@
 
 ### 1.3 双层开源授权策略
 
-由于 Android TV 端通过 JNI 链接成熟的开源 AirPlay 接收引擎 `UxPlay`（`GPL-3.0` 许可），QuickScreen 采用严格且清晰的双层开源许可证边界，在确保 GPL 合规的同时让协议核心与桌面端保持商业友好的宽松授权：
-
-| 代码目录 / 模块 | 开源许可证 | 许可证文件 | 授权说明 |
-| :--- | :--- | :--- | :--- |
-| `core/`（`quickscreen-core`） | `MIT OR Apache-2.0` | [LICENSE-MIT](../LICENSE-MIT) / [LICENSE-APACHE](../LICENSE-APACHE) | 自研 Rust 协议核心，与 GPLv3 向上兼容，可被任意桌面端或第三方项目自由复用 |
-| `macos/` | `MIT OR Apache-2.0` | [LICENSE-MIT](../LICENSE-MIT) / [LICENSE-APACHE](../LICENSE-APACHE) | 仅链接 macOS 系统框架与 `quickscreen-core`，不含任何 GPL 代码 |
-| `windows/`（Phase 2） | `MIT OR Apache-2.0` | [LICENSE-MIT](../LICENSE-MIT) / [LICENSE-APACHE](../LICENSE-APACHE) | 仅链接 Windows 系统框架、`quickscreen-core` 及外部独立安装驱动，不含 GPL 代码 |
-| `android-tv/` | `GPL-3.0-or-later` | [android-tv/LICENSE-GPL3](../android-tv/LICENSE-GPL3) | 通过 JNI 集成 `UxPlay` C 核心实现高兼容性 AirPlay 镜像、音频与 HLS 接收 |
+独立自研核心与桌面源码可选 MIT 或 Apache-2.0。Android TV 自研代码采用 GPL-3.0-or-later。Android 组合程序与桌面版内置的 AirPlay 接收组件按 GPLv3 分发。第三方组件保留各自许可。详见[许可范围](../LICENSE)、[组件及源码获取说明](../THIRD_PARTY_NOTICES.md)与[离线许可全文](../licenses/OpenSource.txt)。
 
 ### 1.4 核心术语表
 

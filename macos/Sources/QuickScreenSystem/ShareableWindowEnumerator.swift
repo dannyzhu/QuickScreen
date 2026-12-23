@@ -48,7 +48,8 @@ public enum ShareableWindowEnumerator {
         "com.apple.controlcenter",
         "com.apple.notificationcenterui",
         "com.apple.systemuiserver",
-        "com.quickscreen.macos"
+        "com.quickscreen.macos",
+        "com.quickscreen.macos.debug"
     ]
 
     public static func filterShareableWindows(_ candidates: [WindowFilterCandidate]) -> [ShareableWindowInfo] {

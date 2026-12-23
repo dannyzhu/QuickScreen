@@ -49,6 +49,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.launch
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -78,11 +81,15 @@ fun RemoteAdminDrawer(
     onToggleWallpaperHdr: (Boolean) -> Unit = {},
     onToggleWallpaperUhd: (Boolean) -> Unit = {},
     onToggleWallpaperMotion: (Boolean) -> Unit = {},
+    updates: com.quickscreen.tv.update.TvUpdates,
     onCheckUpdate: () -> Unit,
+    onInstallUpdate: () -> Unit,
     overlayPermissionMissing: Boolean = false,
     onOpenOverlayPermissionGuide: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
+    var showLicenses by remember { mutableStateOf(false) }
+    if (showLicenses) LicenseDialog { showLicenses = false }
     var confirmPasswordReset by remember { mutableStateOf(false) }
     AnimatedVisibility(
         visible = uiState.remoteDrawerOpen,
@@ -192,7 +199,15 @@ fun RemoteAdminDrawer(
                     DrawerToggle("背景图片灵动动效", uiState.config.wallpapers.dynamicMotion, onToggleWallpaperMotion)
                     DrawerToggle("HDR 壁纸（自动适配）", uiState.config.wallpapers.hdrEnabled, onToggleWallpaperHdr)
                     DrawerToggle("待机 4K 解码与渲染", uiState.config.wallpapers.uhdDecode, onToggleWallpaperUhd)
-                    DrawerRow("检查 GitHub 版本更新", onCheckUpdate)
+                    DrawerToggle("每天自动检查更新", updates.automatic) {
+                        updates.configure(it, updates.download)
+                    }
+                    if (updates.automatic) {
+                        DrawerToggle("空闲时自动下载更新", updates.download) { updates.configure(true, it) }
+                    }
+                    DrawerRow("关于 QuickScreen · 开源许可", { showLicenses = true })
+                    DrawerRow("检查更新", onCheckUpdate, note = updates.note)
+                    updates.action?.let { DrawerRow(it, onInstallUpdate, note = "安装需在电视上确认") }
                     DrawerRow(
                         "关闭面板", onDismiss, tint = Color(0xFFA6CEFF),
                         modifier = Modifier.focusProperties { down = FocusRequester.Cancel },
@@ -494,4 +509,65 @@ private fun DrawerRow(
             }
         }
     }
+}
+
+@Composable
+private fun LicenseDialog(close: () -> Unit) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    var sections by remember { mutableStateOf(listOf("正在读取许可…")) }
+    var index by remember { mutableStateOf(0) }
+    LaunchedEffect(context) {
+        sections = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            try {
+                val notices = context.assets.open("OpenSource.txt").bufferedReader().use { it.readText() }
+                val ndk = context.assets.open("licenses/NDK-libcxx.txt").bufferedReader().use { it.readText() }
+                notices.split("\n========== ").map { it.trim() } +
+                    "Android NDK 27.2.12479018 · libc++ / libc++abi\n$ndk"
+            } catch (_: java.io.IOException) {
+                listOf("无法读取许可文件，请查看对应版本的源码。")
+            }
+        }
+    }
+    val focus = remember { FocusRequester() }
+    val scroll = rememberScrollState()
+    val scope = rememberCoroutineScope()
+    LaunchedEffect(index) { scroll.scrollTo(0) }
+    AlertDialog(
+        modifier = Modifier.onPreviewKeyEvent { event ->
+            val native = event.nativeKeyEvent
+            val direction = when (native.keyCode) {
+                android.view.KeyEvent.KEYCODE_DPAD_UP -> -1
+                android.view.KeyEvent.KEYCODE_DPAD_DOWN -> 1
+                else -> return@onPreviewKeyEvent false
+            }
+            if (native.action == android.view.KeyEvent.ACTION_DOWN) {
+                scope.launch {
+                    scroll.scrollTo((scroll.value + direction * scroll.viewportSize * 4 / 5)
+                        .coerceIn(0, scroll.maxValue))
+                }
+            }
+            true
+        },
+        onDismissRequest = close,
+        title = { Text("QuickScreen · 开源许可   ${index + 1} / ${sections.size}") },
+        text = {
+            Column {
+                Text("源码 github.com/dannyzhu/QuickScreen/releases", fontSize = 14.sp)
+                Text("↑↓ 翻页    ← → 选择操作", fontSize = 12.sp)
+                Text(sections[index], fontSize = 14.sp, lineHeight = 19.sp,
+                    modifier = Modifier.heightIn(max = 240.dp).verticalScroll(scroll))
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = close) { Text("关闭") }
+        },
+        dismissButton = {
+            Row {
+                TextButton(enabled = index > 0, onClick = { index-- }) { Text("上一项") }
+                TextButton(modifier = Modifier.focusRequester(focus),
+                    onClick = { index = (index + 1) % sections.size }) { Text("下一项") }
+            }
+        },
+    )
+    LaunchedEffect(Unit) { focus.requestFocus() }
 }

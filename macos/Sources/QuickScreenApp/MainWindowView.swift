@@ -86,6 +86,18 @@ struct MainWindowView: View {
                 Label(container.receiver.enabled ? "接收 · 运行中" : "接收", systemImage: "display").tag(true)
             }
             .labelsHidden().pickerStyle(.segmented).frame(width: 240).padding(.vertical, 8)
+            .frame(maxWidth: .infinity)
+            .overlay(alignment: .trailing) {
+                Button {
+                    container.updates.presented = true
+                } label: {
+                    Label(container.updates.available.map { "发现新版本 v" + $0.version } ?? "软件更新",
+                          systemImage: "arrow.down.circle")
+                }.buttonStyle(.link).padding(.trailing, 16)
+            }
+            .sheet(isPresented: Bindable(container.updates).projectedValue.presented) {
+                UpdateSheet(model: container.updates, container: container)
+            }
             Divider()
             if container.showReceiver {
                 DesktopReceiverView(receiver: container.receiver)
@@ -304,8 +316,8 @@ struct MainWindowView: View {
                 .font(.caption2)
                 .foregroundStyle(.secondary)
             HStack(spacing: 8) {
-                Button("打开系统设置") {
-                    SystemPermissionHelper.openScreenRecordingSettings()
+                Button("申请录屏权限") {
+                    container.requestScreenRecording()
                 }
                 .font(.caption2)
                 .buttonStyle(.borderedProminent)
@@ -318,6 +330,9 @@ struct MainWindowView: View {
                 .buttonStyle(.bordered)
                 .controlSize(.small)
             }
+            Text("已开启仍提示？请按 ⌘Q 完全退出并重新打开 QuickScreen。")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
         }
         .padding(10)
         .background(Color.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))

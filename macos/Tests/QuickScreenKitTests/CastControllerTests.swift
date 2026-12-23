@@ -651,8 +651,11 @@ final class CastControllerTests: XCTestCase {
 
         transport.emit(.connectionDropped)
 
-        // Wait for all 15 ticks (15 * 5ms = 75ms + buffer)
-        try await Task.sleep(for: .milliseconds(250))
+        // The timer runs on the main actor, which may be busy during the display tests.
+        let deadline = ContinuousClock.now + .seconds(2)
+        while controller.state != .idle && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
 
         XCTAssertEqual(controller.state, .idle)
         XCTAssertEqual(vdisplay.destroyCount, 1)
@@ -1210,7 +1213,11 @@ final class CastControllerTests: XCTestCase {
         send(9, config: true)
         send(10, key: true)
         send(11)
-        try await Task.sleep(for: .milliseconds(140))
+        let deadline = ContinuousClock.now + .seconds(2)
+        while transport.sentVideoFrames.last?.frameID != 11 && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertFalse(transport.sentVideoFrames.contains { (3...8).contains($0.frameID) })
         XCTAssertEqual(transport.sentVideoFrames.suffix(3).map(\.frameID), [9,10,11])
         queue.close()
     }

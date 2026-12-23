@@ -15,8 +15,17 @@ set(UXPLAY_LIB_DIR "${THIRD_PARTY_DIR}/uxplay/lib")
 find_library(log-lib log)
 find_library(android-lib android)
 
-# --- OpenSSL via Android NDK Prefab ---
-find_package(openssl REQUIRED CONFIG)
+# Build a pinned Apache-2.0 libcrypto instead of shipping OpenSSL 1.x.
+get_filename_component(QS_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../../../../.." ABSOLUTE)
+set(QS_SSL_DIR "${QS_ROOT}/android-tv/.cxx/openssl-3.5.10/${ANDROID_ABI}")
+set(QS_SSL_SCRIPT "${QS_ROOT}/scripts/prepare-android-openssl.sh")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${QS_SSL_SCRIPT}")
+execute_process(COMMAND bash "${QS_SSL_SCRIPT}" "${ANDROID_ABI}" "${CMAKE_ANDROID_NDK}" "${QS_SSL_DIR}"
+    COMMAND_ERROR_IS_FATAL ANY)
+add_library(openssl::crypto STATIC IMPORTED)
+set_target_properties(openssl::crypto PROPERTIES
+    IMPORTED_LOCATION "${QS_SSL_DIR}/libcrypto.a"
+    INTERFACE_INCLUDE_DIRECTORIES "${QS_SSL_DIR}/include")
 
 # --- Vendored libplist (C core + libcnary) ---
 add_library(qs_libplist STATIC

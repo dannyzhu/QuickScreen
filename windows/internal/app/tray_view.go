@@ -178,7 +178,11 @@ func (a *App) TrayView(c *ui.Context, openMain func(), openQuickCode func(), qui
 			// Footer: Open Main Window + Quit
 			ui.Row(c).Gap(8).Children(func() {
 				c.Key("tray-open-main")
-				if actionButton(c, btnSecondary, nil, "打开主窗口").
+				title := "打开主窗口"
+				if a.Updates.Available != nil {
+					title = "打开主窗口 · 发现新版本"
+				}
+				if actionButton(c, btnSecondary, nil, title).
 					Grow(1).
 					Height(30).
 					Clicked() {

@@ -6,6 +6,10 @@ import QuickScreenSystem
 public final class QuickScreenAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     public weak var container: AppContainer?
 
+    public func applicationDidBecomeActive(_ notification: Notification) {
+        container?.refreshPermissions()
+    }
+
     public func applicationDidFinishLaunching(_ notification: Notification) {
         applyBundledApplicationIcon()
         container?.applyActivationPolicy()
@@ -41,6 +45,10 @@ public final class QuickScreenAppDelegate: NSObject, NSApplicationDelegate, NSWi
         // Hide instead of destroying so casting & Bonjour scanning stay resident in MenuBarExtra
         sender.orderOut(nil)
         return false
+    }
+
+    public func applicationWillTerminate(_ notification: Notification) {
+        container?.updates.finish()
     }
 
     public func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {

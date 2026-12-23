@@ -83,6 +83,8 @@ targets:
     platform: macOS
     sources:
       - path: Sources/QuickScreenApp
+      - path: ../licenses/OpenSource.txt
+        buildPhase: resources
       - path: ../android-tv/app/src/main/assets/licenses/Opus.txt
         buildPhase: resources
       - path: Resources/QuickScreenIcon.icns
@@ -94,10 +96,10 @@ targets:
     info:
       path: Resources/Info.plist
       properties:
-        CFBundleDisplayName: QuickScreen
+        CFBundleDisplayName: "$(QS_DISPLAY_NAME)"
         CFBundleIconFile: QuickScreenIcon
-        CFBundleShortVersionString: "1.1.82"
-        CFBundleVersion: "100182"
+        CFBundleShortVersionString: "1.1.85"
+        CFBundleVersion: "100185"
         LSMinimumSystemVersion: "14.2"
         NSHighResolutionCapable: true
         NSScreenCaptureUsageDescription: "QuickScreen 需要屏幕录制权限以捕获物理显示器或虚拟扩展副屏画面并投射至局域网电视。"
@@ -118,10 +120,16 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.quickscreen.macos
+        QS_DISPLAY_NAME: QuickScreen
         PRODUCT_NAME: QuickScreen
         INFOPLIST_FILE: Resources/Info.plist
         CODE_SIGN_ENTITLEMENTS: Resources/QuickScreen.entitlements
         LD_RUNPATH_SEARCH_PATHS: "@executable_path/../Frameworks"
+      configs:
+        Debug:
+          # Apple Development and Developer ID have different signing requirements.
+          PRODUCT_BUNDLE_IDENTIFIER: com.quickscreen.macos.debug
+          QS_DISPLAY_NAME: QuickScreen Debug
 
   QuickScreenKitTests:
     type: bundle.unit-test

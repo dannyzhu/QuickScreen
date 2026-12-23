@@ -11,15 +11,27 @@ struct QuickScreenApp: App {
             MainWindowView(container: container)
                 .onAppear {
                     appDelegate.container = container
+                    container.updates.start(container)
                     appDelegate.attachCloseInterceptionToMainWindow()
                 }
         }
         .windowResizability(.contentSize)
+        .commands {
+            CommandGroup(after: .appInfo) {
+                OpenSourceButton()
+                Button("检查更新…") {
+                    container.openMainWindow()
+                    container.updates.presented = true
+                    Task { await container.updates.check() }
+                }
+            }
+        }
 
         MenuBarExtra {
             MenuBarPopoverView(container: container)
                 .onAppear {
                     appDelegate.container = container
+                    container.updates.start(container)
                 }
         } label: {
             Image(systemName: menuBarSymbolName)

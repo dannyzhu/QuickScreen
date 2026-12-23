@@ -5,6 +5,11 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 VERSION_FILE="$REPO_ROOT/VERSION"
+# A coordinated release reserves its version once for all four builds.
+if [[ $# == 0 && -n "${QS_RELEASE_VERSION:-}" ]]; then
+  [[ "$QS_RELEASE_VERSION" == "$(cat "$VERSION_FILE")" ]] || { echo "Release version mismatch" >&2; exit 1; }
+  set -- --current --no-sync
+fi
 NO_SYNC=0
 MODE="bump"
 SET_VERSION=""

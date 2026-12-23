@@ -173,6 +173,8 @@ popd >/dev/null
 
 BUILT_APP="$DERIVED_DATA/Build/Products/Release/QuickScreen.app"
 [[ -d "$BUILT_APP" ]] || fail "Built app not found at $BUILT_APP"
+[[ "$(plutil -extract CFBundleIdentifier raw "$BUILT_APP/Contents/Info.plist")" == com.quickscreen.macos ]] \
+  || fail "Unexpected release bundle ID"
 touch "$BUILT_APP"
 
 STAGE_DIR="$WORK_DIR/stage"
@@ -181,6 +183,7 @@ APP_PATH="$STAGE_DIR/QuickScreen.app"
 ditto "$BUILT_APP" "$APP_PATH"
 HELPER="$APP_PATH/Contents/Helpers/quickscreen-airplay"
 "$MACOS_DIR/AirPlayHelper/stage.sh" "$APP_PATH" "$WORK_DIR/quickscreen-airplay"
+python3 "$ROOT_DIR/scripts/verify-licenses.py" "$APP_PATH"
 xattr -cr "$APP_PATH"
 touch "$APP_PATH"
 

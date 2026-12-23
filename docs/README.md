@@ -6,6 +6,8 @@ QuickScreen 是一款面向 **Android 电视 / 电视盒子、macOS、Windows �
 
 ## 文档导航
 
+[安装与使用](../README.md) · [电视 Agent 安装指南](install-tv-agent.md) · [进阶使用与构建](advanced.md) · [软件更新与发布](software-updates.md) · [首页截图清单](screenshots/README.md)
+
 | 文档 | 内容说明 |
 | :--- | :--- |
 | [电视发现恢复与视频直投](./tv-discovery-and-video.md) | 组播健康检查、外部验收、4K 选轨和调试栏说明 |
@@ -32,16 +34,9 @@ QuickScreen 是一款面向 **Android 电视 / 电视盒子、macOS、Windows �
 
 ---
 
-## 开源双层许可证边界
+## 开源许可
 
-由于 Android TV 端通过 JNI 链接成熟的开源 AirPlay 接收引擎 `UxPlay`（`GPL-3.0` 协议），仓库采用清晰的分层开源授权，既完全合规，又让核心协议库与桌面端保持宽松授权：
-
-| 模块目录 | 许可证 | 原因说明 |
-| :--- | :--- | :--- |
-| `core/` (`quickscreen-core`) | `MIT OR Apache-2.0` | 自研 Rust 协议核心，与 GPLv3 向上兼容，也可被任意桌面/第三方项目复用 |
-| `macos/` | `MIT OR Apache-2.0` | 仅链接系统框架与 `quickscreen-core`，不含 GPL 代码 |
-| `windows/` | `MIT OR Apache-2.0` | 仅链接系统框架、`quickscreen-core` 及外部独立安装驱动，不含 GPL 代码 |
-| `android-tv/` | `GPL-3.0-or-later` | 通过 JNI 集成 `UxPlay` C 核心实现高兼容性 AirPlay 2 镜像/音频/HLS 接收 |
+独立自研核心与桌面源码可选 MIT 或 Apache-2.0。Android TV 自研代码采用 GPL-3.0-or-later。Android 组合程序与桌面版内置的 AirPlay 接收组件按 GPLv3 分发。第三方组件保留各自许可。详见[许可范围](../LICENSE)、[组件及源码获取说明](../THIRD_PARTY_NOTICES.md)与[离线许可全文](../licenses/OpenSource.txt)。
 
 ---
 

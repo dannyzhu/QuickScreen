@@ -1,3 +1,8 @@
 # MyGo v0.10 checks the exact generated Go header, including its LF terminator.
 windows/internal/qsengine/*.go text eol=lf
 windows/internal/qsengine/rust/src/mygo.rs text eol=lf
+LICENSE-APACHE text eol=lf
+android-tv/LICENSE-GPL3 text eol=lf
+licenses/*.txt text eol=lf whitespace=-trailing-space
+compliance/* text eol=lf whitespace=-trailing-space
+android-tv/app/src/main/assets/licenses/NDK-libcxx.txt text eol=lf whitespace=-blank-at-eof

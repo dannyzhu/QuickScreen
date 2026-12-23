@@ -24,10 +24,23 @@ func (a *App) View(c *ui.Context) {
 					if a.receivingTab {
 						active = "receive"
 					}
-					segmentedBar(c, "tabs", []segOption{{"send", "发送"}, {"receive", label}}, active, func(id string) { a.receivingTab = id == "receive" })
+					segmentedBar(c, "tabs", []segOption{{"send", "发送"}, {"receive", label}}, active, func(id string) { a.Updates.Visible = false; a.receivingTab = id == "receive" })
 				})
+				if a.Updates.Action != nil {
+					title := "软件更新"
+					if a.Updates.Available != nil {
+						title = "发现新版本 v" + a.Updates.Available.Version
+					}
+					if actionButton(c, btnGhost, nil, title).Height(30).Clicked() {
+						a.Updates.Visible = !a.Updates.Visible
+					}
+				}
 			})
 			ui.Box(c).Height(1).Background(p.Border)
+			if a.Updates.Visible {
+				a.updateView(c, p)
+				return
+			}
 			if a.receivingTab {
 				a.receiveView(c, p)
 				return

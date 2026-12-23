@@ -138,6 +138,8 @@ mkdir -p "$BUILD_DIR"
 
 BUILT_APP="$DERIVED_DATA/Build/Products/Debug/QuickScreen.app"
 [[ -d "$BUILT_APP" ]] || fail "Built Debug app not found at $BUILT_APP"
+[[ "$(plutil -extract CFBundleIdentifier raw "$BUILT_APP/Contents/Info.plist")" == com.quickscreen.macos.debug ]] \
+  || fail "Debug must use its own bundle ID to isolate screen recording permissions"
 rm -f "$BUILT_APP/Contents/Resources/AppIcon.icns"
 touch "$BUILT_APP"
 

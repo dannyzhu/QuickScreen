@@ -68,6 +68,7 @@ val releaseKeystorePath = System.getenv("QUICKSCREEN_KEYSTORE")?.takeIf { it.isN
 android {
     namespace = "com.quickscreen.tv"
     // Keep the original photos identical across both receivers.
+    sourceSets.getByName("main").assets.srcDir(File(repoRootDir, "licenses"))
     sourceSets.getByName("main").assets.srcDir(File(repoRootDir, "macos/Sources/QuickScreenSystem/StandbyAssets"))
     compileSdk = 35
     ndkVersion = "27.2.12479018"
@@ -132,7 +133,6 @@ android {
     buildFeatures {
         compose = true
         buildConfig = true
-        prefab = true
     }
 
     externalNativeBuild {
@@ -187,8 +187,6 @@ dependencies {
     implementation(project(":tv-core"))
     implementation(project(":tv-web"))
 
-    // OpenSSL 1.1.1 Prefab native package required by vendored UxPlay AirPlay/RAOP core
-    implementation("com.android.ndk.thirdparty:openssl:1.1.1q-beta-1")
 
     implementation(platform("androidx.compose:compose-bom:2024.12.01"))
     implementation("androidx.compose.ui:ui")
@@ -217,4 +215,18 @@ dependencies {
     testImplementation("junit:junit:4.13.2")
     androidTestImplementation("androidx.test:runner:1.6.2")
     androidTestImplementation("junit:junit:4.13.2")
+}
+
+// Runtime coordinates used to regenerate the offline notices in a release checkout.
+tasks.register("releaseLicenseInventory") {
+    doLast {
+        val output = layout.buildDirectory.file("release-dependencies.txt").get().asFile
+        output.parentFile.mkdirs()
+        val artifacts = configurations.getByName("releaseRuntimeClasspath")
+            .resolvedConfiguration.resolvedArtifacts
+        output.writeText(artifacts.mapNotNull {
+            val id = it.id.componentIdentifier as? org.gradle.api.artifacts.component.ModuleComponentIdentifier
+            id?.let { dep -> "${dep.group}:${dep.module}:${dep.version}" }
+        }.distinct().sorted().joinToString("\n", postfix = "\n"))
+    }
 }

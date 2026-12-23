@@ -33,6 +33,9 @@ Unicode true
 !insertmacro RequireReceiverFile "libmpv-2.dll"
 !insertmacro RequireReceiverFile "vulkan-1.dll"
 !insertmacro RequireReceiverFile "Qsengine.dll"
+!insertmacro RequireReceiverFile "OpenSource.txt"
+!insertmacro RequireReceiverFile "vdd\driver\MttVDD-LICENSE.txt"
+!insertmacro RequireReceiverFile "vdd\driver\nefcon-LICENSE.txt"
 
 ; Negotiated media ports vary by session. Restrict these rules to the
 ; installed programs on the same subnet, never the public network profile.
@@ -78,7 +81,7 @@ VIAddVersionKey "CompanyName" "${APP_PUBLISHER}"
 VIAddVersionKey "FileDescription" "${APP_NAME} Windows ${APP_ARCH} Installer"
 VIAddVersionKey "FileVersion" "${APP_VERSION}.0"
 VIAddVersionKey "ProductVersion" "${APP_VERSION}"
-VIAddVersionKey "LegalCopyright" "MIT OR Apache-2.0"
+VIAddVersionKey "LegalCopyright" "Copyright 2026 QuickScreen Contributors. See OpenSource.txt"
 
 ; Modern UI 2 Configuration
 !define MUI_ABORTWARNING
@@ -126,9 +129,14 @@ FunctionEnd
 Section "QuickScreen 主程序与防火墙配置（必需）" SecCore
   SectionIn RO
 
-  ; Stop any running instance cleanly before overwriting files
-  nsExec::ExecToLog 'taskkill /F /IM "${APP_EXE}"'
-  Pop $0
+  ; In-app updates wait for their own parent. Do not terminate other sessions.
+  ${GetParameters} $0
+  ClearErrors
+  ${GetOptions} $0 "/QSUPDATE" $1
+  ${If} ${Errors}
+    nsExec::ExecToLog 'taskkill /F /IM "${APP_EXE}"'
+    Pop $0
+  ${EndIf}
 
   SetOutPath "$INSTDIR"
   File /r "${STAGE_DIR}\*.*"

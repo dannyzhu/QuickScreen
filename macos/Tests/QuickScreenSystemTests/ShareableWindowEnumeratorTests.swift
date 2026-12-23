@@ -70,7 +70,8 @@ final class ShareableWindowEnumeratorTests: XCTestCase {
             WindowFilterCandidate(id: 304, title: "Notifications", appName: "Notification Center", bundleIdentifier: "com.apple.notificationcenterui", owningPID: 53, width: 360, height: 500, windowLayer: 0, isOnScreen: true),
             WindowFilterCandidate(id: 305, title: "Menu Extra", appName: "SystemUIServer", bundleIdentifier: "com.apple.systemuiserver", owningPID: 54, width: 300, height: 200, windowLayer: 0, isOnScreen: true),
             // Excluded: QuickScreen itself
-            WindowFilterCandidate(id: 306, title: "QuickScreen", appName: "QuickScreen", bundleIdentifier: "com.quickscreen.macos", owningPID: 999, width: 760, height: 520, windowLayer: 0, isOnScreen: true)
+            WindowFilterCandidate(id: 306, title: "QuickScreen", appName: "QuickScreen", bundleIdentifier: "com.quickscreen.macos", owningPID: 999, width: 760, height: 520, windowLayer: 0, isOnScreen: true),
+            WindowFilterCandidate(id: 307, title: "QuickScreen", appName: "QuickScreen Debug", bundleIdentifier: "com.quickscreen.macos.debug", owningPID: 998, width: 760, height: 520, windowLayer: 0, isOnScreen: true)
         ]
 
         let filtered = ShareableWindowEnumerator.filterShareableWindows(candidates)

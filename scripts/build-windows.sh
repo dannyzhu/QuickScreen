@@ -181,6 +181,8 @@ for vdd_arch in x64 arm64; do
   [[ -f "$STAGE_DIR/vdd/driver/$vdd_arch/nefconw.exe" ]] || fail "Bundled nefcon installer missing: vdd/driver/$vdd_arch/nefconw.exe"
 done
 
+cp "$ROOT_DIR/licenses/OpenSource.txt" "$STAGE_DIR/"
+python3 "$ROOT_DIR/scripts/verify-licenses.py" "$STAGE_DIR"
 log "Inspecting PE DLL imports on QuickScreen.exe and Qsengine.dll"
 is_windows_system_dll() {
   local lower

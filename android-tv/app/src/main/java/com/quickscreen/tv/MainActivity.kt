@@ -67,7 +67,7 @@ import com.quickscreen.tv.ui.TvDiagnosticsCollector
 import com.quickscreen.tv.ui.TvDiagnosticsSnapshot
 import com.quickscreen.tv.ui.computeLissajousShift
 import com.quickscreen.tv.ui.computeRightRegionLuminance
-import com.quickscreen.tv.web.GitHubReleaseUpdateChecker
+import com.quickscreen.tv.update.TvUpdates
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.map
@@ -136,6 +136,16 @@ class MainActivity : ComponentActivity() {
 
                 var tempQr by remember { mutableStateOf(false) }
                 var osdToast by remember { mutableStateOf<String?>(null) }
+                val updates = remember(svc) { TvUpdates(svc) }
+                LaunchedEffect(updates.automatic, updates.download, session.appInForeground, session.isBusy) {
+                    if (updates.automatic && session.appInForeground && !session.isBusy) {
+                        delay(15_000L)
+                        while (true) {
+                            updates.check(false) { osdToast = it }
+                            delay(900_000L)
+                        }
+                    }
+                }
                 var shiftTick by remember { mutableLongStateOf(0L) }
                 var lanIp by remember { mutableStateOf(QuickScreenForegroundService.detectLanIpv4()) }
                 var networkInfo by remember {
@@ -147,7 +157,7 @@ class MainActivity : ComponentActivity() {
                     mutableStateOf(detectActiveDisplaySpec(svc))
                 }
                 val mediaDir = remember { File(filesDir, "media") }
-                val photoDir = remember { File(cacheDir, "standby-v1") }
+                val photoDir = remember { File(cacheDir, "standby-v2") }
                 val usePhotos = cfg.display.layout == "immersive" &&
                     cfg.wallpapers.items.all { it.file.startsWith("builtin://") }
                 val photos by produceState<List<WallpaperItem>>(emptyList(), usePhotos) {
@@ -712,20 +722,9 @@ class MainActivity : ComponentActivity() {
                             }
                             osdToast = if (enabled) "已开启背景图片灵动动效" else "已关闭背景图片灵动动效"
                         },
-                        onCheckUpdate = {
-                            osdToast = "正在检查 GitHub 新版本…"
-                            scope.launch {
-                                val res = withContext(Dispatchers.IO) {
-                                    GitHubReleaseUpdateChecker(BuildConfig.VERSION_NAME).check()
-                                }
-                                osdToast = when {
-                                    res.offline -> "无法连接 GitHub（请检查外网或通过手机端离线上传 APK 升级）"
-                                    res.updateAvailable && !res.latestVersion.isNullOrBlank() ->
-                                        "发现新版本 v${res.latestVersion}（当前 v${res.currentVersion}），请扫码上传更新"
-                                    else -> "当前已是最新版本 (v${res.currentVersion})"
-                                }
-                            }
-                        },
+                        updates = updates,
+                        onCheckUpdate = { scope.launch { updates.check(true) { osdToast = it } } },
+                        onInstallUpdate = { scope.launch { updates.install { osdToast = it } } },
                         overlayPermissionMissing = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
                             cfg.system.autoStartOnBoot &&
                             !canDrawOverlaysState.value,

@@ -71,7 +71,6 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
-import java.net.HttpURLConnection
 import java.net.URI
 import java.nio.file.Files
 import java.nio.file.Path
@@ -91,7 +90,7 @@ class WebAdminServer(
     private val authService: AuthService = AuthService(),
     private val backupArchiveService: BackupArchiveService = BackupArchiveService(),
     private val apkUpdateValidator: ApkUpdateValidator = ApkUpdateValidator(),
-    private val updateChecker: UpdateChecker = GitHubReleaseUpdateChecker(appVersion),
+    private val updateChecker: UpdateChecker = SignedUpdateChecker(appVersion),
     private val apkInstallTrigger: (Path) -> Unit = {},
     private val staticAssetsProvider: (String) -> ByteArray? = ::loadClasspathWebAsset,
     private val host: String = "0.0.0.0",
@@ -1272,40 +1271,6 @@ class WebAdminServer(
             WebAdminServer::class.java.classLoader
                 ?.getResourceAsStream("web-admin/$name")
                 ?.use { it.readBytes() }
-    }
-}
-
-class GitHubReleaseUpdateChecker(
-    private val currentVersion: String,
-    private val apiUrl: String = "https://api.github.com/repos/quickscreen/quickscreen/releases/latest",
-) : UpdateChecker {
-    private val json = Json { ignoreUnknownKeys = true }
-
-    override suspend fun check(): UpdateCheckResponse {
-        return try {
-            val conn = URI.create(apiUrl).toURL().openConnection() as HttpURLConnection
-            conn.requestMethod = "GET"
-            conn.connectTimeout = 3_000
-            conn.readTimeout = 3_000
-            conn.setRequestProperty("Accept", "application/vnd.github+json")
-            conn.setRequestProperty("User-Agent", "QuickScreen-TV/$currentVersion")
-            if (conn.responseCode !in 200..299) {
-                return UpdateCheckResponse(currentVersion = currentVersion, offline = true)
-            }
-            val body = conn.inputStream.bufferedReader().use { it.readText() }
-            val root = json.parseToJsonElement(body).jsonObject
-            val tag = root["tag_name"]?.jsonPrimitive?.content?.removePrefix("v")
-            val url = root["html_url"]?.jsonPrimitive?.content
-            UpdateCheckResponse(
-                currentVersion = currentVersion,
-                latestVersion = tag,
-                updateAvailable = !tag.isNullOrBlank() && tag != currentVersion,
-                offline = false,
-                releaseUrl = url,
-            )
-        } catch (_: Exception) {
-            UpdateCheckResponse(currentVersion = currentVersion, offline = true)
-        }
     }
 }
 

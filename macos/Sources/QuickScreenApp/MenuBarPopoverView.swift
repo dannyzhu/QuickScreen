@@ -844,9 +844,17 @@ struct MenuBarPopoverView: View {
 
             Spacer()
 
-            Text("v\(appVersionText)")
-                .font(.caption2.monospacedDigit())
-                .foregroundStyle(.tertiary)
+            if container.updates.available != nil {
+                Button("有更新") {
+                    openWindow(id: "main")
+                    container.openMainWindow()
+                    container.updates.presented = true
+                }.font(.caption.bold()).foregroundStyle(Color.accentColor)
+            } else {
+                Text("v\(appVersionText)")
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.tertiary)
+            }
 
             Button("退出") {
                 NSApp.terminate(nil)

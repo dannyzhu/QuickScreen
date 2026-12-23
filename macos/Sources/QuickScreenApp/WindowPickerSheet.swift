@@ -46,7 +46,7 @@ struct WindowPickerSheet: View {
     }
 
     private var pendingWindow: ShareableWindowInfo? {
-        guard let id = pendingWindowID else { return nil }
+        guard container.hasScreenRecordingPermission, let id = pendingWindowID else { return nil }
         return castController.shareableWindows.first(where: { $0.id == id })
     }
 
@@ -54,8 +54,10 @@ struct WindowPickerSheet: View {
         VStack(spacing: 0) {
             headerBar
             Divider()
-            filterBar
-            Divider()
+            if container.hasScreenRecordingPermission {
+                filterBar
+                Divider()
+            }
             contentArea
             Divider()
             footerBar
@@ -63,7 +65,14 @@ struct WindowPickerSheet: View {
         .frame(width: 680, height: 460)
         .onAppear {
             pendingWindowID = castController.selectedWindowID
-            Task { await reloadWindowsAndThumbnails() }
+            container.refreshPermissions()
+        }
+        .task(id: container.hasScreenRecordingPermission) {
+            guard container.hasScreenRecordingPermission else {
+                thumbnails.removeAll()
+                return
+            }
+            await reloadWindowsAndThumbnails()
         }
     }
 
@@ -98,7 +107,7 @@ struct WindowPickerSheet: View {
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
-            .disabled(isLoading)
+            .disabled(isLoading || !container.hasScreenRecordingPermission)
         }
         .padding(.horizontal, 18)
         .padding(.vertical, 12)
@@ -202,13 +211,12 @@ struct WindowPickerSheet: View {
                 Text("需要「屏幕录制」权限以预览和捕获应用窗口")
                     .font(.subheadline.weight(.medium))
                 HStack(spacing: 10) {
-                    Button("打开系统设置") {
-                        SystemPermissionHelper.openScreenRecordingSettings()
+                    Button("申请录屏权限") {
+                        container.requestScreenRecording()
                     }
                     .buttonStyle(.borderedProminent)
                     Button("重新检测") {
                         container.refreshPermissions()
-                        Task { await reloadWindowsAndThumbnails() }
                     }
                     .buttonStyle(.bordered)
                 }
@@ -273,7 +281,7 @@ struct WindowPickerSheet: View {
                         .lineLimit(1)
                         .foregroundStyle(.secondary)
                 }
-            } else {
+            } else if container.hasScreenRecordingPermission {
                 Text("单击预览卡片选择窗口，双击可直接确认")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -308,7 +316,9 @@ struct WindowPickerSheet: View {
         defer { isLoading = false }
 
         container.refreshPermissions()
+        guard container.hasScreenRecordingPermission else { return }
         await castController.refreshShareableWindows()
+        guard !Task.isCancelled, container.hasScreenRecordingPermission else { return }
 
         if let current = pendingWindowID,
            !castController.shareableWindows.contains(where: { $0.id == current }) {
@@ -319,6 +329,7 @@ struct WindowPickerSheet: View {
 
         let ids = castController.shareableWindows.map(\.id)
         let captured = await WindowThumbnailCapturer.captureThumbnails(for: ids, width: 320, height: 180)
+        guard !Task.isCancelled, container.hasScreenRecordingPermission else { return }
         thumbnails = captured
     }
 

@@ -213,6 +213,8 @@ class QuickScreenForegroundService : Service() {
         private set
     lateinit var coordinator: CastSessionCoordinator
         private set
+    lateinit var apkUpdateValidator: ApkUpdateValidator
+        private set
     lateinit var webServer: WebAdminServer
         private set
     lateinit var dlnaServer: DlnaMediaRendererServer
@@ -440,7 +442,7 @@ class QuickScreenForegroundService : Service() {
 
         val installer = ApkInstaller(applicationContext)
         val (installedVersionCode, installedCertSha256) = extractInstalledApkSigningInfo()
-        val apkUpdateValidator = ApkUpdateValidator(
+        apkUpdateValidator = ApkUpdateValidator(
             expectedPackageName = packageName,
             installedVersionCode = installedVersionCode,
             expectedSignerCertSha256 = installedCertSha256.takeIf { it.isNotEmpty() },

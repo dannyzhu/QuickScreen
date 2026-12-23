@@ -48,3 +48,6 @@ node_modules/
 *.mobileprovision
 .env
 .env.*
+
+update-signing.pem
+__pycache__/

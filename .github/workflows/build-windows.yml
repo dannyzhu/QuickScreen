@@ -10,10 +10,17 @@ on:
       - "android-tv/app/src/main/cpp/**"
       - "scripts/prepare-win-*.sh"
       - "scripts/verify-win-receiver.py"
+      - "scripts/verify-licenses.py"
+      - "licenses/**"
+      - "compliance/**"
+      - "LICENSE*"
+      - "THIRD_PARTY_NOTICES.md"
       - "scripts/build-windows.sh"
       - "scripts/nsis-cleanup.py"
       - ".gitattributes"
       - "scripts/test-vdd-install.ps1"
+      - "scripts/test-update-portable.ps1"
+      - "scripts/fixtures/update-test.json"
       - "VERSION"
       - ".github/workflows/build-windows.yml"
   pull_request:
@@ -24,10 +31,17 @@ on:
       - "android-tv/app/src/main/cpp/**"
       - "scripts/prepare-win-*.sh"
       - "scripts/verify-win-receiver.py"
+      - "scripts/verify-licenses.py"
+      - "licenses/**"
+      - "compliance/**"
+      - "LICENSE*"
+      - "THIRD_PARTY_NOTICES.md"
       - "scripts/build-windows.sh"
       - "scripts/nsis-cleanup.py"
       - ".gitattributes"
       - "scripts/test-vdd-install.ps1"
+      - "scripts/test-update-portable.ps1"
+      - "scripts/fixtures/update-test.json"
       - "VERSION"
       - ".github/workflows/build-windows.yml"
   workflow_dispatch:
@@ -60,6 +74,10 @@ jobs:
             windows/internal/qsengine/rust -> target
             core -> target
 
+      - name: Test portable updating and rollback
+        shell: powershell
+        run: ./scripts/test-update-portable.ps1
+
       - name: Test virtual display driver installation decisions
         shell: powershell
         run: ./scripts/test-vdd-install.ps1
@@ -91,6 +109,7 @@ jobs:
         run: |
           go tool mygo build -platform windows/amd64 -skip-installer -o build
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item ../licenses/OpenSource.txt build/windows-amd64/OpenSource.txt
           Copy-Item ../android-tv/app/src/main/assets/licenses/Opus.txt build/windows-amd64/Opus.txt
 
       - name: Test Go against the built Windows receiver engine
@@ -192,6 +211,8 @@ jobs:
           if (!(Test-Path "$stage\vdd\install-vdd.ps1")) {
             Copy-Item windows/installer/vdd "$stage\vdd" -Recurse
           }
+          python scripts/verify-licenses.py "$stage"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $version = (Get-Content VERSION -Raw).Trim()
           $icon = Join-Path $env:RUNNER_TEMP 'quickscreen.ico'
           $cleanup = Join-Path $env:RUNNER_TEMP 'cleanup.nsh'

@@ -5,6 +5,16 @@ import QuickScreenSystem
 @testable import QuickScreenApp
 
 @MainActor final class DesktopReceiverTests: XCTestCase {
+    func testActivationRechecksScreenPermissionWithoutRequestingAccess() async {
+        let app = AppContainer()
+        let delegate = QuickScreenAppDelegate()
+        delegate.container = app
+        let current = SystemPermissionHelper.hasScreenCaptureAccess()
+        app.hasScreenRecordingPermission = !current
+        delegate.applicationDidBecomeActive(Notification(name: NSApplication.didBecomeActiveNotification))
+        XCTAssertEqual(app.hasScreenRecordingPermission, current)
+    }
+
     func testMatchedResolutionMenuIncludesBothHiDPIModesAndNative() async throws {
         let app = AppContainer()
         let device = DiscoveredDevice(id: "mini", roomName: "Screen", host: "localhost", displayPixels: "5120x2880@60")

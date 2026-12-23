@@ -1385,13 +1385,13 @@ function bindEvents() {
   // Update Check & Local APK Upload
   $('btn-check-update').addEventListener('click', async () => {
     const resultEl = $('update-check-result');
-    resultEl.textContent = '正在检查 GitHub 新版本…';
+    resultEl.textContent = '正在检查更新…';
     try {
       const info = await apiJson('/api/v1/update/check');
       resultEl.textContent = info.offline
-        ? '当前电视无法访问外网，可使用下方本地上传 APK 升级。'
+        ? '暂时无法获取或验证更新，可使用下方本地上传 APK 升级。'
         : info.update_available
-          ? `发现新版本 v${info.latest_version}（当前 v${info.current_version}）`
+          ? `发现新版本 v${info.latest_version}（当前 v${info.current_version}），可在电视设置中下载并安装。`
           : `已是最新版本 v${info.current_version}`;
     } catch (err) {
       resultEl.textContent = `检查更新失败：${err.message}`;

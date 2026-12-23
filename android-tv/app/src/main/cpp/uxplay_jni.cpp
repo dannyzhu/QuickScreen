@@ -1,5 +1,9 @@
 #include <jni.h>
 #include <android/log.h>
+#include <openssl/crypto.h>
+#if OPENSSL_VERSION_MAJOR != 3
+#error QuickScreen requires OpenSSL 3
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -1017,6 +1021,7 @@ Java_com_quickscreen_tv_airplay_UxPlayBridge_nativeStart(
     g_ctx.hlsVideoActive.store(false);
     g_ctx.lastMirrorVideoPtsUs.store(0);
 #ifdef HAVE_UXPLAY_CORE
+    LOGI("AirPlay library: %s", OpenSSL_version(OPENSSL_VERSION));
     teardownNativeLocked(lock);
 #endif
 

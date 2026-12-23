@@ -14,6 +14,7 @@ public final class AppContainer {
     public let castController: CastController
     public let intentCoordinator: ConnectIntentCoordinator
 
+    let updates = SoftwareUpdate()
     let sender: SenderTools
     let receiver = DesktopReceiver()
     var showReceiver = false
@@ -231,6 +232,15 @@ public final class AppContainer {
 
     public func refreshPermissions() {
         hasScreenRecordingPermission = SystemPermissionHelper.hasScreenCaptureAccess()
+    }
+
+    func requestScreenRecording() {
+        // Register this signed app with macOS before directing the user to Settings.
+        SystemPermissionHelper.requestScreenCaptureAccess()
+        refreshPermissions()
+        if !hasScreenRecordingPermission {
+            SystemPermissionHelper.openScreenRecordingSettings()
+        }
     }
 
     public func applyActivationPolicy() {

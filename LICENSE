@@ -1,0 +1,31 @@
+QuickScreen
+Copyright (c) 2026 QuickScreen Contributors
+
+License scope (SPDX identifiers)
+
+* Unless otherwise specified, original, independently reusable QuickScreen
+  code in core/, macos/ and windows/ and original project build scripts
+  are offered under MIT OR Apache-2.0 at your option. See LICENSE-MIT
+  and LICENSE-APACHE. This also covers the original wallpaper generator
+  and its three generated landscapes introduced in v1.1.85.
+* Original Android TV application code is offered under GPL-3.0-or-later.
+  See android-tv/LICENSE-GPL3. You may redistribute and/or modify that
+  code under the GNU General Public License as published by the Free
+  Software Foundation, either version 3 or (at your option) any later version.
+* The Android application incorporating UxPlay and the UxPlay-based
+  AirPlay receiver helpers for macOS and Windows are distributed under
+  GNU GPL version 3. For the full desktop releases we also supply the
+  GPLv3 notices and corresponding sources. Do not assume a desktop
+  installer as a whole is covered only by the permissive licenses.
+* Third-party material, including imported or modified sources, libraries,
+  drivers, codecs and web assets, retains its own copyright and license
+  notices. Specific file notices take precedence. No trademark rights
+  are granted. This statement does not change past releases.
+
+This program is distributed WITHOUT ANY WARRANTY, including without the
+implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+See the applicable licenses for details.
+
+Sources, modification notes and build instructions: THIRD_PARTY_NOTICES.md
+Offline notices and license texts: licenses/OpenSource.txt
+Source downloads by version: https://github.com/dannyzhu/QuickScreen/releases
