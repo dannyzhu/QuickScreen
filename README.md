@@ -2,18 +2,21 @@
   <img src="android-tv/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png" width="88" alt="QuickScreen">
 </p>
 
-# QuickScreen · 会议室 Android TV / Mac / Win  无线投屏
+# QuickScreen · 会议室 Android TV / Mac / Win 无线投屏
 
-**会前显示企业欢迎页，开会时无线投屏，画面和声音一起到电视。**
+**会前展示企业欢迎页，开会时画面和声音一起投到大屏，投屏结束后自动回到欢迎页。**
 
-QuickScreen 是为会议室 Android 电视设计的无线投屏软件。空闲时，电视展示企业名称、Logo、会议室名称和投屏指引。开会时，用 Windows、Mac 无线演示，或用 iPhone、iPad 直接投屏。结束后，电视自动回到欢迎页。
+在会议室的 Android TV 上打开 QuickScreen，就能用 **Windows 或 Mac** 演示，来宾用 **iPhone 或 iPad** 无需安装 App 即可投屏。大屏如果连着电脑，也可以直接用 [Mac 或 Windows 接收投屏](#也可以把另一台电脑当作接收屏)。
 
 **支持电脑声音直传**，培训视频和 PPT 旁白都能从电视播放。也可以在 **爱奇艺、优酷、腾讯视频** 等手机 App 中直接投送支持投屏的视频。
 
-[下载最新版](https://github.com/dannyzhu/QuickScreen/releases/latest) · [让 AI 安装电视端](#让-ai-帮你安装) · [配置企业欢迎页](#配置企业欢迎页) · [开始投屏](#开始投屏) · [声音直传](#把电脑声音直传到电视) · [视频投屏](#从爱奇艺优酷腾讯视频投屏)
+[下载最新版](https://github.com/dannyzhu/QuickScreen/releases/latest) · [支持的设备](#支持哪些设备) · [让 AI 安装电视端](#让-ai-帮你安装) · [配置企业欢迎页](#配置企业欢迎页) · [开始投屏](#开始投屏) · [声音直传](#把电脑声音直传到电视) · [视频投屏](#从爱奇艺优酷腾讯视频投屏)
 
-<!-- 截图 1 · 会议室企业欢迎页。补图后去掉下面一行的注释标记。 -->
-<!-- <img src="docs/screenshots/tv-standby.jpg" width="100%" alt="会议室电视展示企业 Logo、公司名称、欢迎语、会议室名称和投屏指引"> -->
+<a href="docs/screenshots/01-sony-tv-standby.png"><img src="docs/screenshots/01-sony-tv-standby.png" width="100%" alt="Sony TV 的湖景壁纸上显示时间、设备名、电脑快连码和投屏指引，左下角是配置二维码"></a>
+
+**会议室欢迎页**　把图中的「SONY TV」换成会议室名称，来宾就能在投屏列表里找到同名设备。还可以加上企业 Logo、欢迎语和轮播海报。
+
+<sub>点击截图可查看大图。连接或配置时，请使用自己屏幕上的快连码、地址和二维码。</sub>
 
 ## 在会议室里怎么用
 
@@ -26,6 +29,42 @@ QuickScreen 是为会议室 Android 电视设计的无线投屏软件。空闲�
 | **爱奇艺、优酷、腾讯视频投屏** | 在手机视频 App 内点「TV / 投屏」，选择会议室电视。支持 DLNA 或 AirPlay 的视频可由电视直接播放，手机用来控制进度。 |
 
 电脑、手机和电视接入同一个能互相访问的局域网即可，Wi-Fi 和网线可以混用。QuickScreen 无需注册，没有广告和水印。会议演示可以在无外网的内网使用，播放在线视频时电视需要能访问视频源。
+
+## 在电视上操作
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="docs/screenshots/02-sony-tv-config.png"><img src="docs/screenshots/02-sony-tv-config.png" width="100%" alt="Sony TV 运维面板选中「显示配置二维码（60 秒）」，下方可设置开机自启动和防休眠"></a><br>
+      <strong>用遥控器打开运维面板</strong><br>
+      待机时按 <strong>OK</strong> 或菜单键，选择「显示配置二维码」。用手机扫码，就能在浏览器里改欢迎页。
+    </td>
+    <td width="50%" valign="top">
+      <a href="docs/screenshots/03-sony-tv-Mac-Display-Show-Debug.png"><img src="docs/screenshots/03-sony-tv-Mac-Display-Show-Debug.png" width="100%" alt="Sony TV 作为 Mac 扩展副屏，左上角显示视频帧率、解码方式和音频传输状态，右侧可关闭调试浮层"></a><br>
+      <strong>Mac 扩展副屏与投屏诊断</strong><br>
+      投屏卡顿或没有声音时，打开「性能与参数调试浮层」，查看帧率、网络和音频通道。演示时可随时关闭。
+    </td>
+  </tr>
+</table>
+
+### 用遥控器控制视频
+
+下图是 iPhone 通过 AirPlay 直投 YouTube 的播放菜单。播放时按 **↑** 打开菜单，用 **← / →** 切换选项卡，按 **OK** 确认。按 **↓** 可打开字幕菜单。
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="docs/screenshots/04-sony-tv-youtube-airplay-01.png"><img src="docs/screenshots/04-sony-tv-youtube-airplay-01.png" width="100%" alt="YouTube 通过 AirPlay 直投，清晰度菜单可选自动或片源提供的 240p 至 1440p 档位"></a><br>
+      <strong>选择视频清晰度</strong><br>
+      默认随带宽自动调整，也可以手动选择清晰度。可选档位取决于片源和电视的解码能力。
+    </td>
+    <td width="50%" valign="top">
+      <a href="docs/screenshots/05-sony-tv-youtube-airplay-02.png"><img src="docs/screenshots/05-sony-tv-youtube-airplay-02.png" width="100%" alt="视频播放速度菜单提供 1 倍、1.25 倍、1.5 倍、1.75 倍和 2 倍"></a><br>
+      <strong>调整播放速度</strong><br>
+      可选 1、1.25、1.5、1.75 和 2 倍速。回顾培训录像时可以加快播放，讲到重点再切回正常速度。
+    </td>
+  </tr>
+</table>
 
 ## 支持哪些设备
 
@@ -99,8 +138,20 @@ https://github.com/dannyzhu/QuickScreen/blob/main/docs/install-tv-agent.md
 
 **多间会议室批量配置**　先配好一台电视，再进入「系统运维 → 多房间一键配置克隆」导出配置。在其他电视上导入时勾选「导入时保留本机原房间名」，即可共用 Logo、壁纸和排版，同时保留各自的会议室名称。
 
-<!-- 截图 2 · 手机网页管理 -->
-<!-- <img src="docs/screenshots/tv-settings.png" width="340" alt="手机扫码后在品牌展示页设置会议室名称、企业 Logo 和公司名称"> -->
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="docs/screenshots/06-android-tv-web-admin-01.jpg"><img src="docs/screenshots/06-android-tv-web-admin-01.jpg" width="100%" alt="网页管理的品牌展示页，可修改房间名称、调整字号、上传企业 Logo 和填写组织名称"></a><br>
+      <strong>品牌展示</strong><br>
+      把房间名称、企业 Logo 和欢迎语放到大屏上。拖动滑块可调整字号和 Logo 大小。
+    </td>
+    <td width="50%" valign="top">
+      <a href="docs/screenshots/07-android-tv-web-admin-02.jpg"><img src="docs/screenshots/07-android-tv-web-admin-02.jpg" width="100%" alt="网页管理的布局图库已选全屏沉浸壁纸和深色毛玻璃，可设置轮播间隔、4K 和 HDR"></a><br>
+      <strong>布局图库</strong><br>
+      选择欢迎页模板和信息卡片样式，添加壁纸并设置轮播间隔。图中使用「全屏沉浸壁纸」和「深色毛玻璃」。
+    </td>
+  </tr>
+</table>
 
 ## 安装到电脑
 
@@ -127,8 +178,11 @@ https://github.com/dannyzhu/QuickScreen/blob/main/docs/install-tv-agent.md
 3. 选择「镜像屏幕」「作为扩展副屏」或「共享应用窗口」。需要大屏出声时，勾选「声音通过 QuickScreen 播放」，否则声音留在本机。
 4. 点击底部蓝色按钮开始。如接收端要求验证，输入大屏显示的投屏验证码。用完后在发送端停止投屏。
 
-<!-- 截图 3 · 效果实拍 -->
-<!-- <img src="docs/screenshots/extended-desktop.jpg" width="100%" alt="演讲者在电脑上看备注，会议室电视全屏显示幻灯片"> -->
+<p align="center">
+  <a href="docs/screenshots/08-mac-send-config.jpg"><img src="docs/screenshots/08-mac-send-config.jpg" width="660" alt="Mac 发送页选中 SONY TV，使用 4K HiDPI 扩展副屏和 150% 缩放，音频路由尚未勾选"></a>
+</p>
+
+**Mac 发送示例**　图中选择了「作为扩展副屏」，用 4K HiDPI 输出画面，桌面缩放为 150%。要让电视同时播放声音，请在下方「音频路由」里勾选[「声音通过 QuickScreen 播放」](#把电脑声音直传到电视)。
 
 **副屏上只有壁纸？** 如果看到的是电脑桌面背景，副屏已经连上了。把窗口拖过主屏边缘试试。如果方向相反，在电脑的显示器设置里调整两个屏幕的相对位置。
 
@@ -144,9 +198,6 @@ https://github.com/dannyzhu/QuickScreen/blob/main/docs/install-tv-agent.md
 - **只展示画面**　取消勾选，声音留在电脑上，适合只展示文档的会议。
 
 新版 QuickScreen 优先用独立通道传输声音，减少画面卡顿对声音的影响。开会前可以先播放一小段带旁白的视频，确认电视音量合适、本机没有重复出声。
-
-<!-- 截图 4 · 电脑声音直传 -->
-<!-- <img src="docs/screenshots/desktop-sender.png" width="720" alt="发送页选中会议室电视，并勾选声音通过 QuickScreen 播放"> -->
 
 ### 从 iPhone 或 iPad 发送
 
@@ -179,8 +230,20 @@ QuickScreen 通过 DLNA 或 AirPlay 接收视频。可投内容和清晰度取�
 
 接收服务每次启动默认关闭，请只在可信网络开启。开启后可以静默等待，也可以勾选「显示待机画面」，在「接收 → 在浏览器中打开设置」里配置欢迎页。支持指定显示器、窗口、全屏、画中画和始终置顶。
 
-<!-- 截图 5 · 电脑接收设置 -->
-<!-- <img src="docs/screenshots/desktop-receiver.png" width="720" alt="接收页中已开启允许接收投屏，可选择显示器和显示方式"> -->
+<table>
+  <tr>
+    <td width="59%" valign="top">
+      <a href="docs/screenshots/09-mac-receiver-screen.jpg"><img src="docs/screenshots/09-mac-receiver-screen.jpg" width="100%" alt="Mac 接收窗口展示待机壁纸、设备名和快连码，左上角开启了可选的调试信息"></a><br>
+      <strong>Mac 接收待机画面</strong><br>
+      开启「显示待机画面」后，来宾可以按屏幕上的设备名或快连码连接。左上角的调试信息可以关闭。
+    </td>
+    <td width="41%" valign="top">
+      <a href="docs/screenshots/10-mac-receiver-config.jpg"><img src="docs/screenshots/10-mac-receiver-config.jpg" width="100%" alt="Mac 接收设置已开启允许接收投屏，Direct、AirPlay 和 DLNA 均可用，可选择窗口、全屏或画中画"></a><br>
+      <strong>Mac 接收设置</strong><br>
+      选择接收画面所在的显示器，再选择窗口、全屏或画中画。演示时需要同时查看其他内容，可以勾选「始终置顶」。
+    </td>
+  </tr>
+</table>
 
 ## 常见问题
 

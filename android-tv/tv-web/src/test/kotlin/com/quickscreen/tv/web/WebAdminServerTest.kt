@@ -819,6 +819,20 @@ class WebAdminServerTest {
             assertTrue(initialCfg["hdr_enabled"]!!.jsonPrimitive.boolean)
             assertTrue(initialCfg["uhd_decode"]!!.jsonPrimitive.boolean)
 
+            // Replay the single-field PATCH sent by the browser, including a fresh read.
+            for (enabled in listOf(false, true)) {
+                val response = client.patch("$baseUrl/api/v1/config") {
+                    contentType(ContentType.Application.Json)
+                    setBody("""{"wallpapers":{"hdr_enabled":$enabled}}""")
+                }
+                assertEquals(HttpStatusCode.OK, response.status)
+                val expected = initialCfg + ("hdr_enabled" to kotlinx.serialization.json.JsonPrimitive(enabled))
+                for (body in listOf(response.bodyAsText(), client.get("$baseUrl/api/v1/config").bodyAsText())) {
+                    val config = json.parseToJsonElement(body).jsonObject["config"]!!.jsonObject
+                    assertEquals(expected, config["wallpapers"]!!.jsonObject.toMap())
+                }
+            }
+
             val offRes = client.patch("$baseUrl/api/v1/config") {
                 contentType(ContentType.Application.Json)
                 setBody("""{"wallpapers":{"dynamic_motion":false,"uhd_decode":false,"hdr_enabled":false}}""")

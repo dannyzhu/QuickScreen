@@ -119,6 +119,29 @@ internal fun StandbyDisplay(
     }
 }
 
+// Replacing the HDR GLSurfaceView during a Compose traversal can leave the new
+// SurfaceView laid out but without a pre-draw. A Web change has no drawer animation
+// to drive another traversal. The first-frame timers only start in surfaceCreated.
+private fun SurfaceView.ensureStandbySurface(onFailure: () -> Unit) {
+    addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+        private val checkSurface = Runnable {
+            if (isAttachedToWindow && isShown && windowVisibility == View.VISIBLE && !holder.surface.isValid) {
+                Log.w("QuickScreenDisplay", "Standby surface not created, switching renderer")
+                onFailure()
+            }
+        }
+
+        override fun onViewAttachedToWindow(view: View) {
+            view.rootView.postInvalidateOnAnimation()
+            view.postDelayed(checkSurface, 2000)
+        }
+
+        override fun onViewDetachedFromWindow(view: View) {
+            view.removeCallbacks(checkSurface)
+        }
+    })
+}
+
 // Render the existing Compose tree straight into the UHD surface. Keeping the tree
 // attached provides layout, lifecycle and animation invalidations without a second
 // display and a second set of full-resolution buffers.
@@ -154,6 +177,7 @@ private fun DirectStandbySurface(
                     output.holder.setFormat(PixelFormat.TRANSLUCENT)
                     output.holder.setFixedSize(3840, 2160)
                     output.holder.addCallback(this)
+                    output.ensureStandbySurface { fail() }
                     addView(output)
                     addView(scene, 3840, 2160)
                 }
@@ -289,6 +313,7 @@ private fun UhdStandbySurface(
                 // 1080p client target on some TVs. Keep the HUD above the surface.
                 holder.setFormat(PixelFormat.TRANSLUCENT)
                 holder.setFixedSize(3840, 2160)
+                ensureStandbySurface(onFailure)
                 holder.addCallback(object : SurfaceHolder.Callback {
                     private var release: (() -> Unit)? = null
                     private var current: ComposeView? = null
