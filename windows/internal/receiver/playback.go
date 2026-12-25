@@ -68,6 +68,17 @@ func (s *Service) Remote() error {
 	}
 	return err
 }
+
+// A pending click belongs to the movie under the pointer, not the next cast.
+func (s *Service) ToggleMovie(id uint64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.state.PlaybackID != id || s.lan == nil || !s.lan.url || !s.state.Video {
+		return nil
+	}
+	return s.control("toggle", "")
+}
+
 func (s *Service) Playback(action, value string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

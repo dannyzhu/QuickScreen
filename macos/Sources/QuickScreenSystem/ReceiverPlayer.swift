@@ -146,7 +146,11 @@ public final class ReceiverPlayer {
 
     // AirPlay distinguishes transport waiting from an explicit pause. Preserve
     // the controller's intent even when AVPlayer temporarily reports rate zero.
-    private var wantsPlayback = false
+    var onPauseIndicator: ((Bool) -> Void)?
+    var pausedByUser: Bool { isActive && !wantsPlayback }
+    private var wantsPlayback = false {
+        didSet { onPauseIndicator?(pausedByUser) }
+    }
     private var stalledTicks = 0
     private var lastPosition: Double?
 

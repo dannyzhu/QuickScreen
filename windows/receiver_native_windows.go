@@ -30,6 +30,7 @@ const (
 )
 
 type nativeOutput struct {
+	pressed                                bool
 	power                                  receiverPower
 	lastClick                              time.Time
 	lastX, lastY                           int
@@ -38,6 +39,11 @@ type nativeOutput struct {
 	onAction                               func(string)
 	saved                                  uintptr
 	addedClip, pip, locked, sleep, visible bool
+}
+
+func doubleClickDelay() time.Duration {
+	ms, _, _ := outputUser.NewProc("GetDoubleClickTime").Call()
+	return time.Duration(ms) * time.Millisecond
 }
 
 // The video subtree is disabled for input. MyGo handles client clicks on its
@@ -174,10 +180,10 @@ func outputWndProc(hwnd, msg, w, l, id, data uintptr) uintptr {
 			// The main MyGo window class does not set CS_DBLCLKS.
 			x, y := int(int16(l)), int(int16(l>>16))
 			now := time.Now()
-			interval, _, _ := outputUser.NewProc("GetDoubleClickTime").Call()
 			dx, _, _ := outputUser.NewProc("GetSystemMetrics").Call(36)
 			dy, _, _ := outputUser.NewProc("GetSystemMetrics").Call(37)
-			if now.Sub(n.lastClick) <= time.Duration(interval)*time.Millisecond && 2*max(x-n.lastX, n.lastX-x) <= int(dx) && 2*max(y-n.lastY, n.lastY-y) <= int(dy) {
+			if now.Sub(n.lastClick) <= doubleClickDelay() && 2*max(x-n.lastX, n.lastX-x) <= int(dx) && 2*max(y-n.lastY, n.lastY-y) <= int(dy) {
+				n.pressed = false
 				n.lastClick = time.Time{}
 				n.onAction("double")
 				return 0
@@ -185,7 +191,17 @@ func outputWndProc(hwnd, msg, w, l, id, data uintptr) uintptr {
 			n.lastClick = now
 			n.lastX = x
 			n.lastY = y
+			n.pressed = true
+		case 0x202: // WM_LBUTTONUP
+			x, y := int(int16(l)), int(int16(l>>16))
+			if n.pressed && max(x-n.lastX, n.lastX-x, y-n.lastY, n.lastY-y) < 4 {
+				n.onAction("click")
+			}
+			n.pressed = false
+		case 0x1f, 0x215: // cancel mode, capture lost
+			n.pressed = false
 		case 0x203:
+			n.pressed = false
 			n.lastClick = time.Time{}
 			n.onAction("double")
 			return 0
@@ -196,6 +212,11 @@ func outputWndProc(hwnd, msg, w, l, id, data uintptr) uintptr {
 			if l&(1<<30) == 0 {
 				switch w {
 				case 0x20:
+					for _, modifier := range []uintptr{0x10, 0x11, 0x12, 0x5b, 0x5c} {
+						if state, _, _ := outputUser.NewProc("GetKeyState").Call(modifier); state&0x8000 != 0 {
+							return 0
+						}
+					}
 					n.onAction("pause")
 					return 0
 				case 0x1b:

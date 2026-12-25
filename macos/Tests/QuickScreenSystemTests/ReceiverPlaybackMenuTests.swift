@@ -5,6 +5,61 @@ import XCTest
 
 @MainActor
 final class ReceiverPlaybackMenuTests: XCTestCase {
+    func testVideoClickAndSpacePauseWithoutInterferingWithDoubleClick() async throws {
+        let media = try LocalMedia()
+        defer { media.finish() }
+        let player = ReceiverPlayer(allowLoopback: true)
+        let display = ReceiverWindow(present: false)
+        defer { display.hide(); player.stop() }
+        player.muted = true
+        player.play(media.url)
+        display.showMedia(player, fullscreen: false)
+        let window = try XCTUnwrap(display.window)
+        let view = try XCTUnwrap(window.contentView)
+        let center = NSPoint(x: view.bounds.midX, y: view.bounds.midY)
+        func click(_ count: Int) throws {
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                let e = try XCTUnwrap(NSEvent.mouseEvent(with: type, location: view.convert(center, to: nil),
+                    modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil,
+                    eventNumber: 1, clickCount: count, pressure: 1))
+                if type == .leftMouseDown { view.mouseDown(with: e) } else { view.mouseUp(with: e) }
+            }
+        }
+        func space(repeatKey: Bool = false) throws {
+            window.sendEvent(try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [],
+                timestamp: 0, windowNumber: window.windowNumber, context: nil, characters: " ",
+                charactersIgnoringModifiers: " ", isARepeat: repeatKey, keyCode: 49)))
+        }
+        let settle = Duration.seconds(NSEvent.doubleClickInterval + 0.10)
+        try click(1)
+        try await Task.sleep(for: settle)
+        XCTAssertFalse(player.isPlaying)
+        view.layoutSubtreeIfNeeded()
+        let play = try XCTUnwrap(view.layer?.sublayers?.first { $0.name == "ResumePlayback" })
+        XCTAssertFalse(play.isHidden)
+        XCTAssertEqual(play.frame.midX, center.x, accuracy: 1)
+        XCTAssertEqual(play.frame.midY, center.y, accuracy: 1)
+        try space()
+        try space(repeatKey: true)
+        XCTAssertTrue(player.isPlaying)
+        XCTAssertTrue(play.isHidden)
+        try click(1)
+        try click(2)
+        try await Task.sleep(for: settle)
+        XCTAssertTrue(player.isPlaying)
+        XCTAssertEqual(display.presentation, .fullscreen)
+        player.pause()
+        XCTAssertFalse(play.isHidden)
+        try click(1)
+        try await Task.sleep(for: settle)
+        XCTAssertTrue(player.isPlaying)
+        XCTAssertTrue(play.isHidden)
+        try click(1)
+        display.show(player: nil, fullscreen: false)
+        try await Task.sleep(for: settle)
+        XCTAssertTrue(player.isPlaying)
+    }
+
     private func menu(_ player: ReceiverPlayer) -> NSMenu {
         _ = NSApplication.shared
         let menu = NSMenu()
@@ -255,7 +310,10 @@ extension ReceiverPlaybackMenuTests {
             XCTAssertEqual(p.heights, [2160, 1080])
         }
         try await waitForFrame(1080)
-        p.pause()
+        let resume = try XCTUnwrap(view.layer?.sublayers?.first { $0.name == "ResumePlayback" })
+        XCTAssertTrue(resume.isHidden)
+        try click(menu(p), "暂停")
+        XCTAssertFalse(resume.isHidden)
         p.rate = 1.5
         p.seek(2)
         for _ in 0..<40 where abs(p.position - 2) > 0.1 { try await Task.sleep(for: .milliseconds(50)) }
@@ -264,9 +322,11 @@ extension ReceiverPlaybackMenuTests {
         XCTAssertEqual(p.selectedHeight, 2160)
         XCTAssertEqual(p.position, 2, accuracy: 0.3)
         XCTAssertFalse(p.isPlaying)
+        XCTAssertFalse(resume.isHidden)
         XCTAssertTrue(p.muted)
         XCTAssertEqual(p.rate, 1.5)
         p.resume()
+        XCTAssertTrue(resume.isHidden)
         try click(submenu(menu(p), "视频轨道"), "1080p")
         try await waitForFrame(1080)
         XCTAssertTrue(p.isPlaying)

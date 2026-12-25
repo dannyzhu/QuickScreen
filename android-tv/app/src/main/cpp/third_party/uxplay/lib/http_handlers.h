@@ -1,7 +1,7 @@
 /**
  * Copyright (c) 2024 fduncanh
  * All Rights Reserved.
- *
+ * Modified by QuickScreen Contributors, 2026-12-25: preserve playback on duplicate FCUP requests.
  * This library is free software; you can redistribute it and/or
  * modify it under the terms of the GNU Lesser General Public
  * License as published by the Free Software Foundation; either
@@ -711,6 +711,32 @@ http_handler_action(raop_conn_t *conn, http_request_t *request, http_response_t 
 
 }
 
+// A phone can retry /play after the first playable pair arrives, even while
+// optional renditions are still pending. Never tear down that active relay.
+// Compare the original master (including its query), not just the local URL.
+static bool
+is_active_fcup_retry(raop_t *raop, airplay_video_t *video, const char *session,
+                     plist_t request, float start) {
+    const char *prefix = get_uri_prefix(video);
+    const char *owner = get_apple_session_id(video);
+    const char *local = get_playback_location(video);
+    if (!prefix || !owner || !local || strcmp(owner, session) ||
+        fcup_start_ms(video) < 0 || get_start_position_seconds(video) != start ||
+        !raop->callbacks.on_video_acquire_playback_info) return false;
+
+    plist_t node = plist_dict_get_item(request, "Content-Location");
+    const char *source = PLIST_IS_STRING(node) ? plist_get_string_ptr(node, NULL) : NULL;
+    size_t len = strlen(prefix);
+    const char *suffix = strstr(local, "/master.m3u8");
+    if (!source || !suffix || strncmp(source, prefix, len) || strcmp(source + len, suffix))
+        return false;
+
+    playback_info_t info = {0};
+    raop->callbacks.on_video_acquire_playback_info(raop->callbacks.cls, &info);
+    return info.rate > 0 && info.position >= 0 &&
+           (info.duration == 0 || info.position < info.duration);
+}
+
 /* The POST /play request from the Client to Server on the AirPlay http channel contains (among other information)
    the "Content Location" that specifies the HLS Playlists for the video to be streamed, as well as the video 
    "start position in seconds".   Once this request is received by the Sever, the Server sends a POST /event
@@ -761,6 +787,13 @@ http_handler_play(raop_conn_t *conn, http_request_t *request, http_response_t *r
     }
     char* playback_uuid = NULL;
     plist_get_string_val(req_uuid_node, &playback_uuid);
+    if (!playback_uuid) goto play_error;
+    plist_t req_start_position_seconds_node = plist_dict_get_item(req_root_node, "Start-Position-Seconds");
+    if (req_start_position_seconds_node) {
+        double start_position = 0.0;
+        plist_get_real_val(req_start_position_seconds_node, &start_position);
+        start_position_seconds = (float) start_position;
+    }
 
 #if 0
     for (int i = 0; i < MAX_AIRPLAY_VIDEO; i++) {
@@ -774,6 +807,15 @@ http_handler_play(raop_conn_t *conn, http_request_t *request, http_response_t *r
 
     int id = -1;
     id = get_playlist_by_uuid(raop, playback_uuid);
+
+    if (id >= 0 && id == raop->current_video &&
+        is_active_fcup_retry(raop, raop->airplay_video[id], apple_session_id,
+                             req_root_node, start_position_seconds)) {
+        logger_log(raop->logger, LOGGER_INFO, "Acknowledged duplicate active FCUP play");
+        plist_mem_free(playback_uuid);
+        plist_free(req_root_node);
+        return;
+    }
 
     if (id >= 0 && (!get_playback_location(raop->airplay_video[id]) ||
                     !fcup_cache_complete(raop->airplay_video[id]))) {
@@ -872,14 +914,6 @@ http_handler_play(raop_conn_t *conn, http_request_t *request, http_response_t *r
     /* we support HLS playlists if the playback location is terminated by "/master.m3u8", otherwise pass location to player */
     const char *uri_suffix = strstr(playback_location, "/master.m3u8");    
     
-    plist_t req_start_position_seconds_node = plist_dict_get_item(req_root_node, "Start-Position-Seconds");
-    if (!req_start_position_seconds_node) {
-        logger_log(raop->logger, LOGGER_INFO, "No Start-Position-Seconds in Play request");	    
-    } else {
-         double start_position = 0.0;
-         plist_get_real_val(req_start_position_seconds_node, &start_position);
-         start_position_seconds = (float) start_position;
-    }
     set_start_position_seconds(airplay_video, (float) start_position_seconds);
 
     /* we now also support playing video from direct Content-Location sources  (such as Safari on iOS/macOS via airplay button)) */ 

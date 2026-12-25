@@ -43,6 +43,54 @@ func TestLocalReceiverHiddenFromItsOwnSendList(t *testing.T) {
 	}
 }
 
+func TestReceiverVideoClickAndSpace(t *testing.T) {
+	for _, source := range []string{"AirPlay", "DLNA"} {
+		t.Run(source, func(t *testing.T) {
+			s := receiver.New(t.TempDir(), "test")
+			defer s.Close()
+			o := &outputWindow{seen: s.Status()}
+			o.seen.Current = &receiver.Screen{Width: 1920, Height: 1080}
+			o.seen.Enabled, o.seen.Video, o.seen.Source = true, true, source
+			o.seen.Media.PictureReady = true
+			o.seen.OnDemand = true
+			var actions []string
+			o.send = func(a string, _ map[string]any) { actions = append(actions, a) }
+			tt := ui.NewTester(o.content(s), 960, 540)
+			tt.Frame()
+			tt.Key(0, ui.KeySpace)
+			tt.KeyRepeat(0, ui.KeySpace)
+			tt.ClickAt(480, 270)
+			if len(actions) != 1 {
+				t.Fatal("held space repeated or single click fired before double-click deadline", actions)
+			}
+			tt.Advance(time.Second)
+			tt.Frame()
+			tt.ClickAt(480, 270)
+			tt.ClickAt(480, 270)
+			tt.Advance(time.Second)
+			tt.Frame()
+			tt.Press(210, 130)
+			tt.Move(240, 150)
+			tt.Release(240, 150)
+			tt.Advance(time.Second)
+			tt.Frame()
+			tt.ClickAt(480, 270)
+			o.seen.PlaybackID++
+			tt.Advance(time.Second)
+			tt.Frame()
+			tt.ClickAt(480, 270)
+			o.seen.OnDemand = false
+			tt.Frame()
+			tt.Key(0, ui.KeySpace)
+			tt.Advance(time.Second)
+			tt.Frame()
+			if got := strings.Join(actions, ","); got != "pause,pause,double" {
+				t.Fatalf("actions %q", got)
+			}
+		})
+	}
+}
+
 func TestReceiverSurfaceDoubleClick(t *testing.T) {
 	for _, mode := range []string{"window", "pip", "fullscreen"} {
 		for _, source := range []string{"standby", "Direct"} {
@@ -191,7 +239,7 @@ func TestReceiverFullscreenCursor(t *testing.T) {
 		t.Run(source, func(t *testing.T) {
 			s := receiver.New(t.TempDir(), "test")
 			defer s.Close()
-			o := outputWindow{seen: s.Status()}
+			o := outputWindow{seen: s.Status(), send: func(string, map[string]any) {}}
 			v := &o.seen
 			v.Enabled, v.Presentation, v.Mode = true, "standby", "fullscreen"
 			v.Current = &receiver.Screen{Width: 1920, Height: 1080}

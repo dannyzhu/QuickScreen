@@ -16,7 +16,7 @@ public final class ReceiverWindow: NSObject, NSWindowDelegate {
     }
     public var onPrivacyStop: (() -> Void)?
     public var onStop: (() -> Void)?
-    @ObservationIgnored private weak var mediaController: ReceiverPlayer?
+    @ObservationIgnored fileprivate weak var mediaController: ReceiverPlayer?
     public var onControls: (() -> Void)?
     var onToggleDebug: (() -> Void)?
     public var onScreenUnavailable: (() -> Void)?
@@ -314,6 +314,10 @@ public final class ReceiverWindow: NSObject, NSWindowDelegate {
                              loadingScalePct: standbyStyle.loadingScalePct)
         view.setAspect(aspect)
         view.mediaMetrics = controller?.mediaMetrics
+        if let controller {
+            view.setPaused(controller.pausedByUser)
+            controller.onPauseIndicator = { [weak view] in view?.setPaused($0) }
+        }
         view.hud.update(debugText)
         w.contentView = view
         if continuousVideo, let item = player?.currentItem { view.follow(item) }
@@ -358,12 +362,19 @@ public final class ReceiverWindow: NSObject, NSWindowDelegate {
     }
 
     private func detachMenu() {
+        videoView?.cancelClick()
+        mediaController?.onPauseIndicator = nil
         mediaController = nil
         guard let menu = window?.contentView?.menu else { return }
         menu.cancelTracking()
         (window?.contentView as? ReceiverSurfaceView)?.prepareMenu = nil
         menu.removeAllItems()
         window?.contentView?.menu = nil
+    }
+
+    fileprivate func toggleVideo() {
+        guard let player = mediaController, player.isActive else { return }
+        if player.pausedByUser { player.resume() } else { player.pause() }
     }
 
     private func configureMenu() {
@@ -551,29 +562,52 @@ private class ReceiverSurfaceView: NSView {
 
     // Delay PiP dragging until movement so the second click can toggle fullscreen.
     private var dragStart: NSEvent?
+    private var clickStart: NSPoint?
+    private var pendingClick: Task<Void, Never>?
+    func cancelClick() {
+        pendingClick?.cancel()
+        pendingClick = nil
+        clickStart = nil
+        dragStart = nil
+    }
     override var mouseDownCanMoveWindow: Bool { false }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override func mouseDown(with event: NSEvent) {
-        dragStart = nil
+        cancelClick()
         guard let owner = window?.delegate as? ReceiverWindow else { return }
-        if event.clickCount == 2 {
+        if event.clickCount.isMultiple(of: 2) && event.clickCount > 0 {
             owner.select(owner.presentation == .fullscreen ? .window : .fullscreen)
-        } else if owner.pictureInPicture {
-            dragStart = event
+        } else {
+            if owner.pictureInPicture { dragStart = event }
+            if owner.mediaController?.isActive == true { clickStart = event.locationInWindow }
         }
     }
 
     override func mouseDragged(with event: NSEvent) {
+        if let p = clickStart, hypot(event.locationInWindow.x - p.x, event.locationInWindow.y - p.y) < 4 { return }
+        clickStart = nil
         guard let start = dragStart else { return }
         dragStart = nil
         window?.performDrag(with: start)
     }
 
-    override func mouseUp(with event: NSEvent) { dragStart = nil }
+    override func mouseUp(with event: NSEvent) {
+        defer { dragStart = nil; clickStart = nil }
+        guard clickStart != nil, bounds.contains(convert(event.locationInWindow, from: nil)),
+              let owner = window?.delegate as? ReceiverWindow,
+              let item = owner.mediaController?.player.currentItem else { return }
+        pendingClick = Task { @MainActor [weak self, weak owner, weak item] in
+            do { try await Task.sleep(for: .seconds(NSEvent.doubleClickInterval)) } catch { return }
+            guard let self, let owner, let item, owner.window?.contentView === self,
+                  owner.mediaController?.player.currentItem === item else { return }
+            owner.toggleVideo()
+        }
+    }
 
     var prepareMenu: ((NSMenu) -> Void)?
     override func menu(for event: NSEvent) -> NSMenu? {
+        cancelClick()
         guard let menu else { return nil }
         prepareMenu?(menu)
         return menu
@@ -857,6 +891,27 @@ private final class WaitingView: ReceiverSurfaceView {
 
 @MainActor
 private final class VideoView: ReceiverSurfaceView {
+    private let resumeButton = CALayer()
+    private let playSymbol = CAShapeLayer()
+
+    func setPaused(_ paused: Bool) {
+        if resumeButton.superlayer == nil {
+            resumeButton.name = "ResumePlayback"
+            resumeButton.zPosition = 5
+            resumeButton.backgroundColor = NSColor.black.withAlphaComponent(0.62).cgColor
+            resumeButton.borderColor = NSColor.white.withAlphaComponent(0.30).cgColor
+            resumeButton.borderWidth = 1
+            playSymbol.fillColor = NSColor.white.cgColor
+            resumeButton.addSublayer(playSymbol)
+            layer?.addSublayer(resumeButton)
+            needsLayout = true
+        }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        resumeButton.isHidden = !paused
+        CATransaction.commit()
+    }
+
     let hud = ReceiverHUD()
     private let playerLayer = AVPlayerLayer()
     weak var mediaMetrics: ReceiverMediaMetrics?
@@ -1143,6 +1198,19 @@ private final class VideoView: ReceiverSurfaceView {
         CATransaction.setDisableActions(true)
         playerLayer.frame = bounds
         direct.frame = bounds
+        if resumeButton.superlayer != nil {
+            let d = min(120, max(42, min(bounds.width, bounds.height) * 0.14))
+            resumeButton.bounds = CGRect(x: 0, y: 0, width: d, height: d)
+            resumeButton.position = CGPoint(x: bounds.midX, y: bounds.midY)
+            resumeButton.cornerRadius = d / 2
+            let path = CGMutablePath()
+            path.move(to: CGPoint(x: d * 0.39, y: d * 0.29))
+            path.addLine(to: CGPoint(x: d * 0.73, y: d * 0.50))
+            path.addLine(to: CGPoint(x: d * 0.39, y: d * 0.71))
+            path.closeSubpath()
+            playSymbol.frame = resumeButton.bounds
+            playSymbol.path = path
+        }
         if !loading.isHidden {
             background.frame = bounds
             cover.frame = background.bounds
@@ -1267,6 +1335,15 @@ private final class PlaybackWindow: NSWindow {
     }
 
     override func sendEvent(_ event: NSEvent) {
+        if event.type == .keyDown, !menuOpen, event.keyCode == 49,
+           event.modifierFlags.intersection([.command, .shift, .option, .control]).isEmpty,
+           let owner = delegate as? ReceiverWindow, owner.mediaController?.isActive == true {
+            if !event.isARepeat {
+                (contentView as? ReceiverSurfaceView)?.cancelClick()
+                owner.toggleVideo()
+            }
+            return
+        }
         if trackingCursor {
             switch event.type {
             case .mouseMoved, .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp,

@@ -54,6 +54,45 @@ type outputWindow struct {
 	visible              bool
 	menuOpen             bool
 	cursorDeadline       time.Time
+	clickDeadline        time.Time
+	clickMovie           uint64
+	pressed              bool
+	pressX, pressY       float32
+}
+
+func (o *outputWindow) canToggleMovie() bool {
+	v := o.seen
+	return !o.menuOpen && v.Visible() && v.OnDemand && v.Video && !v.AirHandoff && v.RemoteQR == "" &&
+		(v.Media.PictureReady || v.Media.Paused) &&
+		(v.Source == "AirPlay" || v.Source == "DLNA")
+}
+
+func (o *outputWindow) cancelClick() {
+	o.clickDeadline = time.Time{}
+	o.pressed = false
+}
+
+func (o *outputWindow) toggleMovie() {
+	o.cancelClick()
+	if o.canToggleMovie() {
+		o.send("pause", map[string]any{"movie": o.seen.PlaybackID})
+	}
+}
+
+func (o *outputWindow) nativeAction(action string) {
+	o.cancelClick()
+	switch action {
+	case "pause":
+		o.toggleMovie()
+	case "click":
+		if o.canToggleMovie() {
+			o.clickMovie = o.seen.PlaybackID
+			o.clickDeadline = time.Now().Add(doubleClickDelay())
+			o.w.Invalidate()
+		}
+	default:
+		o.send(action, nil)
+	}
 }
 
 // mpv creates its video output asynchronously. Until output is configured
@@ -100,6 +139,9 @@ func (p *receiverPower) blockScreenSaver(command uintptr) bool {
 func (o *outputWindow) show(v receiver.State) {
 	old := o.seen
 	o.seen = v
+	if old.PlaybackID != v.PlaybackID || old.Mode != v.Mode || !o.canToggleMovie() {
+		o.cancelClick()
+	}
 	visible := v.Visible()
 	refreshCursor := !o.visible || v.Mode != old.Mode || (v.Current != nil && o.lastScreen != v.Current.ID)
 	if !visible || refreshCursor {
@@ -181,20 +223,61 @@ func (o *outputWindow) content(s *receiver.Service) func(*ui.Context) {
 		// MyGo's client surface is a child HWND. It consumes left clicks
 		// before they can reach the native frame, even behind video.
 		root := c.Root().Background(ui.Hex("#080e17"))
+		if o.canToggleMovie() {
+			root.Focus()
+		} else {
+			o.cancelClick()
+		}
+		if !o.clickDeadline.IsZero() {
+			if o.clickMovie != o.seen.PlaybackID {
+				o.cancelClick()
+			} else if remaining := o.clickDeadline.Sub(c.Now()); remaining > 0 {
+				c.After(remaining)
+			} else {
+				o.toggleMovie()
+			}
+		}
 		hidden := o.updateCursor(c, root)
 		root.HandleInput(func(e ui.InputEvent) bool {
-			if e.Kind == ui.InputPointerDown && e.Button == 0 && e.Clicks > 0 && e.Clicks%2 == 0 && o.seen.Visible() {
-				o.send("double", nil)
+			pointer := e.Kind == ui.InputPointerMove || e.Kind == ui.InputPointerDown ||
+				e.Kind == ui.InputPointerUp || e.Kind == ui.InputScroll
+			if pointer && !o.cursorDeadline.IsZero() {
+				o.cursorDeadline = e.Time.Add(receiverCursorDelay)
+			}
+			if e.Kind == ui.InputKeyDown && e.Mods == 0 && e.Key == ui.KeySpace && o.canToggleMovie() {
+				if !e.Repeat {
+					o.toggleMovie()
+				}
 				return true
 			}
 			switch e.Kind {
-			case ui.InputPointerMove, ui.InputPointerDown, ui.InputPointerUp, ui.InputScroll:
-				if !o.cursorDeadline.IsZero() {
-					o.cursorDeadline = e.Time.Add(receiverCursorDelay)
+			case ui.InputPointerDown:
+				o.cancelClick()
+				if e.Button == 0 && o.seen.Visible() {
+					if e.Clicks > 0 && e.Clicks%2 == 0 {
+						o.send("double", nil)
+						return true
+					}
+					if o.canToggleMovie() {
+						o.pressed, o.pressX, o.pressY = true, e.X, e.Y
+						o.clickMovie = o.seen.PlaybackID
+						return true
+					}
 				}
-				return hidden // rebuild now to restore the local cursor
+			case ui.InputPointerMove:
+				if o.pressed && math.Hypot(float64(e.X-o.pressX), float64(e.Y-o.pressY)) >= 4 {
+					o.cancelClick()
+				}
+			case ui.InputPointerUp:
+				if o.pressed && e.Button == 0 {
+					o.pressed = false
+					if !e.Canceled && o.canToggleMovie() {
+						o.clickDeadline = e.Time.Add(doubleClickDelay())
+					}
+					return true
+				}
 			}
-			return false
+			return hidden && pointer
 		})
 		if !o.seen.Visible() || showVideoHost(o.seen) {
 			return
@@ -215,7 +298,7 @@ func (o *outputWindow) content(s *receiver.Service) func(*ui.Context) {
 func (o *outputWindow) create(s *receiver.Service) error {
 	o.w = mygo.NewWindow(mygo.WindowOptions{Title: "QuickScreen · 接收", Width: 960, Height: 540, MinWidth: 240, MinHeight: 135, Hidden: true, Content: ui.View(o.content(s))})
 	o.standby.invalidate = o.w.Invalidate
-	native, e := attachOutput(o.w.NativeHandle(), func(a string) { o.send(a, nil) })
+	native, e := attachOutput(o.w.NativeHandle(), o.nativeAction)
 	if e != nil {
 		return e
 	}

@@ -6,6 +6,15 @@ import (
 	"strings"
 )
 
+// PlayButton is drawn in output pixels, so letterboxing and the source
+// resolution never move the resume target away from the window center.
+func PlayButton(w, h int) string {
+	d := min(120, max(42, int(math.Round(float64(min(w, h))*0.14))))
+	center := fmt.Sprintf(`{\an5\pos(%d,%d)\shad0\fscx%d\fscy%d\p1`, w/2, h/2, d, d)
+	return center + `\bord1\3c&HFFFFFF&\3a&HB3&\1c&H000000&\1a&H61&}` + rounded(100, 100, 50) + "\n" +
+		center + `\bord0\1c&HFFFFFF&\1a&H00&}m 0 0 n 39 29 l 73 50 39 71 39 29 n 100 100`
+}
+
 // A single libmpv overlay lives above the whole output (including letterbox
 // bars), not in the source video's coordinate system. PlayResX=0 keeps pixels
 // square when the output changes aspect ratio.

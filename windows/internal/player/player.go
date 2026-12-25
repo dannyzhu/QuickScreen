@@ -55,6 +55,8 @@ type Player struct {
 	resume           float64
 	origin           time.Time
 	overlay          bool
+	pauseWidth       int
+	pauseHeight      int
 	mu               sync.Mutex
 	backend          engine
 	relay            *Relay
@@ -256,6 +258,7 @@ func (p *Player) stopVideo() {
 	}
 	p.finishChange()
 	p.up = handoff{}
+	p.syncPauseButton(false)
 	if p.overlay {
 		p.clearOverlay()
 	}
@@ -335,7 +338,29 @@ func (p *Player) Pause(paused bool) error {
 	if p.relay == nil {
 		return errStopped
 	}
-	return p.backend.set("pause", yn(paused))
+	if err := p.backend.set("pause", yn(paused)); err != nil {
+		return err
+	}
+	p.syncPauseButton(paused && p.pictureReady)
+	return nil
+}
+
+// Overlay 1 is the diagnostic panel. Overlay 2 belongs only to the movie.
+// Retry on the next status tick if mpv has not sized its video output yet.
+func (p *Player) syncPauseButton(show bool) {
+	if !show {
+		if p.pauseWidth > 0 && p.backend.command("osd-overlay", "2", "none", "") == nil {
+			p.pauseWidth, p.pauseHeight = 0, 0
+		}
+		return
+	}
+	w, h := int(number(p.backend.get("osd-width"))), int(number(p.backend.get("osd-height")))
+	if w <= 0 || h <= 0 || (p.pauseWidth == w && p.pauseHeight == h) {
+		return
+	}
+	if p.backend.command("osd-overlay", "2", "ass-events", hud.PlayButton(w, h), strconv.Itoa(w), strconv.Itoa(h)) == nil {
+		p.pauseWidth, p.pauseHeight = w, h
+	}
 }
 func (p *Player) Seek(seconds float64) error {
 	p.mu.Lock()
@@ -526,6 +551,7 @@ func (p *Player) Status() Status {
 		p.pictureReady = true
 	}
 	s.PictureReady = p.pictureReady
+	p.syncPauseButton(p.relay != nil && s.PictureReady && s.Paused && !s.Ended)
 	s.Codec = get("video-format")
 	s.FPS = number(get("estimated-vf-fps"))
 	if s.FPS == 0 {

@@ -419,6 +419,7 @@ func (s *Service) airEvent(l *listener, e airplay.Event) <-chan struct{} {
 			return nil
 		}
 		l.url = true
+		s.state.PlaybackID++
 		s.state.Video = true
 	case "volume":
 		s.volume(int(e.Value*100), s.cfg.Muted)
@@ -455,6 +456,7 @@ func (s *Service) dlnaEvent(l *listener, c dlna.Command) (dlna.State, error) {
 			return d, err
 		}
 		l.url = true
+		s.state.PlaybackID++
 		s.state.Video = true
 	} else if s.state.Source == "DLNA" {
 		switch c.Action {

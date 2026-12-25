@@ -32,8 +32,28 @@ type overlaySink struct {
 }
 
 func (e *overlaySink) command(args ...string) error { e.args = args; return nil }
+func (e *overlaySink) set(key, value string) error  { return nil }
 func (e *overlaySink) get(key string) string {
 	return map[string]string{"osd-width": "1920", "osd-height": "1080"}[key]
+}
+
+func TestPauseShowsCenteredPlayAboveVideoIndependentOfDebug(t *testing.T) {
+	out := &overlaySink{}
+	p := &Player{backend: out, relay: &Relay{}, pictureReady: true}
+	if err := p.Pause(true); err != nil {
+		t.Fatal(err)
+	}
+	a := out.args
+	if len(a) < 6 || a[0] != "osd-overlay" || a[1] == "1" || a[2] != "ass-events" ||
+		!strings.Contains(a[3], `\pos(960,540)`) || !strings.Contains(a[3], `\p1`) {
+		t.Fatalf("missing centered play indicator: %q", a)
+	}
+	if err := p.OSD(""); err != nil || out.args[1] == a[1] {
+		t.Fatal("debug cleared play indicator")
+	}
+	if err := p.Pause(false); err != nil || out.args[1] != a[1] || out.args[2] != "none" {
+		t.Fatal("indicator retained after resume")
+	}
 }
 
 func TestHUDPlaybackUsesStyledRemovableOverlay(t *testing.T) {

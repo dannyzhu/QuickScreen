@@ -98,8 +98,8 @@ targets:
       properties:
         CFBundleDisplayName: "$(QS_DISPLAY_NAME)"
         CFBundleIconFile: QuickScreenIcon
-        CFBundleShortVersionString: "1.1.98"
-        CFBundleVersion: "100198"
+        CFBundleShortVersionString: "1.1.99"
+        CFBundleVersion: "100199"
         LSMinimumSystemVersion: "14.2"
         NSHighResolutionCapable: true
         NSScreenCaptureUsageDescription: "QuickScreen 需要屏幕录制权限以捕获物理显示器或虚拟扩展副屏画面并投射至局域网电视。"

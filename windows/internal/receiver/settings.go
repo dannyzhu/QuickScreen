@@ -133,7 +133,8 @@ func defaults() Settings {
 }
 
 type State struct {
-	AirHandoff                       bool `json:"-"`
+	PlaybackID                       uint64 `json:"-"`
+	AirHandoff                       bool   `json:"-"`
 	HasRemote, OnDemand              bool
 	RemoteQR, Version, HUD           string
 	Video                            bool

@@ -174,6 +174,61 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(self.event(), (b"E", b""))
         self.assertIsNone(self.service.poll())
 
+    def test_youtube_play_retry_does_not_rewind_playing_video(self):
+        session = str(uuid.uuid4())
+        channel = self.reverse(session)
+        prefix = "mlhls://fixture.invalid"
+        play = {"uuid": str(uuid.uuid4()), "Content-Location": prefix + "/master.m3u8",
+                "clientProcName": "YouTube", "Start-Position-Seconds": 0.0}
+        self.http("/play", session, play, expected=200)
+        with channel.makefile("rb") as stream:
+            def reply(body):
+                self.assertEqual(stream.readline(), b"POST /event HTTP/1.1\r\n")
+                headers = http.client.parse_headers(stream)
+                req = plistlib.loads(stream.read(int(headers["Content-Length"])))["request"]
+                channel.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                self.http("/action", session, {"type": "unhandledURLResponse", "params": {
+                    "FCUP_Response_URL": req["FCUP_Response_URL"],
+                    "FCUP_Response_RequestID": req["FCUP_Response_RequestID"],
+                    "FCUP_Response_StatusCode": 200, "FCUP_Response_Data": body.encode(),
+                }}, expected=200)
+
+            reply("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1920x1080\n"
+                  f"{prefix}/video.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=8000000,RESOLUTION=3840x2160\n"
+                  f"{prefix}/uhd.m3u8\n")
+            reply("#EXTM3U\n#EXTINF:6,\nhttps://segments.invalid/a\n#EXT-X-ENDLIST\n")
+            self.assertEqual(self.event()[0], b"U")
+
+            def position():
+                return plistlib.loads(self.http("/playback-info", session, expected=200))["position"]
+
+            self.service.stdin.write(b"P 3 60 1 1 0\n")
+            self.service.stdin.flush()
+            for _ in range(20):
+                if position() == 3:
+                    break
+            self.assertEqual(position(), 3)
+            # With an optional rendition pending a retry used to discard
+            # the active relay and request the entire master again.
+            self.http("/play", session, play, expected=200)
+            self.http("/video.m3u8", None, expected=200)
+            reply("#EXTM3U\n#EXTINF:6,\nhttps://segments.invalid/b\n#EXT-X-ENDLIST\n")
+            self.http("/uhd.m3u8", None, expected=200)
+            # Once fully cached the same retry used to reload at zero.
+            self.http("/play", session, play, expected=200)
+            self.assertEqual(position(), 3)
+            # A deliberate seek to the beginning is still a real command.
+            self.http("/scrub?position=0", session, {"test": True}, expected=200)
+            self.assertEqual(self.event(), (b"S", b"0"))
+            self.assertEqual(position(), 0)
+            self.http("/stop", session, {"test": True}, expected=200)
+            self.assertEqual(self.event(), (b"E", b""))
+            self.http("/play", session, play, expected=200)
+            reply("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1920x1080\n"
+                  f"{prefix}/video.m3u8\n")
+            reply("#EXTM3U\n#EXTINF:6,\nhttps://segments.invalid/a\n#EXT-X-ENDLIST\n")
+            self.assertEqual(self.event()[0], b"U")
+
     def test_fcup_stop_while_master_in_flight(self):
         session = str(uuid.uuid4())
         channel = self.reverse(session)

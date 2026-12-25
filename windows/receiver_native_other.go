@@ -2,7 +2,12 @@
 
 package main
 
-import "errors"
+import (
+	"errors"
+	"time"
+)
+
+func doubleClickDelay() time.Duration { return 500 * time.Millisecond }
 
 type nativeOutput struct {
 	Handle uintptr

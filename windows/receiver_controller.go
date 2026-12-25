@@ -191,7 +191,11 @@ func (r *receiverController) run(d *desktop, hwnd uintptr) {
 		case "double":
 			s.ToggleFullscreen()
 		case "pause":
-			err = s.Playback("toggle", "")
+			if id, ok := a["movie"].(uint64); ok {
+				err = s.ToggleMovie(id)
+			} else {
+				err = s.Playback("toggle", "")
+			}
 		case "playback":
 			err = s.Playback(a["action"].(string), a["value"].(string))
 		case "remote":
