@@ -48,6 +48,7 @@ int fcup_request_id(const airplay_video_t *v, int idx);
 int fcup_match_response(airplay_video_t *v, const char *url, int request_id);
 void fcup_complete(airplay_video_t *v, int idx, char *playlist);
 char *fcup_copy_master(airplay_video_t *v);
+char *fcup_copy_master_at_height(airplay_video_t *v, int height);
 bool fcup_cache_complete(const airplay_video_t *video);
 void begin_fcup(airplay_video_t *video);
 bool fcup_start_ready(airplay_video_t *video);

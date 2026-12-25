@@ -72,6 +72,10 @@ class ServiceTests(unittest.TestCase):
             response = client.getresponse()
             if expected is not None:
                 self.assertEqual(response.status, expected)
+            if expected in (503, 404):
+                # A persistent relay socket cannot use EOF to end an empty error body.
+                self.assertEqual(response.getheaders().count(("Content-Length", "0")), 1)
+                self.assertEqual(response.read(), b"")
             data = response.read() if response.length else None
             return data
         finally:
@@ -153,6 +157,12 @@ class ServiceTests(unittest.TestCase):
                     self.http("/unknown.m3u8", None, expected=404)
 
         order = ["full", "low", "uhd", "hd"]
+        self.assertEqual(self.http("/master.m3u8", None, expected=200), master(local, order).encode())
+        for height, name in [(2160, "uhd"), (1080, "full"), (720, "hd")]:
+            self.assertEqual(self.http(f"/master.m3u8?height={height}", None, expected=200),
+                             master(local, [name]).encode())
+        for invalid in ["4320", "-1", "0", "2160&other=1", "1080abc", "999999999999999999"]:
+            self.http(f"/master.m3u8?height={invalid}", None, expected=404)
         self.assertEqual(self.http("/master.m3u8", None, expected=200), master(local, order).encode())
         for name in [*tracks, *order]:
             self.assertEqual(self.http(f"/{name}.m3u8", None, expected=200), media(name, False).encode())

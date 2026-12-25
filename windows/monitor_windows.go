@@ -40,10 +40,15 @@ func currentMonitor(label string) (id string, w, h, hz int) {
 	}
 	return
 }
-func preventSleep(on bool) {
+
+// ES_CONTINUOUS remains in effect until released on this same thread.
+var setExecutionState = windows.NewLazySystemDLL("kernel32.dll").NewProc("SetThreadExecutionState")
+
+func preventSleep(on bool) bool {
 	flags := uintptr(0x80000000)
 	if on {
-		flags |= 0x00000003
+		flags |= 0x00000003 // ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED
 	}
-	windows.NewLazySystemDLL("kernel32.dll").NewProc("SetThreadExecutionState").Call(flags)
+	previous, _, _ := setExecutionState.Call(flags)
+	return previous != 0
 }

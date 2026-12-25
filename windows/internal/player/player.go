@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -32,6 +33,7 @@ type Status struct {
 	Subtitles                         []Track
 	Qualities                         []int
 	SubtitleID, QualityHeight         int
+	FixedTracks                       bool
 }
 type engine interface {
 	command(...string) error
@@ -59,7 +61,6 @@ type Player struct {
 	unregister       func()
 	codec            string
 	rate             float64
-	quality          int
 	started          time.Time
 	seen             bool
 	mediaReady       bool
@@ -273,7 +274,6 @@ func (p *Player) stopVideo() {
 	}
 	p.codec = ""
 	p.rate = 1
-	p.quality = 0
 	p.started = time.Time{}
 	p.seen = false
 }
@@ -456,15 +456,23 @@ func (p *Player) Quality(height int) error {
 	if p.relay == nil {
 		return errStopped
 	}
-	if height < 0 || height > 8640 {
+	if height < 0 || height > 8640 || (height != 0 && !slices.Contains(p.relay.Qualities(), height)) {
 		return errSource
 	}
-	if height == p.quality {
+	previous := p.relay.selectedHeight()
+	if height == previous {
 		return nil
 	}
+	pos := number(p.backend.get("time-pos"))
+	if !p.mediaReady && pos == 0 {
+		pos = p.resume
+	}
 	p.relay.Limit(height)
-	p.quality = height
-	return p.load(number(p.backend.get("time-pos")))
+	if err := p.load(pos); err != nil {
+		p.relay.Limit(previous)
+		return err
+	}
+	return nil
 }
 func number(s string) float64 {
 	f, _ := strconv.ParseFloat(s, 64)
@@ -556,7 +564,8 @@ func (p *Player) Status() Status {
 		default:
 			s.mediaGrade = "优秀"
 		}
-		s.QualityHeight = p.quality
+		s.QualityHeight = p.relay.selectedHeight()
+		s.FixedTracks = p.relay.local
 		s.SubtitleID = int(number(get("sid")))
 		n := min(128, int(number(get("track-list/count"))))
 		for i := 0; i < n; i++ {

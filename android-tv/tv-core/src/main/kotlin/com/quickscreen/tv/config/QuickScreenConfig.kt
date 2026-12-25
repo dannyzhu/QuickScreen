@@ -46,6 +46,8 @@ object ConfigBounds {
     const val PANEL_BG_OPACITY_MAX = 100
     const val PANEL_BG_OPACITY_DEFAULT = 78
 
+    const val LOADING_SCALE_DEFAULT = 50
+    val LOADING_SCALE_RANGE = 40..120
     const val QR_SIZE_DP_MIN = 24
     const val QR_SIZE_DP_MAX = 180
     const val QR_SIZE_DP_DEFAULT = 30
@@ -106,6 +108,7 @@ data class DisplayConfig(
     @SerialName("panel_margin_left_dp") val panelMarginLeftDp: Int = ConfigBounds.PANEL_MARGIN_LEFT_DEFAULT,
     @SerialName("panel_margin_right_dp") val panelMarginRightDp: Int = ConfigBounds.PANEL_MARGIN_RIGHT_DEFAULT,
     @SerialName("panel_bg_opacity_pct") val panelBgOpacityPct: Int = ConfigBounds.PANEL_BG_OPACITY_DEFAULT,
+    @SerialName("loading_scale_pct") val loadingScalePct: Int = ConfigBounds.LOADING_SCALE_DEFAULT,
     @SerialName("qr_size_dp") val qrSizeDp: Int = ConfigBounds.QR_SIZE_DP_DEFAULT,
     @SerialName("qr_show_text") val qrShowText: Boolean = true,
 ) {
@@ -124,6 +127,7 @@ data class DisplayConfig(
         panelMarginLeftDp = panelMarginLeftDp.coerceIn(ConfigBounds.PANEL_MARGIN_MIN, ConfigBounds.PANEL_MARGIN_MAX),
         panelMarginRightDp = panelMarginRightDp.coerceIn(ConfigBounds.PANEL_MARGIN_MIN, ConfigBounds.PANEL_MARGIN_MAX),
         panelBgOpacityPct = panelBgOpacityPct.coerceIn(ConfigBounds.PANEL_BG_OPACITY_MIN, ConfigBounds.PANEL_BG_OPACITY_MAX),
+        loadingScalePct = loadingScalePct.coerceIn(ConfigBounds.LOADING_SCALE_RANGE),
         qrSizeDp = qrSizeDp.coerceIn(ConfigBounds.QR_SIZE_DP_MIN, ConfigBounds.QR_SIZE_DP_MAX),
     )
 }

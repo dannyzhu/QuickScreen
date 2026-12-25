@@ -147,6 +147,7 @@ data class DisplayPatch(
     @SerialName("panel_margin_left_dp") val panelMarginLeftDp: Int? = null,
     @SerialName("panel_margin_right_dp") val panelMarginRightDp: Int? = null,
     @SerialName("panel_bg_opacity_pct") val panelBgOpacityPct: Int? = null,
+    @SerialName("loading_scale_pct") val loadingScalePct: Int? = null,
     @SerialName("qr_size_dp") val qrSizeDp: Int? = null,
     @SerialName("qr_show_text") val qrShowText: Boolean? = null,
 )

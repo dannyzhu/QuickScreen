@@ -45,7 +45,13 @@ func (r *receiverController) send(action string, args map[string]any) {
 	if action == "menu" {
 		go mygo.RunOnMain(func() {
 			if !r.closing {
-				mygo.NewMenu(outputMenu(r.viewer.seen, r.send)).Popup(r.viewer.w)
+				v := &r.viewer
+				v.menuOpen = true
+				v.w.Invalidate()
+				mygo.NewMenu(outputMenu(v.seen, r.send)).Popup(v.w)
+				v.menuOpen = false
+				v.cursorDeadline = time.Time{}
+				v.w.Invalidate()
 			}
 		})
 		return

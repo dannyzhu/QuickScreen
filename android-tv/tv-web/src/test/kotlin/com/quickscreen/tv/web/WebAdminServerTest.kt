@@ -631,6 +631,23 @@ class WebAdminServerTest {
     }
 
     @Test
+    fun `loading scale defaults to 50 and survives unrelated display changes`(@TempDir tempDir: Path) {
+        withRunningServer(tempDir) { baseUrl, _, _, _, client, _ ->
+            assertTrue(client.get("$baseUrl/").bodyAsText().contains("""id="slider-loading-scale" type="range" min="40" max="120" value="50""""))
+            for ((scale, expected) in listOf(null to 50, 63 to 63, null to 63, 1 to 40, 150 to 120)) {
+                val response = client.patch("$baseUrl/api/v1/config") {
+                    contentType(ContentType.Application.Json)
+                    val display = if (scale == null) """{"qr_size_dp":60}""" else """{"loading_scale_pct":$scale}"""
+                    setBody("""{"display":$display}""")
+                }
+                assertEquals(HttpStatusCode.OK, response.status)
+                val display = json.parseToJsonElement(response.bodyAsText()).jsonObject["config"]!!.jsonObject["display"]!!.jsonObject
+                assertEquals(expected, display["loading_scale_pct"]!!.jsonPrimitive.int)
+            }
+        }
+    }
+
+    @Test
     fun `persists and clamps qr_size_dp and qr_show_text via PATCH config streams WS preview and serves QR controls`(@TempDir tempDir: Path) {
         withRunningServer(tempDir) { baseUrl, wsUrl, server, _, client, _ ->
             // Verify static web-admin HTML includes the bottom-left QR style card controls

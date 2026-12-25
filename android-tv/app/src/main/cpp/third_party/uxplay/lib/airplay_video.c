@@ -39,7 +39,7 @@ struct media_item_s {
     int request_id;
     bool failed;
     const char *line;
-    int priority;
+    int priority, height;
     bool video, audio, preferred;
     // Attribute spans in the immutable, locally rewritten master.
     const char *group;
@@ -73,6 +73,7 @@ struct airplay_video_s {
     float resume_position_seconds;
     playback_info_t *playback_info;
     char *master_playlist;
+    const char *startup_variant; // STREAM-INF in the immutable local master
     media_item_t *media_data_store;
     int num_uri;
 };
@@ -481,6 +482,7 @@ int get_next_media_uri_id(airplay_video_t *airplay_video) {
 }
 
 void store_master_playlist(airplay_video_t *airplay_video, char *master_playlist) {
+    airplay_video->startup_variant = NULL;
     if (airplay_video->master_playlist) {
         free (airplay_video->master_playlist);
     }
@@ -1004,6 +1006,7 @@ bool fcup_cache_complete(const airplay_video_t *v) {
 
 void begin_fcup(airplay_video_t *video) {
     video->next_uri = 0;
+    video->startup_variant = NULL;
     video->started = false;
     video->fcup_begin_ms = fcup_now_ms();
 }
@@ -1042,8 +1045,7 @@ static media_item_t *fcup_local_item(airplay_video_t *v, const char *uri, size_t
     return NULL;
 }
 
-// The playlist's order remains the player's choice. Only change FCUP request
-// order, so subtitles and extra languages cannot block the first playable pair.
+// Schedule requests without rewriting the stored master or invalidating its spans.
 static void plan_fcup(airplay_video_t *v) {
     const char *line = v->master_playlist;
     if (!line || !v->uri_prefix) return;
@@ -1088,6 +1090,7 @@ static void plan_fcup(airplay_video_t *v) {
                 item->audio = !stream;
                 item->preferred = preferred;
                 if (stream) {
+                    item->height = height;
                     item->priority = (height == 1080 ? 6 : height == 720 ? 5 : height > 1080 ? 3 : 2)
                                      + (avc && height <= 1080 ? 2 : 0);
                     if (!first || first->priority < item->priority) first = item;
@@ -1171,19 +1174,28 @@ void fcup_complete(airplay_video_t *v, int idx, char *playlist) {
 // Exclude known failures from subsequent master reads. Preserve outstanding
 // tracks for adaptive switching, including the original subtitle attributes.
 char *fcup_copy_master(airplay_video_t *v) {
+    return fcup_copy_master_at_height(v, 0);
+}
+
+// An explicit desktop choice is a per-request filter. Never mutate the
+// session ladder, audio/subtitle metadata or FCUP download order.
+char *fcup_copy_master_at_height(airplay_video_t *v, int height) {
     if (!v->master_playlist) return NULL;
-    char *copy = strdup(v->master_playlist);
+    // Allow for a missing final newline when promoting the last variant.
+    char *copy = malloc(strlen(v->master_playlist) + 2);
     if (!copy) return NULL;
     const char *src = v->master_playlist;
     char *out = copy;
+    char *first_video = NULL;
     while (*src) {
         const char *next = strchr(src, '\n');
         next = next ? next+1 : src+strlen(src);
-        bool drop = false;
+        bool stream = !strncmp(src, "#EXT-X-STREAM-INF:", 18);
+        bool drop = height && stream;
         for (int i = 0; i < v->num_uri; ++i) {
             media_item_t *item = v->media_data_store + i;
             if (item->line != src) continue;
-            drop = item->failed;
+            drop = item->failed || (height && stream && item->height != height);
             if (item->video) {
                 bool external = false, available = false;
                 for (int j = 0; j < v->num_uri; ++j) {
@@ -1193,19 +1205,31 @@ char *fcup_copy_master(airplay_video_t *v) {
                     if (!audio->failed) available = true;
                 }
                 if (external && !available) drop = true;
-                if (drop) {
-                    const char *lf = strchr(next, '\n');
-                    next = lf ? lf + 1 : next + strlen(next);
-                }
+                if (!drop && !first_video) first_video = out;
             }
             break;
         }
-        if (!drop) {
+        // Always copy or skip STREAM-INF together with its URI.
+        if (stream) {
+            const char *lf = strchr(next, '\n');
+            next = lf ? lf + 1 : next + strlen(next);
+        }
+        if (!drop && src == v->startup_variant && first_video && first_video != out) {
+            // Media3 reads the first URI before adaptive selection. Promote
+            // the ready pair without discarding any of the other renditions.
+            size_t len = next - src;
+            size_t span = len + (next[-1] != '\n');
+            memmove(first_video + span, first_video, out - first_video);
+            memcpy(first_video, src, len);
+            if (len != span) first_video[len] = '\n';
+            out += span;
+        } else if (!drop) {
             memcpy(out, src, next-src);
             out += next-src;
         }
         src = next;
     }
+    if (height && !first_video) { free(copy); return NULL; }
     *out = 0;
     return copy;
 }
@@ -1223,6 +1247,8 @@ bool fcup_start_ready(airplay_video_t *v) {
             if (items[j].playlist) playable = true;
         }
         if (!external) playable = true;
+        // Freeze this decision across re-reads as more playlists arrive.
+        if (playable) v->startup_variant = items[i].line;
     }
     // For nonstandard masters with no identifiable video retain legacy behavior.
     if (!playable && (v->next_uri < v->num_uri || v->inflight)) return false;
@@ -1604,7 +1630,7 @@ int create_media_uri_table(const char *url_prefix, const char *master_playlist_d
         if (end == NULL) {
             return 1;
         }
-        end += sizeof("m3u8");
+        end += strlen("m3u8"); // the URI can end at the final NUL
         if (++count > 256) return -1;
         ptr = strstr(end, url_prefix);
     }
@@ -1623,8 +1649,8 @@ int create_media_uri_table(const char *url_prefix, const char *master_playlist_d
         if (end == NULL) {
             return 0;
         }
-        end += sizeof("m3u8");
-        size_t len = end - ptr - 1;
+        end += strlen("m3u8");
+        size_t len = end - ptr;
 	    uri  = (char *) calloc(len + 1, sizeof(char));
         if (!uri) {
             printf("Memory allocation failure (uri)\n");

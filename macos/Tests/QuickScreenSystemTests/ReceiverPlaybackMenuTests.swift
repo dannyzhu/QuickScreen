@@ -207,3 +207,87 @@ extension ReceiverPlaybackMenuTests {
         XCTAssertEqual(player.subtitleScale, 1.25)
     }
 }
+
+extension ReceiverPlaybackMenuTests {
+    func testManualAirPlayMenuDecodes2160AndReturnsToAutomatic() async throws {
+        let media = try LocalMedia()
+        defer { media.finish() }
+        let ffmpeg = URL(fileURLWithPath: try XCTUnwrap(["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"].first(where: FileManager.default.isExecutableFile)))
+        for (name, size) in [("hd", "1920x1080"), ("uhd", "3840x2160")] {
+            let process = Process()
+            process.currentDirectoryURL = media.directory
+            process.executableURL = ffmpeg
+            let codec = name == "hd" ? ["libx264", "-preset", "ultrafast"] :
+                ["libvpx-vp9", "-deadline", "realtime", "-cpu-used", "8", "-threads", "6", "-row-mt", "1", "-tile-columns", "2", "-hls_segment_type", "fmp4"]
+            process.arguments = ["-v","error","-f","lavfi","-i","color=blue:size=\(size):rate=10:duration=10","-an","-c:v"] +
+                codec + ["-g","10","-hls_time","1","-hls_list_size","0",name+".m3u8"]
+            try process.run()
+            process.waitUntilExit()
+            XCTAssertEqual(process.terminationStatus, 0)
+        }
+        let header = "#EXTM3U\n#EXT-X-VERSION:7\n"
+        let hd = "#EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1920x1080,CODECS=\"avc1.640028\"\nhd.m3u8\n"
+        let uhd = "#EXT-X-STREAM-INF:BANDWIDTH=20000000,RESOLUTION=3840x2160,CODECS=\"vp09.00.51.08\"\nuhd.m3u8\n"
+        for (file, body) in [("master", hd+uhd), ("fixed-1080", hd), ("fixed-2160", uhd)] {
+            try Data((header + body).utf8).write(to: media.directory.appendingPathComponent(file+".m3u8"))
+        }
+        let p = ReceiverPlayer(allowLoopback: true)
+        let output = ReceiverWindow(present: false)
+        defer { p.stop(); output.hide() }
+        p.muted = true
+        var starts = 0, ends = 0
+        p.onStart = { [weak p] in
+            starts += 1
+            if let p { output.showMedia(p, fullscreen: false) }
+        }
+        p.onEnd = { ends += 1 }
+        let port = UInt16(try XCTUnwrap(media.url.port))
+        let url = try XCTUnwrap(URL(string: "http://localhost:\(port)/master.m3u8"))
+        XCTAssertTrue(p.playAirPlayPlaylist(url, port: port))
+        let view = try XCTUnwrap(output.window?.contentView)
+        func waitForFrame(_ height: Int) async throws {
+            for _ in 0..<120 where output.pictureSize?.height != CGFloat(height) || p.player.currentItem?.presentationSize.height != CGFloat(height) || p.position < 0.2 {
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            XCTAssertTrue(output.window?.contentView === view)
+            XCTAssertEqual(output.pictureSize, NSSize(width: height * 16 / 9, height: height))
+            XCTAssertEqual(p.player.currentItem?.presentationSize.height, CGFloat(height))
+            XCTAssertEqual(p.heights, [2160, 1080])
+        }
+        try await waitForFrame(1080)
+        p.pause()
+        p.rate = 1.5
+        p.seek(2)
+        for _ in 0..<40 where abs(p.position - 2) > 0.1 { try await Task.sleep(for: .milliseconds(50)) }
+        try click(submenu(menu(p), "视频轨道"), "2160p（4K）")
+        try await waitForFrame(2160)
+        XCTAssertEqual(p.selectedHeight, 2160)
+        XCTAssertEqual(p.position, 2, accuracy: 0.3)
+        XCTAssertFalse(p.isPlaying)
+        XCTAssertTrue(p.muted)
+        XCTAssertEqual(p.rate, 1.5)
+        p.resume()
+        try click(submenu(menu(p), "视频轨道"), "1080p")
+        try await waitForFrame(1080)
+        XCTAssertTrue(p.isPlaying)
+        try click(submenu(menu(p), "视频轨道"), "自动")
+        XCTAssertNil(p.selectedHeight)
+        XCTAssertEqual((p.player.currentItem?.asset as? AVURLAsset)?.url, url)
+        try await waitForFrame(1080)
+        // A failed fixed item must restore the full master, without a stale
+        // checkmark that prevents selecting the same quality again.
+        p.selectHeight(2160)
+        let failed = try XCTUnwrap(p.player.currentItem)
+        NotificationCenter.default.post(name: .AVPlayerItemFailedToPlayToEndTime, object: failed)
+        for _ in 0..<80 where p.player.currentItem === failed || !p.isReady {
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        XCTAssertNil(p.selectedHeight)
+        XCTAssertEqual((p.player.currentItem?.asset as? AVURLAsset)?.url, url)
+        p.selectHeight(2160)
+        try await waitForFrame(2160)
+        XCTAssertEqual(p.selectedHeight, 2160)
+        XCTAssertEqual(starts, 1)
+        XCTAssertEqual(ends, 0)
+    }
+}

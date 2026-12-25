@@ -55,6 +55,8 @@ final class LocalMedia {
                         self.send_header("X-QuickScreen-FCUP-Ms", "137")
                     return super().end_headers()
                 def send_head(self):
+                    if self.path.startswith("/master.m3u8?height=") and self.path.split("=")[1].isdigit():
+                        self.path = "/fixed-" + self.path.split("=")[1] + ".m3u8"
                     if self.path == "/pending.m3u8":
                         from pathlib import Path
                         Path("pending-seen").touch()
@@ -592,6 +594,8 @@ extension ReceiverPlayerTests {
         let view = try XCTUnwrap(window.contentView)
         var sizes = Set<Int>()
         let surface = try XCTUnwrap(view.layer?.sublayers?.compactMap { $0 as? AVSampleBufferDisplayLayer }.first)
+        let preview = try XCTUnwrap(view.layer?.sublayers?.first { $0.name == "VideoStartupBackground" })
+        XCTAssertGreaterThan(preview.zPosition, surface.zPosition)
         // The renderer only permits pixel inspection at rate zero. These
         // samples use displayImmediately, independent of the layer timebase.
         var timebase: CMTimebase?
@@ -628,6 +632,8 @@ extension ReceiverPlayerTests {
             XCTAssertEqual(blank,0)
         }
         XCTAssertEqual(sizes,[180,1080])
+        XCTAssertNil(preview.superlayer)
+        XCTAssertNil(preview.contents)
         XCTAssertEqual(missing,0)
         XCTAssertGreaterThan(p.position,3)
         p.stop()

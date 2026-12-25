@@ -91,11 +91,15 @@ func (v rendition) startRank() int {
 	}
 	return 1
 }
-func (p *Relay) choose(base *url.URL, lines []string, limit int) (rendition, error) {
+func (p *Relay) choose(base *url.URL, lines []string) (rendition, error) {
 	tracks := parseRenditions(base, lines)
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.tracks = tracks
+	limit := p.height
+	if limit > 0 && len(p.heights) > 0 {
+		limit = max(limit, p.heights[len(p.heights)-1])
+	}
 	var pick rendition
 	best := 0
 	for _, v := range tracks {
@@ -112,6 +116,11 @@ func (p *Relay) choose(base *url.URL, lines []string, limit int) (rendition, err
 	}
 	if best == 0 {
 		return pick, errSource
+	}
+	// A failed or withdrawn rendition can force a lower backup. Reflect
+	// the actual choice in both menus and allow retrying the failed height.
+	if limit > 0 {
+		p.height = pick.height
 	}
 	p.current = pick
 	return pick, nil
@@ -308,7 +317,7 @@ func (p *Player) observeMedia(s *Status, hw bool) {
 		r.mu.Unlock()
 	}
 	s.Details += "\n" + r.Diagnostics(p.origin)
-	if !r.local || s.Ended || p.quality != 0 || p.up.done {
+	if !r.local || s.Ended || s.QualityHeight != 0 || p.up.done {
 		return
 	}
 	m, ok := p.backend.(interface {

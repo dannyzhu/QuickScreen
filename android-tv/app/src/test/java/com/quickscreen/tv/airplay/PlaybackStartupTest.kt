@@ -7,6 +7,32 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PlaybackStartupTest {
+    @Test fun previewIsScopedToTheItemAndNeverCoversAnAlreadyRenderedFrame() {
+        val preview = StartupPreview()
+        assertTrue(preview.waiting)
+        assertNull(preview.artwork)
+        val jpeg = byteArrayOf(-1, -40, -1, -32, 0, 0, 0, 0)
+        preview.offer(jpeg)
+        preview.offer(null)
+        assertArrayEquals(jpeg, preview.artwork)
+        preview.rendered()
+        preview.offer(jpeg)
+        assertFalse(preview.waiting)
+        assertNull(preview.artwork)
+        val next = StartupPreview()
+        assertTrue(next.waiting)
+        assertNull(next.artwork)
+    }
+
+    @Test fun previewIgnoresOversizedOrNonImageMetadata() {
+        val preview = StartupPreview()
+        for (invalid in listOf(byteArrayOf(), "https://example.invalid".toByteArray(),
+            "<svg></svg>".toByteArray(), ByteArray(2_097_153).apply { this[0] = -1; this[1] = -40; this[2] = -1 })) {
+            preview.offer(invalid)
+            assertNull(preview.artwork)
+        }
+    }
+
     @Test fun startupKeepsFirstMeasurementsAndSeparatesParallelStages() {
         val timing = PlaybackStartup(1000L)
         assertTrue(timing.summary().contains("首帧回调 —"))

@@ -518,7 +518,11 @@ conn_request(void *ptr, http_request_t *request, http_response_t **response) {
     }
 
     finish:;
-    if (!hls_request) {
+    if (hls_request && response_datalen == 0) {
+        // The playlist relay keeps HTTP/1.1 connections open. Without framing,
+        // a client draining a 503/404 body waits for EOF until its read timeout.
+        http_response_add_header(*response, "Content-Length", "0");
+    } else if (!hls_request) {
         http_response_add_header(*response, "Server", "AirTunes/"GLOBAL_VERSION);
         if (cseq) {
             http_response_add_header(*response, "CSeq", cseq);

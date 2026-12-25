@@ -71,7 +71,7 @@ enum ReceiverPlaybackMenu {
             add(String(format: "%g×", Double(speed)), to: speeds, checked: player.rate == speed) { $0.rate = speed }
         }
 
-        let quality = submenu("视频轨道（清晰度上限）", in: menu)
+        let quality = submenu(player.isFCUP ? "视频轨道" : "视频轨道（清晰度上限）", in: menu)
         let heights = player.heights
         add("自动", to: quality, checked: player.selectedHeight == nil, enabled: !heights.isEmpty) {
             $0.selectHeight(nil)
@@ -80,7 +80,8 @@ enum ReceiverPlaybackMenu {
             quality.addItem(withTitle: "当前片源未提供可选档位", action: nil, keyEquivalent: "").isEnabled = false
         }
         for height in heights {
-            add("最高 \(height)p", to: quality, checked: player.selectedHeight == height) { $0.selectHeight(height) }
+            let label = height == 2160 ? "2160p（4K）" : "\(height)p"
+            add(player.isFCUP ? label : "最高 \(height)p", to: quality, checked: player.selectedHeight == height) { $0.selectHeight(height) }
         }
 
         let captions = submenu("字幕", in: menu)

@@ -30,6 +30,7 @@ const (
 )
 
 type nativeOutput struct {
+	power                                  receiverPower
 	lastClick                              time.Time
 	lastX, lastY                           int
 	Handle                                 uintptr
@@ -45,7 +46,7 @@ func attachOutput(hwnd uintptr, onAction func(string)) (*nativeOutput, error) {
 	if hwnd == 0 || onAction == nil {
 		return nil, errors.New("无效的接收窗口")
 	}
-	n := &nativeOutput{parent: hwnd, onAction: onAction}
+	n := &nativeOutput{parent: hwnd, onAction: onAction, power: receiverPower{apply: preventSleep}}
 	if _, exists := outputRoots.LoadOrStore(hwnd, n); exists {
 		return nil, errors.New("接收窗口已绑定")
 	}
@@ -118,6 +119,7 @@ func (n *nativeOutput) Resize() {
 	}
 }
 func (n *nativeOutput) Close() {
+	n.power.release()
 	if n.parent == 0 {
 		return
 	}
@@ -141,11 +143,18 @@ func outputWndProc(hwnd, msg, w, l, id, data uintptr) uintptr {
 		paused := n.locked || n.sleep
 		switch msg {
 		case 0x82: // WM_NCDESTROY, all children are already gone.
+			n.power.release()
 			outputWTS.NewProc("WTSUnRegisterSessionNotification").Call(hwnd)
 			outputRoots.Delete(hwnd)
 			n.parent = 0
 			n.Handle = 0
-		case 0x5:
+		case 0x112: // WM_SYSCOMMAND
+			if n.power.blockScreenSaver(w) {
+				return 0
+			}
+		case 0x5: // WM_SIZE
+			n.power.minimized = w == 1 // SIZE_MINIMIZED
+			n.power.sync()
 			n.Resize()
 		case 0x2b1: // WM_WTSSESSION_CHANGE
 			switch w {
@@ -201,6 +210,8 @@ func outputWndProc(hwnd, msg, w, l, id, data uintptr) uintptr {
 			}
 		}
 		if paused != (n.locked || n.sleep) {
+			n.power.suspended = n.locked || n.sleep
+			n.power.sync()
 			if paused {
 				n.onAction("resume")
 			} else {

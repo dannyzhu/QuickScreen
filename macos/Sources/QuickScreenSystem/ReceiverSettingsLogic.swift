@@ -212,7 +212,7 @@ extension MacReceiver {
       // access policy, guest network or credentials. v1 templates remain readable.
       const templateKeys = [...originalKeys, 'logoVisible', 'companyName', 'welcomeNotice', 'clock24h',
         'cardTheme', 'infoAlign', 'fitMode', 'showQuickCode', 'qrShowText',
-        ...sliders.map(group => group.dataset.slider).filter(key => key !== 'volume')];
+        ...sliders.map(group => group.dataset.slider).filter(key => key !== 'volume' && key !== 'loadingScalePct')];
       function validTemplate(x) {
         if (!x || ![1, 2].includes(x.version))
           return false;
@@ -278,7 +278,7 @@ extension MacReceiver {
         }
       };
       const displayFields = ['presentation', 'displayMode', 'alwaysOnTop', 'allowDisplaySelection', 'outputScreen'];
-      const fields = ['name', 'policy', 'airPlay', 'dlna', ...displayFields, 'aspect', 'volume', 'muted',
+      const fields = ['name', 'policy', 'airPlay', 'dlna', ...displayFields, 'aspect', 'loadingScalePct', 'volume', 'muted',
         ...templateKeys, 'diagnostics', 'dynamicPin', 'debug', 'keepScreenOn', 'controlPort', 'webPort', 'oledPixelShift', 'customBroadcastName', 'showWifiHint', 'wifiSsid'];
       let saving = false, statusPending = false, message = '', debugState = 'idle';
       const debugMessages = {

@@ -723,6 +723,8 @@ function applyConfigToUi(cfg, { preserveFocused = false } = {}) {
   $('val-panel-right').textContent = `${$('slider-panel-right').value} dp`;
 
   // Bottom-left QR style
+  setInputValueIfNotFocused('slider-loading-scale', cfg.display.loading_scale_pct ?? 50, preserveFocused);
+  $('val-loading-scale').textContent = $('slider-loading-scale').value + '%';
   const hideQr = Boolean(cfg.security.hide_standby_qr);
   setCheckboxIfNotFocused('toggle-brand-show-qr', !hideQr, preserveFocused);
   const qrShowText = cfg.display.qr_show_text !== false;
@@ -1005,6 +1007,14 @@ function bindEvents() {
       patchConfig(buildPatch(Number($(sliderId).value)));
     });
   }
+
+  const loadingScale = $('slider-loading-scale');
+  loadingScale.addEventListener('input', () => {
+    $('val-loading-scale').textContent = loadingScale.value + '%';
+  });
+  loadingScale.addEventListener('change', () =>
+    patchConfig({ display: { loading_scale_pct: Number(loadingScale.value) } })
+  );
 
   $('btn-reset-panel-style').addEventListener('click', () => {
     const defaults = {

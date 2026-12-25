@@ -89,6 +89,14 @@ import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 
 class AppLogicTest {
+    @Test
+    fun fullScreenSessionsStayAwakeRegardlessOfWelcomePageSetting() {
+        for (state in CastState.entries) {
+            assertTrue(shouldKeepScreenOn(state, true))
+            assertEquals(state != CastState.IDLE, shouldKeepScreenOn(state, false))
+        }
+    }
+
 
     @Test
     fun parseDnsSdTxtWireParsesLengthPrefixedKeyValuePairs() {

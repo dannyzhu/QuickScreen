@@ -90,6 +90,10 @@ internal fun shouldPromptOverlayPermissionForAutoStart(
     return !previousAutoStart && nextAutoStart
 }
 
+// FLAG_KEEP_SCREEN_ON belongs to the visible activity. Never hold a service wake lock.
+internal fun shouldKeepScreenOn(state: CastState, keepStandbyOn: Boolean): Boolean =
+    state != CastState.IDLE || keepStandbyOn
+
 class MainActivity : ComponentActivity() {
 
     private val drawerOpenState = mutableStateOf(false)
@@ -260,9 +264,10 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                // Update keep-screen-on window flag dynamically
-                LaunchedEffect(cfg.system.keepScreenOn) {
-                    if (cfg.system.keepScreenOn) {
+                // Keep the same flag through PIN entry, buffering and reconnects.
+                val keepAwake = shouldKeepScreenOn(session.state, cfg.system.keepScreenOn)
+                LaunchedEffect(keepAwake) {
+                    if (keepAwake) {
                         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                     } else {
                         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -564,6 +569,7 @@ class MainActivity : ComponentActivity() {
                             val boundMode = session.activeMode.orEmpty()
                             key(boundSessionId, boundMediaGen, session.activeMediaUrl) {
                                 AirPlayVideoPlayerScreen(
+                                    loadingScalePct = cfg.display.loadingScalePct,
                                     displayWidth = activeDisplaySpec.first,
                                     displayHeight = activeDisplaySpec.second,
                                     mediaUrl = session.activeMediaUrl.orEmpty(),

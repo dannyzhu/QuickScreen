@@ -68,16 +68,27 @@ public final class ReceiverWindow: NSObject, NSWindowDelegate {
     @ObservationIgnored private var sleepActivity: NSObjectProtocol?
     var preventingSleep: Bool { sleepActivity != nil }
 
+    static func sleepOptions(visible: Bool, fullscreen: Bool, keepScreenOn: Bool) -> ProcessInfo.ActivityOptions {
+        guard visible && (fullscreen || keepScreenOn) else { return [] }
+        return [.idleDisplaySleepDisabled, .idleSystemSleepDisabled]
+    }
+
     private func updateDisplaySleep() {
-        let awake = present && standbyStyle.keepScreenOn && window?.isVisible == true && window?.isMiniaturized == false
-        if awake && sleepActivity == nil {
-            sleepActivity = ProcessInfo.processInfo.beginActivity(options: [.idleDisplaySleepDisabled],
+        // A visible presentation on a second monitor need not be the key window.
+        let options = Self.sleepOptions(
+            visible: present && window?.isVisible == true && window?.isMiniaturized == false && !NSApp.isHidden,
+            fullscreen: window?.styleMask.contains(.fullScreen) == true,
+            keepScreenOn: standbyStyle.keepScreenOn)
+        if !options.isEmpty && sleepActivity == nil {
+            sleepActivity = ProcessInfo.processInfo.beginActivity(options: options,
                 reason: "QuickScreen 正在展示接收画面")
-        } else if !awake, let activity = sleepActivity {
+        } else if options.isEmpty, let activity = sleepActivity {
             ProcessInfo.processInfo.endActivity(activity)
             sleepActivity = nil
         }
     }
+
+    @objc private func visibilityChanged(_ notification: Notification) { updateDisplaySleep() }
 
     public func windowDidMiniaturize(_ notification: Notification) { updateDisplaySleep() }
     public func windowDidDeminiaturize(_ notification: Notification) { updateDisplaySleep() }
@@ -90,6 +101,9 @@ public final class ReceiverWindow: NSObject, NSWindowDelegate {
     public init(present: Bool = true) {
         self.present = present
         super.init()
+        for name in [NSApplication.didHideNotification, NSApplication.didUnhideNotification] {
+            NotificationCenter.default.addObserver(self, selector: #selector(visibilityChanged(_:)), name: name, object: nil)
+        }
         NotificationCenter.default.addObserver(self, selector: #selector(screensChanged),
             name: NSApplication.didChangeScreenParametersNotification, object: nil)
     }
@@ -118,6 +132,7 @@ public final class ReceiverWindow: NSObject, NSWindowDelegate {
                 // A native Space cannot be moved by changing its frame. Rehost
                 // the live view, retaining the playback layer and its timebase.
                 let content = window.contentView
+                (window as? PlaybackWindow)?.trackFullscreenCursor(false)
                 window.delegate = nil
                 window.orderOut(nil)
                 window.contentView = nil
@@ -171,6 +186,7 @@ public final class ReceiverWindow: NSObject, NSWindowDelegate {
         w.isReleasedWhenClosed = false
         w.collectionBehavior = [.fullScreenPrimary]
         w.delegate = self
+        w.observeMenuTracking()
         if let target {
             if let previous = rememberedFrame, target.visibleFrame.contains(previous) {
                 w.setFrame(previous, display: false)
@@ -194,6 +210,9 @@ public final class ReceiverWindow: NSObject, NSWindowDelegate {
     public var standbyStyle = MacReceiver.Settings() {
         didSet {
             updateDisplaySleep()
+            if oldValue.loadingScalePct != standbyStyle.loadingScalePct {
+                videoView?.loadingScalePct = standbyStyle.loadingScalePct
+            }
             if oldValue.debug != standbyStyle.debug {
                 window?.contentView?.menu?.items.first { $0.action == #selector(toggleDebug) }?.state =
                     standbyStyle.debug ? .on : .off
@@ -291,7 +310,8 @@ public final class ReceiverWindow: NSObject, NSWindowDelegate {
             standby.setPIN(nil)
         }
         mediaController = controller
-        let view = VideoView(frame: w.contentLayoutRect, player: player)
+        let view = VideoView(frame: w.contentLayoutRect, player: player,
+                             loadingScalePct: standbyStyle.loadingScalePct)
         view.setAspect(aspect)
         view.mediaMetrics = controller?.mediaMetrics
         view.hud.update(debugText)
@@ -435,6 +455,7 @@ public final class ReceiverWindow: NSObject, NSWindowDelegate {
             guard let self, let window, self.window === window,
                   case .requested(request) = self.transition else { return }
             self.transition = nil
+            self.updateDisplaySleep()
             self.updateStyle()
             if retry { self.reconcileFullscreen(retry: false) }
         }
@@ -445,6 +466,7 @@ public final class ReceiverWindow: NSObject, NSWindowDelegate {
         transition = .animating
     }
     public func windowWillExitFullScreen(_ notification: Notification) {
+        (notification.object as? PlaybackWindow)?.trackFullscreenCursor(false)
         if !transitioning {
             mode = .window
             canRetryExit = false
@@ -453,11 +475,15 @@ public final class ReceiverWindow: NSObject, NSWindowDelegate {
     }
     public func windowDidEnterFullScreen(_ notification: Notification) {
         transition = nil
+        (notification.object as? PlaybackWindow)?.trackFullscreenCursor(true)
+        updateDisplaySleep()
         onDisplayChange?(true)
         reconcileAfterTransition()
     }
     public func windowDidExitFullScreen(_ notification: Notification) {
+        (notification.object as? PlaybackWindow)?.trackFullscreenCursor(false)
         transition = nil
+        updateDisplaySleep()
         updateStyle()
         reconcileAfterTransition()
     }
@@ -474,10 +500,12 @@ public final class ReceiverWindow: NSObject, NSWindowDelegate {
     public func windowDidFailToEnterFullScreen(_ window: NSWindow) {
         transition = nil
         if wantsFullscreen { mode = .window }
+        updateDisplaySleep()
         updateStyle()
     }
     public func windowDidFailToExitFullScreen(_ window: NSWindow) {
         guard window === self.window else { return }
+        (window as? PlaybackWindow)?.trackFullscreenCursor(window.styleMask.contains(.fullScreen))
         // Exiting from another Space can report failure immediately before didExit.
         // Keep the requested mode. didExit cancels this check by clearing the token.
         let request = UUID()
@@ -486,6 +514,7 @@ public final class ReceiverWindow: NSObject, NSWindowDelegate {
     }
 
     public func hide() {
+        (window as? PlaybackWindow)?.trackFullscreenCursor(false)
         savedPoster = nil
         if let window, !window.styleMask.contains(.fullScreen), !transitioning {
             rememberedFrame = normalFrame ?? window.frame
@@ -896,7 +925,7 @@ private final class VideoView: ReceiverSurfaceView {
         lastFrameTime = hostTime
         // AVPlayer composites the user's subtitle styling on its own layer.
         direct.isHidden = nativeCaptions
-        loading.isHidden = true
+        if !nativeCaptions { finishLoading() }
     }
 
     private func detachFrames() {
@@ -913,30 +942,36 @@ private final class VideoView: ReceiverSurfaceView {
         lastFrameTime = nil
     }
     private let loading = NSTextField(labelWithString: "正在加载视频…")
+    private let background = CAGradientLayer()
+    private let cover = CALayer()
+    private let icon = CAShapeLayer()
+    private let triangle = CAShapeLayer()
+    private let pill = CALayer()
+    private let spinner = CALayer()
+    var loadingScalePct: Int { didSet { needsLayout = true } }
+    private var artworkTask: Task<Void, Never>?
     private var readyObservation: NSKeyValueObservation?
     private let direct = AVSampleBufferDisplayLayer()
     private var format: CMVideoFormatDescription?
     private(set) var pictureSize: NSSize?
 
-    init(frame: NSRect, player: AVPlayer?) {
+    init(frame: NSRect, player: AVPlayer?, loadingScalePct: Int) {
+        self.loadingScalePct = loadingScalePct
         super.init(frame: frame)
         wantsLayer = true
         layer?.backgroundColor = NSColor.black.cgColor
         playerLayer.player = player
         layer?.addSublayer(player == nil ? direct : playerLayer)
         loading.isHidden = player == nil
-        if player != nil {
-            loading.font = .systemFont(ofSize: 20, weight: .medium)
-            loading.textColor = .white
-            loading.alignment = .center
-            addSubview(loading)
+        if let player {
+            showLoading(item: player.currentItem)
             readyObservation = playerLayer.observe(\.isReadyForDisplay, options: [.initial, .new]) { [weak self] _, _ in
                 Task { @MainActor in
                     guard let self, self.playerLayer.isReadyForDisplay else { return }
                     if self.frames == nil || self.nativeCaptions {
                         self.mediaMetrics?.startup.firstSubmission(target: CACurrentMediaTime())
                     }
-                    self.loading.isHidden = true
+                    self.finishLoading()
                     self.readyObservation = nil
                 }
             }
@@ -945,6 +980,82 @@ private final class VideoView: ReceiverSurfaceView {
     }
 
     required init?(coder: NSCoder) { nil }
+
+    private func showLoading(item: AVPlayerItem?) {
+        background.name = "VideoStartupBackground"
+        background.zPosition = 1
+        background.masksToBounds = true
+        background.type = .radial
+        background.colors = [0xf3f4f6, 0xe6e8ec, 0xd4d6db].map { NSColor(rgb: $0).cgColor }
+        background.locations = [0, 0.55, 1]
+        background.startPoint = CGPoint(x: 0.5, y: 0.57)
+        background.endPoint = CGPoint(x: 1.27, y: 1.49)
+        layer?.addSublayer(background)
+        cover.contentsGravity = .resizeAspect
+        background.addSublayer(cover)
+        icon.name = "AirPlayIcon"
+        icon.strokeColor = NSColor(rgb: 0x717580).cgColor
+        icon.fillColor = nil
+        icon.lineCap = .round
+        triangle.fillColor = icon.strokeColor
+        icon.addSublayer(triangle)
+        background.addSublayer(icon)
+        pill.backgroundColor = NSColor.white.withAlphaComponent(0.72).cgColor
+        pill.shadowColor = NSColor(rgb: 0x1b2330).cgColor
+        pill.shadowOpacity = 0.08
+        pill.shadowOffset = CGSize(width: 0, height: -2)
+        pill.shadowRadius = 5
+        background.addSublayer(pill)
+        loading.textColor = NSColor(rgb: 0x45454b)
+        loading.alignment = .center
+        loading.wantsLayer = true
+        loading.layer?.zPosition = 2
+        addSubview(loading)
+
+        spinner.name = "LoadingSpinner"
+        for i in 0..<8 {
+            let spoke = CALayer()
+            spoke.backgroundColor = NSColor(rgb: 0x65666c, alpha: 0.17 + CGFloat(i) * 0.115).cgColor
+            spoke.anchorPoint = CGPoint(x: 0.5, y: -0.23 / 0.27)
+            spoke.setAffineTransform(CGAffineTransform(rotationAngle: -.pi * CGFloat(i) / 4))
+            spinner.addSublayer(spoke)
+        }
+        background.addSublayer(spinner)
+        let spin = CAKeyframeAnimation(keyPath: "transform.rotation.z")
+        spin.values = (0..<8).map { -Double.pi * Double($0) / 4 }
+        spin.keyTimes = (0...8).map { NSNumber(value: Double($0) / 8) }
+        spin.calculationMode = .discrete
+        spin.duration = 0.88
+        spin.repeatCount = .infinity
+        spinner.add(spin, forKey: "spin")
+
+        guard let item, let asset = item.asset as? AVURLAsset else { return }
+        artworkTask = Task { [weak self, weak item] in
+            guard let image = await ReceiverMedia.artwork(in: asset), !Task.isCancelled,
+                  let self, let item, self.playerLayer.player?.currentItem === item else { return }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            self.cover.contents = image
+            self.icon.isHidden = true
+            self.needsLayout = true
+            self.layoutSubtreeIfNeeded()
+            CATransaction.commit()
+        }
+    }
+
+    private func finishLoading() {
+        guard !loading.isHidden else { return }
+        artworkTask?.cancel()
+        artworkTask = nil
+        spinner.removeAllAnimations()
+        loading.isHidden = true
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        background.removeFromSuperlayer()
+        background.contents = nil
+        cover.contents = nil
+        CATransaction.commit()
+    }
 
     func setAspect(_ mode: String) {
         let gravity: AVLayerVideoGravity = switch mode {
@@ -984,21 +1095,122 @@ private final class VideoView: ReceiverSurfaceView {
         detachFrames()
         pictureSize = nil
         readyObservation = nil
-        loading.isHidden = true
+        finishLoading()
         direct.sampleBufferRenderer.flush(removingDisplayedImage: true)
         playerLayer.player = nil
         hud.update("")
     }
 
+    // Convert the shared 64 × 48 mark from top-left to AppKit coordinates.
+    private func layoutMark(width: CGFloat, y: CGFloat) {
+        let scale = width / 64
+        icon.frame = CGRect(x: bounds.midX - width / 2, y: y, width: width, height: width * 0.75)
+        icon.lineWidth = 3.3 * scale
+        func p(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: x * scale, y: (48 - y) * scale) }
+        let screen = CGMutablePath()
+        screen.move(to: p(18, 37))
+        screen.addLine(to: p(8, 37))
+        screen.addQuadCurve(to: p(3, 32), control: p(3, 37))
+        screen.addLine(to: p(3, 8))
+        screen.addQuadCurve(to: p(8, 3), control: p(3, 3))
+        screen.addLine(to: p(56, 3))
+        screen.addQuadCurve(to: p(61, 8), control: p(61, 3))
+        screen.addLine(to: p(61, 32))
+        screen.addQuadCurve(to: p(56, 37), control: p(61, 37))
+        screen.addLine(to: p(46, 37))
+        icon.path = screen
+        let arrow = CGMutablePath()
+        arrow.move(to: p(31, 28))
+        arrow.addQuadCurve(to: p(33, 28), control: p(32, 26.8))
+        arrow.addLine(to: p(46, 44))
+        arrow.addQuadCurve(to: p(45, 45.65), control: p(47, 45.65))
+        arrow.addLine(to: p(19, 45.65))
+        arrow.addQuadCurve(to: p(18, 44), control: p(17, 45.65))
+        arrow.closeSubpath()
+        triangle.frame = icon.bounds
+        triangle.path = arrow
+    }
+
     override func layout() {
         super.layout()
-        loading.frame = NSRect(x: 0, y: bounds.midY - 16, width: bounds.width, height: 32)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         playerLayer.frame = bounds
         direct.frame = bounds
+        if !loading.isHidden {
+            background.frame = bounds
+            cover.frame = background.bounds
+            let size = max(960, bounds.width) * 0.0186 * CGFloat(loadingScalePct) / 100
+            loading.font = .systemFont(ofSize: size, weight: .medium)
+            loading.sizeToFit()
+            let width = loading.frame.width + 3.84 * size
+            let height = 2.48 * size
+            let mark = bounds.width * 0.045
+            let gap = bounds.width * 0.017
+            let y = icon.isHidden ? bounds.height * 0.08 : bounds.midY - (height + gap + mark) / 2
+            pill.frame = CGRect(x: bounds.midX - width / 2, y: y, width: width, height: height)
+            pill.cornerRadius = height / 2
+            layoutMark(width: bounds.width * 0.06, y: pill.frame.maxY + gap)
+            spinner.bounds = CGRect(x: 0, y: 0, width: size, height: size)
+            spinner.position = CGPoint(x: pill.frame.minX + 1.63 * size, y: pill.frame.midY)
+            for spoke in spinner.sublayers ?? [] {
+                spoke.bounds = CGRect(x: 0, y: 0, width: size * 0.1, height: size * 0.27)
+                spoke.position = CGPoint(x: size / 2, y: size / 2)
+                spoke.cornerRadius = size * 0.05
+            }
+            loading.setFrameOrigin(NSPoint(x: spinner.position.x + size * 1.08,
+                                           y: pill.frame.midY - loading.frame.height / 2))
+        }
         CATransaction.commit()
         hud.place(in: bounds)
+    }
+}
+
+// One main-run-loop deadline per receiving window. Avoid balancing global
+// hide/unhide counts, especially when a full-screen Space is torn down.
+@MainActor
+final class ReceiverCursor {
+    static let delay: TimeInterval = 5
+    private let interval: TimeInterval
+    private let canHide: @MainActor () -> Bool
+    private let setHidden: @MainActor (Bool) -> Void
+    private var timer: Timer?
+    private var hidden = false
+
+    init(delay: TimeInterval = ReceiverCursor.delay,
+         canHide: @escaping @MainActor () -> Bool,
+         setHidden: @escaping @MainActor (Bool) -> Void = { NSCursor.setHiddenUntilMouseMoves($0) }) {
+        interval = delay
+        self.canHide = canHide
+        self.setHidden = setHidden
+    }
+
+    isolated deinit { cancel() }
+
+    func arm() {
+        if let timer {
+            timer.fireDate = Date(timeIntervalSinceNow: interval)
+            return
+        }
+        cancel()
+        timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.timer = nil
+                guard self.canHide() else { return }
+                self.hidden = true
+                self.setHidden(true)
+            }
+        }
+    }
+
+    func cancel() {
+        timer?.invalidate()
+        timer = nil
+        if hidden {
+            setHidden(false)
+            hidden = false
+        }
     }
 }
 
@@ -1006,6 +1218,59 @@ private final class VideoView: ReceiverSurfaceView {
 private final class PlaybackWindow: NSWindow {
     static let standardStyle: NSWindow.StyleMask = [.titled, .closable, .resizable, .miniaturizable]
     override var canBecomeKey: Bool { true }
+
+    private lazy var idleCursor = ReceiverCursor(canHide: { [weak self] in
+        guard let self, self.isKeyWindow, self.isVisible, self.isOnActiveSpace,
+              self.styleMask.contains(.fullScreen), NSEvent.pressedMouseButtons == 0 else { return false }
+        // A second monitor, the Dock or an overlapping window must keep its cursor.
+        return NSWindow.windowNumber(at: NSEvent.mouseLocation, belowWindowWithWindowNumber: 0) == self.windowNumber
+    })
+    private var trackingCursor = false
+    private var menuOpen = false
+
+    func observeMenuTracking() {
+        let center = NotificationCenter.default
+        center.addObserver(self, selector: #selector(menuTrackingChanged), name: NSMenu.didBeginTrackingNotification, object: nil)
+        center.addObserver(self, selector: #selector(menuTrackingChanged), name: NSMenu.didEndTrackingNotification, object: nil)
+    }
+
+    @objc private func menuTrackingChanged(_ notification: Notification) {
+        menuOpen = notification.name == NSMenu.didBeginTrackingNotification
+        resetCursor()
+    }
+
+    func trackFullscreenCursor(_ enabled: Bool) {
+        trackingCursor = enabled
+        acceptsMouseMovedEvents = enabled
+        resetCursor()
+    }
+
+    private func resetCursor() {
+        guard trackingCursor, isKeyWindow, !menuOpen else { idleCursor.cancel(); return }
+        idleCursor.arm()
+    }
+
+    override func becomeKey() {
+        super.becomeKey()
+        resetCursor()
+    }
+
+    override func resignKey() {
+        idleCursor.cancel()
+        super.resignKey()
+    }
+
+    override func sendEvent(_ event: NSEvent) {
+        if trackingCursor {
+            switch event.type {
+            case .mouseMoved, .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp,
+                 .otherMouseDown, .otherMouseUp, .scrollWheel:
+                resetCursor()
+            default: break
+            }
+        }
+        super.sendEvent(event)
+    }
 
     override func performClose(_ sender: Any?) {
         if !styleMask.contains(.titled), let parent = delegate as? ReceiverWindow {

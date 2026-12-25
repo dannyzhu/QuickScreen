@@ -192,7 +192,7 @@ fun RemoteAdminDrawer(
                             note = "未授权时，开机后可能无法自动显示",
                         )
                     }
-                    DrawerToggle("保持常亮防休眠", uiState.config.system.keepScreenOn, onToggleKeepScreenOn)
+                    DrawerToggle("欢迎页保持常亮", uiState.config.system.keepScreenOn, onToggleKeepScreenOn)
                     DrawerToggle("OLED 像素微移防烧屏", uiState.config.system.oledPixelShift, onToggleOledShift)
                     DrawerToggle("允许投屏前完整检测", uiState.config.security.diagnosticsEnabled, onToggleDiagnosticsEnabled)
                     DrawerToggle("性能与参数调试浮层", uiState.config.system.showDiagnosticsHud, onToggleDiagnosticsHud)

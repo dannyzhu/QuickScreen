@@ -2,7 +2,9 @@
 
 package com.quickscreen.tv.airplay
 
+import androidx.media3.common.Format
 import androidx.media3.common.MimeTypes
+import androidx.media3.common.TrackGroup
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -47,6 +49,18 @@ class PlaybackPolicyTest {
         assertEquals(listOf(uhd, avc), qualityChoices(options, tv, false, avc.mime))
         assertEquals(listOf(avc), qualityChoices(options, tv, true, vp.mime))
         assertEquals(listOf(vp), qualityChoices(options, VideoLimits(1920, 1080), false, null))
+    }
+
+    @Test fun manualUhdOverridePinsOnlyTheChosenIndex() {
+        val group = TrackGroup("video", *listOf(vp, uhd).map {
+            Format.Builder().setSampleMimeType(it.mime).setWidth(it.width).setHeight(it.height).build()
+        }.toTypedArray())
+        val override = VideoOption(uhd, group, 1).override()
+        assertEquals(group, override.mediaTrackGroup)
+        assertEquals(listOf(1), override.trackIndices)
+        assertEquals(2160, group.getFormat(override.trackIndices.single()).height)
+        assertEquals("正在切换至 2160p", manualQualityStatus(2160, 1080))
+        assertEquals("手动 2160p", manualQualityStatus(2160, 2160))
     }
 
     @Test fun speedAndRemoteResume() {

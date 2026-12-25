@@ -241,9 +241,10 @@ extension MacReceiver {
               <label class="field"><span data-en="Picture size">画面比例</span>
                 <select id="aspect"><option value="fit" data-en="Fit">完整显示</option><option value="fill" data-en="Fill &amp; crop">裁切填满</option><option value="stretch" data-en="Stretch">拉伸</option></select>
               </label>
+              <div data-slider="loadingScalePct" data-unit="%" data-range="40 120 50" data-en="Video loading indicator size">视频加载条大小</div>
               <label class="switch-row"><span data-en="Allow connected Direct senders to select the output display for this session">允许已连接的发送端选择本次投屏的目标显示器</span><input type="checkbox" id="allowDisplaySelection"></label>
               <label class="switch-row"><span data-en="Always on top">窗口置顶</span><input type="checkbox" id="alwaysOnTop"></label>
-              <label class="switch-row"><span data-en="Keep display awake during standby or casting">待机画面可见或接收时保持屏幕常亮</span><input id="keepScreenOn" type="checkbox"></label>
+              <label class="switch-row"><span data-en="Also keep windowed and picture-in-picture displays awake (always on in fullscreen)">窗口和画中画也保持常亮（全屏始终常亮）</span><input id="keepScreenOn" type="checkbox"></label>
               <p class="muted" data-en="Silent standby allows normal sleep. System locking still applies.">静默等待不阻止休眠，常亮不影响系统锁屏。</p>
               <label class="switch-row"><span data-en="OLED pixel shift (60 seconds)">OLED 像素微移防烧屏 (60s)</span><input id="oledPixelShift" type="checkbox"></label>
               <label class="switch-row"><span data-en="Show debug overlay">显示调试信息</span><input id="debug" type="checkbox" aria-describedby="debugStatus"></label>

@@ -43,9 +43,16 @@ func outputMenu(v receiver.State, send receiveAction) []*mygo.MenuItem {
 			speed.Submenu = append(speed.Submenu, checked(media(fmt.Sprint(rate)+"×", "rate", rate), v.Media.Rate == rate))
 		}
 		quality := &item{Label: "视频轨道（清晰度上限）"}
+		if v.Media.FixedTracks {
+			quality.Label = "视频轨道"
+		}
 		quality.Submenu = append(quality.Submenu, checked(media("自动", "height", 0), v.Media.QualityHeight == 0))
 		for _, h := range v.Media.Qualities {
-			quality.Submenu = append(quality.Submenu, checked(media(fmt.Sprint(h)+"p", "height", h), v.Media.QualityHeight == h))
+			label := fmt.Sprint(h) + "p"
+			if h == 2160 {
+				label += "（4K）"
+			}
+			quality.Submenu = append(quality.Submenu, checked(media(label, "height", h), v.Media.QualityHeight == h))
 		}
 		sub := &item{Label: "字幕"}
 		sub.Submenu = append(sub.Submenu, checked(media("关闭", "subtitle", -1), v.Media.SubtitleID <= 0))

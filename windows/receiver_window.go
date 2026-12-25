@@ -7,6 +7,7 @@ import (
 	"github.com/egoist/mygo/ui"
 	"math"
 	"quickscreen/internal/receiver"
+	"time"
 )
 
 func monitorTarget(d mygo.Display) receiver.Screen {
@@ -50,7 +51,9 @@ type outputWindow struct {
 	send                 receiveAction
 	unbindDismiss        func()
 	lastMode, lastScreen string
-	visible, awake       bool
+	visible              bool
+	menuOpen             bool
+	cursorDeadline       time.Time
 }
 
 // mpv creates its video output asynchronously. Until it reports dimensions
@@ -63,16 +66,52 @@ func showVideoHost(v receiver.State) bool {
 	return v.Video && v.RemoteQR == "" && !waitingForPicture(v)
 }
 
+// SetThreadExecutionState is thread-local. Both the receiver updates and
+// native window messages run on MyGo's UI thread.
+type receiverPower struct {
+	requested, minimized, suspended, held bool
+	apply                                 func(bool) bool
+}
+
+func (p *receiverPower) configure(v receiver.State, routed bool) {
+	p.requested = routed && v.Visible() && (v.Mode == "fullscreen" || v.KeepScreenOn)
+	p.sync()
+}
+
+func (p *receiverPower) sync() {
+	want := p.requested && !p.minimized && !p.suspended
+	if want != p.held && p.apply(want) {
+		p.held = want
+	}
+}
+
+func (p *receiverPower) release() {
+	p.requested = false
+	p.sync()
+}
+
+func (p *receiverPower) blockScreenSaver(command uintptr) bool {
+	// The power request alone does not suppress SC_SCREENSAVE.
+	// Leave secure savers and explicit power commands to Windows.
+	const scScreenSave, scfIsSecure = 0xf140, 0x0001
+	return p.held && command&0xfff0 == scScreenSave && command&scfIsSecure == 0
+}
+
 func (o *outputWindow) show(v receiver.State) {
 	old := o.seen
 	o.seen = v
 	visible := v.Visible()
-	awake := visible && v.KeepScreenOn
-	if o.awake != awake {
-		preventSleep(awake)
-		o.awake = awake
+	refreshCursor := !o.visible || v.Mode != old.Mode || (v.Current != nil && o.lastScreen != v.Current.ID)
+	if !visible || refreshCursor {
+		o.cursorDeadline = time.Time{}
 	}
-	if !visible {
+	var d mygo.Display
+	var ok bool
+	if visible {
+		d, ok = o.displays[v.Current.ID]
+	}
+	o.native.power.configure(v, ok)
+	if !ok {
 		if o.visible {
 			o.native.Video(false)
 			o.w.Hide()
@@ -81,13 +120,6 @@ func (o *outputWindow) show(v receiver.State) {
 		return
 	}
 	screen := v.Current.ID
-	d, ok := o.displays[screen]
-	if !ok {
-		o.native.Video(false)
-		o.w.Hide()
-		o.visible = false
-		return
-	}
 	mode := v.Mode
 	if o.lastMode != mode || o.lastScreen != screen {
 		if o.lastMode == "fullscreen" {
@@ -117,18 +149,49 @@ func (o *outputWindow) show(v receiver.State) {
 		o.w.Show()
 		o.w.Focus()
 	}
-	if !showVideoHost(v) {
+	if !showVideoHost(v) || refreshCursor || !showVideoHost(old) {
 		o.w.Invalidate()
 	}
 }
+
+const receiverCursorDelay = 5 * time.Second
+
+// MyGo owns the client cursor, including above the input-disabled mpv host.
+// Schedule only the next timeout. Paints and incoming frames never postpone it.
+func (o *outputWindow) updateCursor(c *ui.Context, root ui.Element) bool {
+	if o.seen.Mode != "fullscreen" || !o.seen.Visible() || o.menuOpen ||
+		!c.WindowActive() || c.WindowHidden() || !root.Hovered() {
+		o.cursorDeadline = time.Time{}
+		return false
+	}
+	if o.cursorDeadline.IsZero() {
+		o.cursorDeadline = c.Now().Add(receiverCursorDelay)
+	}
+	if remaining := o.cursorDeadline.Sub(c.Now()); remaining > 0 {
+		c.After(remaining)
+		return false
+	}
+	root.Cursor(ui.CursorNone)
+	return true
+}
+
 func (o *outputWindow) content(s *receiver.Service) func(*ui.Context) {
 	return func(c *ui.Context) {
 		// MyGo's client surface is a child HWND. It consumes left clicks
 		// before they can reach the native frame, even behind video.
-		c.Root().Background(ui.Hex("#080e17")).HandleInput(func(e ui.InputEvent) bool {
+		root := c.Root().Background(ui.Hex("#080e17"))
+		hidden := o.updateCursor(c, root)
+		root.HandleInput(func(e ui.InputEvent) bool {
 			if e.Kind == ui.InputPointerDown && e.Button == 0 && e.Clicks > 0 && e.Clicks%2 == 0 && o.seen.Visible() {
 				o.send("double", nil)
 				return true
+			}
+			switch e.Kind {
+			case ui.InputPointerMove, ui.InputPointerDown, ui.InputPointerUp, ui.InputScroll:
+				if !o.cursorDeadline.IsZero() {
+					o.cursorDeadline = e.Time.Add(receiverCursorDelay)
+				}
+				return hidden // rebuild now to restore the local cursor
 			}
 			return false
 		})
@@ -138,7 +201,7 @@ func (o *outputWindow) content(s *receiver.Service) func(*ui.Context) {
 		if waitingForPicture(o.seen) {
 			w, h := c.Size()
 			p := standbyCanvas{w: w, h: h, scale: 1}
-			p.text(c, "正在加载视频…", 0, h/2-10, w, 16, 500, 1, ui.Hex("#e2e8f0"), true)
+			p.loading(c, o.seen.LoadingScalePct)
 			if o.seen.Debug && o.seen.HUD != "" {
 				p.debug(c, o.seen.HUD)
 			}
@@ -169,5 +232,4 @@ func (o *outputWindow) releaseForQuit() {
 		o.unbindDismiss = nil
 	}
 	o.native.Close()
-	preventSleep(false)
 }

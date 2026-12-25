@@ -1098,6 +1098,7 @@ class WebAdminServer(
                 panelMarginLeftDp = d.panelMarginLeftDp ?: cfg.display.panelMarginLeftDp,
                 panelMarginRightDp = d.panelMarginRightDp ?: cfg.display.panelMarginRightDp,
                 panelBgOpacityPct = d.panelBgOpacityPct ?: cfg.display.panelBgOpacityPct,
+                loadingScalePct = d.loadingScalePct ?: cfg.display.loadingScalePct,
                 qrSizeDp = d.qrSizeDp ?: cfg.display.qrSizeDp,
                 qrShowText = d.qrShowText ?: cfg.display.qrShowText,
             )

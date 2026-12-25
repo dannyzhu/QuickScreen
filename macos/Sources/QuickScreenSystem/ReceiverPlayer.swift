@@ -188,8 +188,7 @@ public final class ReceiverPlayer {
     private func recover(_ observation: Observation) {
         guard observation.retry == nil else { return }
         let delays = [250, 900]
-        guard isFCUP, recoveryCount < delays.count,
-              let url = (player.currentItem?.asset as? AVURLAsset)?.url else { stop(); return }
+        guard let url = helperMaster, recoveryCount < delays.count else { stop(); return }
         let delay = delays[recoveryCount]
         recoveryCount += 1
         recoveryPosition = reportPosition
@@ -198,21 +197,30 @@ public final class ReceiverPlayer {
             do { try await Task.sleep(for: .milliseconds(delay)) } catch { return }
             guard let self, let observation, self.observation === observation else { return }
             guard self.canStart?() != false else { self.stop(); return }
-            let position = self.reportPosition
-            let cap = self.player.currentItem?.preferredMaximumResolution ?? .zero
-            self.recoveryPosition = nil
-            self.pendingSeek = nil
-            self.stalledTicks = 0
-            self.lastPosition = nil
-            self.options?.cancel()
-            self.subtitles = nil
-            self.selectedSubtitle = nil
-            self.resolutions.removeAll()
-            self.install(url, helper: true, cap: cap)
-            if position > 0 { self.seek(position) }
-            if self.wantsPlayback { self.resume() } else { self.pause() }
+            // Never keep the manual checkmark after a fixed rendition fails.
+            if self.hasFixedRendition { self.selectedHeight = nil }
+            let cap = self.selectedHeight.flatMap { self.resolutions[$0] } ?? .zero
+            self.replacePlaylist(url, cap: cap)
         }
         changed()
+    }
+
+    // Reuse the player and its rendering surface. Replacing only the item
+    // discards already buffered lower-resolution fragments without ending AirPlay.
+    private func replacePlaylist(_ url: URL, cap: CGSize) {
+        let position = reportPosition
+        let playing = wantsPlayback
+        recoveryPosition = nil
+        pendingSeek = nil
+        earlySeekID = nil
+        stalledTicks = 0
+        lastPosition = nil
+        options?.cancel()
+        subtitles = nil
+        selectedSubtitle = nil
+        install(url, helper: true, cap: cap)
+        if position > 0 { seek(position) }
+        if playing { resume() } else { pause() }
     }
 
     private final class Observation: @unchecked Sendable {
@@ -291,7 +299,7 @@ public final class ReceiverPlayer {
     private func open(_ url: URL, helper: Bool, installed: (AVPlayerItem) -> Void) {
         stop()
         mediaMetrics = ReceiverMediaMetrics(hls: helper || url.pathExtension.lowercased() == "m3u8")
-        isFCUP = helper
+        helperMaster = helper ? url : nil
         let item = install(url, helper: helper)
         installed(item)
         onStart?()
@@ -332,7 +340,7 @@ public final class ReceiverPlayer {
         wantsPlayback = false
         lastPosition = nil
         stalledTicks = 0
-        isFCUP = false
+        helperMaster = nil
         earlySeekID = nil
         pendingSeek = nil
         options?.cancel()
@@ -360,7 +368,9 @@ public final class ReceiverPlayer {
         player.rate = rate
         changed()
     }
-    private(set) var isFCUP = false
+    private var helperMaster: URL?
+    var isFCUP: Bool { helperMaster != nil }
+    private var hasFixedRendition: Bool { isFCUP && selectedHeight != nil && resolutions.count > 1 }
     private var pendingSeek: Double?
     private var earlySeekID: UUID?
 
@@ -414,9 +424,13 @@ public final class ReceiverPlayer {
             let group = try? await item.asset.loadMediaSelectionGroup(for: .legible)
             let variants = try? await (item.asset as? AVURLAsset)?.load(.variants)
             guard let self, !Task.isCancelled, player.currentItem === item else { return }
-            mediaMetrics.setVariants(variants ?? [])
             subtitles = group
             applySubtitlePreference()
+            // A filtered master only advertises one resolution. Keep the full
+            // choices and source diagnostics for subsequent switches.
+            guard !hasFixedRendition else { changed(); return }
+            resolutions.removeAll()
+            mediaMetrics.setVariants(variants ?? [])
             for variant in variants ?? [] {
                 guard let size = variant.videoAttributes?.presentationSize,
                       size.width > 0, size.height > 0, size.height < 65536 else { continue }
@@ -498,13 +512,21 @@ public final class ReceiverPlayer {
         selectedSubtitle = index
         changed()
     }
-    /// AVPlayer treats a manual selection as a maximum and may adapt below it.
     public func selectHeight(_ height: Int?) {
-        guard let item = player.currentItem else { return }
+        guard let item = player.currentItem, height != selectedHeight else { return }
         if let height, resolutions[height] == nil { return }
-        item.preferredMaximumResolution = height.flatMap { resolutions[$0] } ?? .zero
+        let cap = height.flatMap { resolutions[$0] } ?? .zero
         selectedHeight = height
-        changed()
+        if let master = helperMaster, resolutions.count > 1 {
+            // Only our validated local FCUP helper understands this parameter.
+            // Never append it to an external or signed media URL.
+            recoveryCount = 0
+            let url = height.map { master.appending(queryItems: [URLQueryItem(name: "height", value: String($0))]) } ?? master
+            replacePlaylist(url, cap: cap)
+        } else {
+            item.preferredMaximumResolution = cap
+            changed()
+        }
     }
 }
 

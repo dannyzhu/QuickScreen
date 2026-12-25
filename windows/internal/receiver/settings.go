@@ -15,6 +15,7 @@ import (
 )
 
 type Settings struct {
+	LoadingScalePct       int    `json:"loadingScalePct"`
 	SubtitleSize          int    `json:"subtitleSize"`
 	SubtitleEffect        string `json:"subtitleEffect"`
 	SubtitleFont          string `json:"subtitleFont"`
@@ -75,7 +76,7 @@ type Settings struct {
 }
 
 func defaults() Settings {
-	return Settings{SubtitleSize: 100, SubtitleFont: "auto", SubtitleEffect: "default", DisplayMode: "window",
+	return Settings{LoadingScalePct: 50, SubtitleSize: 100, SubtitleFont: "auto", SubtitleEffect: "default", DisplayMode: "window",
 		Name:                  "QuickScreen Windows",
 		Presentation:          "silent",
 		Diagnostics:           false,
@@ -335,7 +336,7 @@ func (c Settings) validate() error {
 	if ok, _ := regexp.MatchString("^([0-9]{4})?$", c.Pin); !ok {
 		return errInvalid
 	}
-	for _, r := range [][3]int{{c.Volume, 0, 100}, {c.WallpaperInterval, 0, 3600}, {c.ControlPort, 1024, 65535}, {c.WebPort, 1024, 65535}, {c.LogoHeightDp, 24, 160}, {c.TitleFontSizeSp, 18, 64}, {c.RoomFontSizeSp, 16, 48}, {c.TimeFontSizeSp, 32, 96}, {c.DateFontSizeSp, 12, 32}, {c.PanelWidthPct, 24, 58}, {c.PanelMarginTopDp, 0, 96}, {c.PanelMarginBottomDp, 0, 96}, {c.PanelMarginLeftDp, 0, 96}, {c.PanelMarginRightDp, 0, 96}, {c.PanelBgOpacityPct, 0, 100}, {c.QRSizeDp, 24, 180}, {utf8.RuneCountInString(c.CompanyName), 0, 120}, {utf8.RuneCountInString(c.WelcomeNotice), 0, 240}, {utf8.RuneCountInString(c.WifiSsid), 0, 64}, {utf8.RuneCountInString(c.WifiPassword), 0, 64}} {
+	for _, r := range [][3]int{{c.LoadingScalePct, 40, 120}, {c.Volume, 0, 100}, {c.WallpaperInterval, 0, 3600}, {c.ControlPort, 1024, 65535}, {c.WebPort, 1024, 65535}, {c.LogoHeightDp, 24, 160}, {c.TitleFontSizeSp, 18, 64}, {c.RoomFontSizeSp, 16, 48}, {c.TimeFontSizeSp, 32, 96}, {c.DateFontSizeSp, 12, 32}, {c.PanelWidthPct, 24, 58}, {c.PanelMarginTopDp, 0, 96}, {c.PanelMarginBottomDp, 0, 96}, {c.PanelMarginLeftDp, 0, 96}, {c.PanelMarginRightDp, 0, 96}, {c.PanelBgOpacityPct, 0, 100}, {c.QRSizeDp, 24, 180}, {utf8.RuneCountInString(c.CompanyName), 0, 120}, {utf8.RuneCountInString(c.WelcomeNotice), 0, 240}, {utf8.RuneCountInString(c.WifiSsid), 0, 64}, {utf8.RuneCountInString(c.WifiPassword), 0, 64}} {
 		if r[0] < r[1] || r[0] > r[2] {
 			return errInvalid
 		}

@@ -206,7 +206,10 @@ struct MediaTransferWindow {
             let source = top.map { "\($0)p" } ?? "—"
             return "\(codec.rawValue) \(source)→\(actual)"
         }.joined(separator: " · ")
-        let choice = player.selectedHeight.map { "手动上限 \($0)p" } ?? "自动"
+        let choice = player.selectedHeight.map {
+            if !player.isFCUP { return "手动上限 \($0)p" }
+            return size.height == CGFloat($0) ? "手动 \($0)p" : "正在切换至 \($0)p"
+        } ?? "自动"
         let selectable = player.heights.map { "\($0)p" }.joined(separator: " / ")
         let tracks = [ladder.isEmpty ? "" : "源→实播 " + ladder, selectable, choice]
             .filter { !$0.isEmpty }.joined(separator: " · ")

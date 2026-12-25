@@ -7,6 +7,62 @@ import XCTest
 
 @MainActor
 final class ReceiverWindowTests: XCTestCase {
+    func testReceiverSleepProtection() {
+        let both: ProcessInfo.ActivityOptions = [.idleDisplaySleepDisabled, .idleSystemSleepDisabled]
+        for option in [false, true] {
+            XCTAssertEqual(ReceiverWindow.sleepOptions(visible: true, fullscreen: true, keepScreenOn: option), both)
+            XCTAssertEqual(ReceiverWindow.sleepOptions(visible: true, fullscreen: false, keepScreenOn: option), option ? both : [])
+            XCTAssertEqual(ReceiverWindow.sleepOptions(visible: false, fullscreen: true, keepScreenOn: option), [])
+        }
+    }
+
+    func testFullscreenCursorTracksInactivityAndCleansUp() async throws {
+        var changes: [Bool] = []
+        let cursor = ReceiverCursor(canHide: { true }, setHidden: { changes.append($0) })
+        XCTAssertEqual(ReceiverCursor.delay, 5)
+        cursor.arm()
+        try await Task.sleep(for: .seconds(1))
+        cursor.arm()
+        try await Task.sleep(for: .milliseconds(4200))
+        XCTAssertTrue(changes.isEmpty, "the first timeout must be superseded by pointer motion")
+        try await Task.sleep(for: .seconds(1))
+        XCTAssertEqual(changes, [true])
+        cursor.arm()
+        XCTAssertEqual(changes, [true, false])
+        cursor.cancel()
+
+        let otherDisplay = ReceiverCursor(delay: 0.02, canHide: { false }, setHidden: { changes.append($0) })
+        otherDisplay.arm()
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(changes, [true, false], "never hide the cursor over another display")
+        let short = ReceiverCursor(delay: 0.02, canHide: { true }, setHidden: { changes.append($0) })
+        short.arm()
+        try await Task.sleep(for: .milliseconds(100))
+        short.cancel()
+        short.cancel()
+        XCTAssertEqual(changes, [true, false, true, false])
+        short.arm()
+        short.cancel()
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(changes, [true, false, true, false])
+    }
+
+    func testFullscreenCursorTrackingFollowsWindowTransitions() throws {
+        let output = ReceiverWindow(present: false)
+        output.show(player: nil, fullscreen: false)
+        let window = try XCTUnwrap(output.window)
+        let entered = Notification(name: NSWindow.didEnterFullScreenNotification, object: window)
+        output.windowDidEnterFullScreen(entered)
+        XCTAssertTrue(window.acceptsMouseMovedEvents)
+        output.standby(name: "Test", code: "", host: "", fullscreen: true, wallpaper: nil)
+        XCTAssertTrue(window.acceptsMouseMovedEvents)
+        output.windowWillExitFullScreen(Notification(name: NSWindow.willExitFullScreenNotification, object: window))
+        XCTAssertFalse(window.acceptsMouseMovedEvents)
+        output.windowDidEnterFullScreen(entered)
+        output.hide()
+        XCTAssertFalse(window.acceptsMouseMovedEvents)
+    }
+
     func testEmptyImmersiveGalleryCyclesBundledPicturesAndRespectsCustomSource() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -41,19 +97,84 @@ final class ReceiverWindowTests: XCTestCase {
         XCTAssertNil(screen.currentWallpaper)
     }
 
-    func testStreamingWindowIndicatesLoadingUntilFirstPictureAndClearsOnStop() throws {
+    func testStreamingWindowIndicatesLoadingUntilFirstPictureAndClearsOnStop() async throws {
         let output = ReceiverWindow(present: false)
         defer { output.hide() }
         output.show(player: AVPlayer(), fullscreen: false)
         let view = try XCTUnwrap(output.window?.contentView)
         let label = try XCTUnwrap(view.subviews.compactMap { $0 as? NSTextField }.first { $0.stringValue.contains("正在加载") })
         XCTAssertFalse(label.isHidden)
+        let preview = try XCTUnwrap(view.layer?.sublayers?.first { $0.name == "VideoStartupBackground" })
+        let player = try XCTUnwrap(view.layer?.sublayers?.first { $0 is AVPlayerLayer })
+        XCTAssertGreaterThan(preview.zPosition, player.zPosition)
+        XCTAssertNil(preview.contents)
+        let icon = try XCTUnwrap(preview.sublayers?.first { $0.name == "AirPlayIcon" })
+        let spinner = try XCTUnwrap(preview.sublayers?.first { $0.name == "LoadingSpinner" })
+        XCTAssertNotNil(spinner.animation(forKey: "spin"))
+        XCTAssertEqual(spinner.sublayers?.count, 8)
+        XCTAssertEqual(output.standbyStyle.loadingScalePct, 50)
+        for percent in [50, 40, 63, 120] {
+            output.standbyStyle.loadingScalePct = percent
+            view.layoutSubtreeIfNeeded()
+            let size = max(960, view.bounds.width) * 0.0186 * CGFloat(percent) / 100
+            XCTAssertEqual(label.font!.pointSize, size, accuracy: 0.01)
+            XCTAssertEqual(spinner.bounds.height, size, accuracy: 0.01)
+            XCTAssertEqual(spinner.position.y, label.frame.midY, accuracy: 0.5)
+            XCTAssertGreaterThan(icon.frame.minY, label.frame.maxY)
+        }
+        view.layoutSubtreeIfNeeded()
+        XCTAssertEqual(preview.frame, view.bounds)
         output.hide()
         XCTAssertTrue(label.isHidden)
+        XCTAssertNil(spinner.animation(forKey: "spin"))
+        XCTAssertNil(preview.superlayer)
+        XCTAssertNil(preview.contents)
         output.show(player: nil, fullscreen: false)
+        XCTAssertFalse(output.window?.contentView?.layer?.sublayers?.contains { $0.name == "VideoStartupBackground" } == true)
         XCTAssertFalse(output.window?.contentView?.subviews.contains {
             ($0 as? NSTextField)?.stringValue.contains("正在加载") == true && !$0.isHidden
         } == true)
+    }
+
+    func testStreamingWindowNeverExposesStandbyPictureDuringLoading() async throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".png")
+        defer { try? FileManager.default.removeItem(at: file) }
+        try png(width: 240, height: 120).write(to: file)
+        let output = ReceiverWindow(present: false)
+        defer { output.hide() }
+        output.standby(name: "Room A", code: "001-XYZ", host: "", fullscreen: false, wallpaper: file)
+        for _ in 0..<80 where output.currentWallpaper == nil { try await Task.sleep(for: .milliseconds(20)) }
+        XCTAssertEqual(output.currentWallpaper, file)
+        output.show(player: AVPlayer(), fullscreen: false)
+        let view = try XCTUnwrap(output.window?.contentView)
+        let background = try XCTUnwrap(view.layer?.sublayers?.first { $0.name == "VideoStartupBackground" })
+        XCTAssertNil(background.contents)
+        XCTAssertFalse(labels(view).contains("Room A"))
+        output.pictureInPicture = true
+        view.layoutSubtreeIfNeeded()
+        XCTAssertEqual(background.frame, view.bounds)
+        output.show(player: nil, fullscreen: false)
+        XCTAssertNil(background.contents)
+        XCTAssertNil(background.superlayer)
+    }
+
+    func testStreamingWindowReadsEmbeddedCoverFromCurrentAsset() async throws {
+        let media = try LocalMedia()
+        defer { media.finish() }
+        let encoder = Process()
+        encoder.currentDirectoryURL = media.directory
+        encoder.executableURL = URL(fileURLWithPath: try XCTUnwrap(["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"]
+            .first(where: FileManager.default.isExecutableFile)))
+        try png(width: 640, height: 360).write(to: media.directory.appendingPathComponent("cover.png"))
+        encoder.arguments = ["-v", "error", "-i", "media.m3u8", "-i", "cover.png", "-an",
+                             "-map", "0:v", "-map", "1:v", "-c", "copy", "-disposition:v:1", "attached_pic", "movie.mp4"]
+        try encoder.run()
+        encoder.waitUntilExit()
+        XCTAssertEqual(encoder.terminationStatus, 0)
+        let asset = AVURLAsset(url: media.directory.appendingPathComponent("movie.mp4"))
+        let artwork = await ReceiverMedia.artwork(in: asset)
+        XCTAssertEqual(artwork?.width, 640)
+        XCTAssertEqual(artwork?.height, 360)
     }
 
     /// Optional interactive smoke test. Only the synthetic receiver window is shown.
@@ -93,7 +214,11 @@ final class ReceiverWindowTests: XCTestCase {
         try clickSurface(window, count: 2)
         await fulfillment(of: [entered], timeout: 4)
         guard window.styleMask.contains(.fullScreen) else { return XCTFail("No native full-screen Space") }
+        XCTAssertTrue(window.acceptsMouseMovedEvents)
+        output.standbyStyle.keepScreenOn = false
+        XCTAssertTrue(output.preventingSleep)
         output.show(player: nil, fullscreen: true)
+        XCTAssertTrue(output.preventingSleep)
         var pixel: CVPixelBuffer?
         XCTAssertEqual(CVPixelBufferCreate(nil, 640, 360, kCVPixelFormatType_32BGRA,
             [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary, &pixel), kCVReturnSuccess)
@@ -126,6 +251,8 @@ final class ReceiverWindowTests: XCTestCase {
         try clickSurface(window, count: 2)
         await fulfillment(of: [exited], timeout: 4)
         XCTAssertFalse(window.styleMask.contains(.fullScreen))
+        XCTAssertFalse(window.acceptsMouseMovedEvents)
+        XCTAssertFalse(output.preventingSleep)
         try await verifyMovieTransitions(output, window:window)
         output.hide()
         XCTAssertFalse(output.preventingSleep)
@@ -826,12 +953,12 @@ extension ReceiverWindowTests {
         XCTAssertNil(menu.item(withTitle:"播放控制"))
         XCTAssertNotNil(menu.item(withTitle:"字幕")?.submenu)
         let speeds = try XCTUnwrap(menu.item(withTitle:"播放速度")?.submenu)
-        let tracks = try XCTUnwrap(menu.item(withTitle:"视频轨道（清晰度上限）")?.submenu)
-        let chosen = try XCTUnwrap(tracks.item(withTitle:"最高 180p"),"\(player.heights) \(tracks.items.map(\.title))")
+        let tracks = try XCTUnwrap(menu.item(withTitle:"视频轨道")?.submenu)
+        let chosen = try XCTUnwrap(tracks.item(withTitle:"180p"),"\(player.heights) \(tracks.items.map(\.title))")
         tracks.performActionForItem(at:tracks.index(of:chosen))
         XCTAssertEqual(player.selectedHeight,180)
         let hud = player.mediaHUD(source:"AirPlay")
-        XCTAssertTrue(hud[2].contains("手动上限 180p"),hud[2])
+        XCTAssertTrue(hud[2].contains("手动 180p"),hud[2])
         XCTAssertEqual(display.pictureSize?.height,180)
         XCTAssertNotNil(player.mediaMetrics.jitterMS)
         XCTAssertFalse(hud[4].contains("帧处理偏移 —"),hud[4])

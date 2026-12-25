@@ -1,3 +1,4 @@
+import AVFoundation
 import CoreImage
 import CoreImage.CIFilterBuiltins
 import ImageIO
@@ -75,6 +76,23 @@ struct ReceiverMedia {
     }
 
     static func preview(_ data: Data) -> Data? {
+        guard let image = thumbnail(data, maxPixels: 480) else { return nil }
+        return png(image)
+    }
+
+    // Read inline artwork from the asset already in playback. Do not follow
+    // metadata URLs, open a second player or write the picture to the gallery.
+    static func artwork(in asset: AVURLAsset) async -> CGImage? {
+        guard let metadata = try? await asset.load(.commonMetadata), !Task.isCancelled else { return nil }
+        for item in metadata where item.commonKey == .commonKeyArtwork {
+            guard let bytes = try? await item.load(.dataValue), bytes.count <= 2 * 1024 * 1024,
+                  !Task.isCancelled else { continue }
+            if let image = thumbnail(bytes, maxPixels: 1920) { return image }
+        }
+        return nil
+    }
+
+    private static func thumbnail(_ data: Data, maxPixels: Int) -> CGImage? {
         let options = [kCGImageSourceShouldCache: false] as CFDictionary
         guard data.count <= uploadLimit, let source = CGImageSourceCreateWithData(data as CFData, options),
               CGImageSourceGetStatus(source) == .statusComplete,
@@ -84,9 +102,9 @@ struct ReceiverMedia {
               let w = info[kCGImagePropertyPixelWidth] as? Int, let h = info[kCGImagePropertyPixelHeight] as? Int,
               (1...32768).contains(w), (1...32768).contains(h), w * h <= 52_000_000 else { return nil }
         let settings: [CFString:Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true, kCGImageSourceThumbnailMaxPixelSize: 480]
-        guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, settings as CFDictionary) else { return nil }
-        return png(image)
+            kCGImageSourceCreateThumbnailWithTransform: true, kCGImageSourceThumbnailMaxPixelSize: maxPixels,
+            kCGImageSourceShouldCacheImmediately: true]
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, settings as CFDictionary)
     }
 
     func thumbnail(_ id: String) -> Data? {

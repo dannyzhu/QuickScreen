@@ -47,6 +47,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.media3.common.C
 import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
@@ -578,6 +579,7 @@ private fun createMediaSourceForMimeType(
     mimeType: String?,
     dataSourceFactory: DefaultDataSource.Factory,
     hdrOutput: HdrOutput,
+    preview: StartupPreview?,
 ): MediaSource {
     val tsFlags = defaultTsPayloadReaderFlags()
     return when (mimeType) {
@@ -587,7 +589,7 @@ private fun createMediaSourceForMimeType(
                 .setUri(mediaUrl)
                 .setMimeType(MimeTypes.APPLICATION_M3U8)
                 .build()
-            HlsMediaSource.Factory(dataSourceFactory)
+            HlsMediaSource.Factory(previewSources(dataSourceFactory, preview))
                 .apply {
                     if (android.net.Uri.parse(mediaUrl).host in relayHosts) {
                         setLoadErrorHandlingPolicy(AirPlayHlsPolicy())
@@ -626,6 +628,7 @@ private fun createMediaSourceForMimeType(
 @OptIn(UnstableApi::class)
 @Composable
 fun AirPlayVideoPlayerScreen(
+    loadingScalePct: Int,
     mediaUrl: String,
     displayWidth: Int,
     displayHeight: Int,
@@ -650,6 +653,9 @@ fun AirPlayVideoPlayerScreen(
     var playbackErrorText by remember(mediaUrl) { mutableStateOf<String?>(null) }
     var retriedWithStrictAvc by remember(mediaUrl) { mutableStateOf(false) }
     val initialMime = remember(mediaUrl) { inferInitialStreamMimeType(mediaUrl) }
+    val preview = remember(activeSessionId, mediaUrl, activeMode) {
+        if (activeMode == "airplay_video") StartupPreview() else null
+    }
     var currentMimeType by remember(mediaUrl) { mutableStateOf(initialMime) }
     var triedMimeTypes by remember(mediaUrl) { mutableStateOf<Set<String?>>(setOf(initialMime)) }
     var preferSoftwareVideoDecoder by remember(mediaUrl) { mutableStateOf(false) }
@@ -776,7 +782,7 @@ fun AirPlayVideoPlayerScreen(
                 }
                 // Counts frames submitted for presentation, after effects and frame dropping.
                 setVideoFrameMetadataListener { _, _, _, _ -> decoderState.outputFrames.incrementAndGet() }
-                setMediaSource(createMediaSourceForMimeType(mediaUrl, effectiveMime, dataSourceFactory, hdrOutput))
+                setMediaSource(createMediaSourceForMimeType(mediaUrl, effectiveMime, dataSourceFactory, hdrOutput, preview))
                 if (initialSeekMs > 0L) seekTo(initialSeekMs)
                 val initialRate = if (rebuilding) lastSpeed else pendingTransport?.desiredRate
                 if (initialRate != null && initialRate > 0.01f) {
@@ -799,6 +805,7 @@ fun AirPlayVideoPlayerScreen(
     }
 
     val playback = remember(player) { PlaybackMenu().apply { speed = player.playbackParameters.speed } }
+    var displayedHeight by remember(player) { mutableIntStateOf(player.videoSize.height) }
     var variants by remember(player) { mutableStateOf(emptyList<VideoVariant>()) }
     val choice = remember(variants, limits, failedVideoMimes) { limits.afterFailure(variants, failedVideoMimes) }
     LaunchedEffect(choice, limits) {
@@ -908,6 +915,10 @@ fun AirPlayVideoPlayerScreen(
                 limits, retriedWithStrictAvc, mime)
         }
         val listener = object : Player.Listener {
+            override fun onMediaMetadataChanged(mediaMetadata: MediaMetadata) {
+                preview?.offer(mediaMetadata.artworkData)
+            }
+
             override fun onPlaybackParametersChanged(parameters: androidx.media3.common.PlaybackParameters) {
                 playback.speed = parameters.speed
                 lastSpeed = parameters.speed
@@ -948,6 +959,12 @@ fun AirPlayVideoPlayerScreen(
             }
 
             override fun onRenderedFirstFrame() {
+                if (preview?.waiting == true) {
+                    val hadArtwork = preview.artwork != null
+                    preview.rendered()
+                    Log.i("AirPlayVideoPlayer", "Startup firstFrameMs=${SystemClock.elapsedRealtime() - playbackStartedMs} " +
+                        "embeddedArtwork=$hadArtwork")
+                }
                 Log.i(
                     "AirPlayVideoPlayer",
                     "onRenderedFirstFrame swDecoder=$preferSoftwareVideoDecoder posMs=${player.currentPosition}",
@@ -959,6 +976,13 @@ fun AirPlayVideoPlayerScreen(
             }
 
             override fun onVideoSizeChanged(videoSize: VideoSize) {
+                val requested = playback.fixed?.track
+                if (requested != null && osdVisible && requested.height == videoSize.height &&
+                    osdHint == manualQualityStatus(requested.height, displayedHeight) + " · " + requested.label
+                ) {
+                    osdHint = manualQualityStatus(requested.height, videoSize.height) + " · " + requested.label
+                }
+                displayedHeight = videoSize.height
                 Log.i(
                     "AirPlayVideoPlayer",
                     "onVideoSizeChanged ${videoSize.width}x${videoSize.height} swDecoder=$preferSoftwareVideoDecoder",
@@ -1102,7 +1126,7 @@ fun AirPlayVideoPlayerScreen(
                         )
                         val resumePos = maxOf(positionMs, player.currentPosition.coerceAtLeast(0L))
                         player.setMediaSource(
-                            createMediaSourceForMimeType(mediaUrl, outcome.mimeType, dataSourceFactory, hdrOutput),
+                            createMediaSourceForMimeType(mediaUrl, outcome.mimeType, dataSourceFactory, hdrOutput, preview),
                         )
                         if (resumePos > 0L) player.seekTo(resumePos)
                         player.prepare()
@@ -1144,6 +1168,7 @@ fun AirPlayVideoPlayerScreen(
             }
         }
         player.addListener(listener)
+        preview?.offer(player.mediaMetadata.artworkData)
         updateMenus(player.currentTracks)
         lastSpeed = player.playbackParameters.speed
         emitPlaybackReport(player)
@@ -1162,9 +1187,10 @@ fun AirPlayVideoPlayerScreen(
         }
     }
 
+    val fixedVideo = playback.fixed?.track
     val availableVideo by androidx.compose.runtime.rememberUpdatedState(
         choice.summary + when {
-            playback.fixed != null -> "（手动 ${playback.fixed?.track?.height}p）"
+            fixedVideo != null -> "（${manualQualityStatus(fixedVideo.height, displayedHeight)}）"
             failedVideoMimes.isNotEmpty() -> "（${failedDecoderSummary(failedVideoMimes)}）"
             preferSoftwareVideoDecoder -> "（软解回退）"
             retriedWithStrictAvc -> "（兼容回退）"
@@ -1396,6 +1422,10 @@ fun AirPlayVideoPlayerScreen(
         )
 
         val errorMessage = playbackErrorText
+        val showPreview = preview?.waiting == true && errorMessage == null
+        if (showPreview) {
+            VideoLoadingScreen(preview?.artwork, paused = !playWhenReadyState, scalePct = loadingScalePct)
+        }
         if (errorMessage != null) {
             Box(
                 modifier = Modifier
@@ -1416,7 +1446,7 @@ fun AirPlayVideoPlayerScreen(
         }
 
         val isBufferingActive = playWhenReadyState && playbackState == Player.STATE_BUFFERING
-        if (!playback.visible && !subtitles.visible && (osdVisible || isBufferingActive)) {
+        if (!showPreview && !playback.visible && !subtitles.visible && (osdVisible || isBufferingActive)) {
             val effectiveHint = if (isBufferingActive) "缓冲中…" else osdHint
             Row(
                 modifier = Modifier

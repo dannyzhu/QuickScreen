@@ -1,6 +1,6 @@
 import AppKit
 
-private extension NSColor {
+extension NSColor {
     convenience init(rgb: Int, alpha: CGFloat = 1) {
         self.init(srgbRed: CGFloat(rgb >> 16) / 255, green: CGFloat(rgb >> 8 & 255) / 255,
                   blue: CGFloat(rgb & 255) / 255, alpha: alpha)

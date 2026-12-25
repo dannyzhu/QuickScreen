@@ -21,6 +21,9 @@ import androidx.media3.common.Player
 internal val playbackSpeeds = listOf(1f, 1.25f, 1.5f, 1.75f, 2f)
 internal fun speedLabel(speed: Float) = speed.toString().removeSuffix(".0") + "×"
 
+internal fun manualQualityStatus(requested: Int, displayed: Int): String =
+    if (requested == displayed) "手动 ${requested}p" else "正在切换至 ${requested}p"
+
 internal fun qualityChoices(
     tracks: List<VideoVariant>, limits: VideoLimits, strictAvc: Boolean, currentMime: String?,
 ): List<VideoVariant> = tracks.filter { limits.allows(it) && (!strictAvc || it.mime == MimeTypes.VIDEO_H264) }
@@ -81,7 +84,7 @@ internal class PlaybackMenu {
                     .clearOverridesOfType(C.TRACK_TYPE_VIDEO)
                     .apply { fixed?.let { setOverrideForType(it.override()) } }
                     .build()
-                return fixed?.let { "清晰度 ${it.track.height}p · ${it.track.label}" } ?: "清晰度 自动"
+                return fixed?.let { manualQualityStatus(it.track.height, player.videoSize.height) + " · " + it.track.label } ?: "清晰度 自动"
             }
             else -> return null
         }

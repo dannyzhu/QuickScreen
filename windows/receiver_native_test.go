@@ -42,6 +42,20 @@ func TestOutputWindowVisibilityModesAndActions(t *testing.T) {
 		t.Fatal("lost title bar")
 	}
 	send := user.NewProc("SendMessageW")
+	defer output.Close()
+	output.power.requested = true
+	output.power.sync()
+	if !output.power.held {
+		t.Fatal("display power request failed")
+	}
+	send.Call(h, 0x5, 1, 0) // WM_SIZE, SIZE_MINIMIZED
+	if output.power.held {
+		t.Fatal("kept minimized display awake")
+	}
+	send.Call(h, 0x5, 0, 0)
+	if !output.power.held {
+		t.Fatal("missing power request after restore")
+	}
 	for _, m := range [][2]uintptr{{0x201, 1}, {0x201, 1}, {0x205, 0}, {0x100, 32}, {0x100, 27}, {0x2b1, 7}, {0x218, 4}, {0x218, 18}, {0x2b1, 8}} {
 		send.Call(h, m[0], m[1], 0)
 	}
@@ -50,6 +64,9 @@ func TestOutputWindowVisibilityModesAndActions(t *testing.T) {
 	}
 	output.Close()
 	output.Close()
+	if output.power.held {
+		t.Fatal("kept display awake after close")
+	}
 	send.Call(h, 0x100, 27, 0)
 	if len(events) != 6 {
 		t.Fatal("hook retained")

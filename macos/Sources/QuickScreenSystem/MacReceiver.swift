@@ -68,6 +68,7 @@ public final class MacReceiver {
         public var allowDisplaySelection = false
         public var muted = false
         public var volume = 100
+        public var loadingScalePct = 50
         public var wallpaper4K = true
         public var wallpaperHDR = true
         public var wallpaperMotion = "both"
@@ -166,6 +167,7 @@ public final class MacReceiver {
               ["none", "pan", "breathe", "both"].contains(value.wallpaperMotion),
               ["classic", "minimal", "meeting"].contains(value.template),
               ["fit", "fill", "stretch"].contains(value.aspect),
+              (40...120).contains(value.loadingScalePct),
               (0...100).contains(value.volume), value.wallpaperInterval == 0 || (5...3600).contains(value.wallpaperInterval),
               ["dark", "light", "auto"].contains(value.cardTheme),
               ["left", "center"].contains(value.infoAlign),

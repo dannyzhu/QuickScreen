@@ -98,11 +98,14 @@ fast.m3u8
 `
 	r.Limit(1080)
 	be := &openingSink{values: map[string]string{"idle-active": "yes"}}
-	p := &Player{backend: be, relay: r, started: time.Now(), rate: 1, quality: 1080}
+	p := &Player{backend: be, relay: r, started: time.Now(), rate: 1}
 	for i, want := range []string{"1920x1080", "1280x720"} {
 		got, err := r.Playlist(u, master)
 		if err != nil || !strings.Contains(got, want) {
 			t.Fatalf("expected %s", want)
+		}
+		if i == 1 && p.Status().QualityHeight != 720 {
+			t.Fatal("failed manual selection must reflect the actual backup")
 		}
 		p.seen = true
 		s := p.Status()

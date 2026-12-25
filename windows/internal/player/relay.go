@@ -83,6 +83,11 @@ func (p *Relay) Limit(h int) {
 	p.explicit = true
 	p.excluded = nil
 }
+func (p *Relay) selectedHeight() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.height
+}
 func (p *Relay) Qualities() []int { p.mu.Lock(); defer p.mu.Unlock(); return slices.Clone(p.heights) }
 func (p *Relay) URL() string      { s, _ := p.route(p.source); return s }
 func (p *Relay) allowed(u *url.URL) bool {
@@ -212,7 +217,7 @@ func (p *Relay) Playlist(base *url.URL, body string) (string, error) {
 	// one rendition. The helper orders compatible variants first on ties.
 	selected, group := -1, ""
 	if p.local && len(heights) > 0 {
-		pick, e := p.choose(base, lines, limit)
+		pick, e := p.choose(base, lines)
 		if e != nil {
 			return "", e
 		}
@@ -226,7 +231,7 @@ func (p *Relay) Playlist(base *url.URL, body string) (string, error) {
 		if line == "" || strings.HasPrefix(line, "#YT-EXT-CONDENSED-URL:") {
 			continue
 		}
-		if strings.HasPrefix(line, "#EXT-X-STREAM-INF:") && ((selected >= 0 && i != selected) || (limit > 0 && height(line) > limit)) {
+		if strings.HasPrefix(line, "#EXT-X-STREAM-INF:") && ((selected >= 0 && i != selected) || (selected < 0 && limit > 0 && height(line) > limit)) {
 			skip = true
 			continue
 		}

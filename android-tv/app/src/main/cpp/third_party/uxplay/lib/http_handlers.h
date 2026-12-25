@@ -977,8 +977,19 @@ http_handler_hls(raop_conn_t *conn,  http_request_t *request, http_response_t *r
         http_response_init(response, "HTTP/1.1", 404, "Not Found");
         return;
     }
-    if (!strcmp(url, "/master.m3u8")){
-        char *master_playlist = fcup_copy_master(airplay_video);
+    static const char fixed_prefix[] = "/master.m3u8?height=";
+    int height = 0;
+    if (!strncmp(url, fixed_prefix, sizeof(fixed_prefix) - 1)) {
+        const char *value = url + sizeof(fixed_prefix) - 1;
+        size_t digits = strspn(value, "0123456789");
+        if (!digits || digits > 5 || value[digits] || *value == '0') {
+            http_response_init(response, "HTTP/1.1", 404, "Not Found");
+            return;
+        }
+        height = atoi(value);
+    }
+    if (height || !strcmp(url, "/master.m3u8")){
+        char *master_playlist = fcup_copy_master_at_height(airplay_video, height);
         if (master_playlist) {
             if (fcup_start_ms(airplay_video) >= 0) {
                 char elapsed[24];

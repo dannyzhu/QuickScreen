@@ -132,7 +132,7 @@ extension ReceiverPageTests {
                   const reset=id('name').value==='Room & <b>厅</b>' && id('save').disabled;
                   set('presentation','standby');set('policy','lock');set('name','Tangerine');
                   set('airPlay',false);set('dlna',false);set('dynamicPin',true);
-                  set('volume',38);set('muted',true);set('debug',true);set('alwaysOnTop',true);
+                  set('volume',38);set('loadingScalePct',63);set('muted',true);set('debug',true);set('alwaysOnTop',true);
                   set('template','meeting');set('aspect','fill');set('wallpaperInterval',52);
                   set('wallpaperMotion','pan');
                   for(const key of ['standbyClock','standbyDate','standbyGuide','wallpaper4K','wallpaperHDR'])set(key,false);
@@ -159,6 +159,7 @@ extension ReceiverPageTests {
             XCTAssertTrue(s.diagnostics && s.dynamicPin && s.debug && s.alwaysOnTop && s.muted)
             XCTAssertFalse(s.airPlay || s.dlna)
             XCTAssertEqual(s.volume,38)
+            XCTAssertEqual(s.loadingScalePct,63)
             XCTAssertEqual(s.wallpaperInterval,52)
             XCTAssertEqual(s.wallpaperMotion,"pan")
             XCTAssertFalse(s.wallpaper4K || s.wallpaperHDR || s.standbyGuide || s.standbyDate || s.standbyClock)
@@ -289,7 +290,7 @@ extension ReceiverPageTests {
                   const ranges={logoHeightDp:[24,160],titleFontSizeSp:[18,64],roomFontSizeSp:[16,48],
                     timeFontSizeSp:[32,96],dateFontSizeSp:[12,32],panelWidthPct:[24,58],panelBgOpacityPct:[0,100],
                     panelMarginTopDp:[0,96],panelMarginLeftDp:[0,96],panelMarginRightDp:[0,96],
-                    panelMarginBottomDp:[0,96],qrSizeDp:[24,180]};
+                    panelMarginBottomDp:[0,96],qrSizeDp:[24,180],loadingScalePct:[40,120]};
                   if(!el('logoHeightDp'))return [];
                   const limits=Object.entries(ranges).every(([key,[lo,hi]])=>+el(key).min===lo && +el(key).max===hi);
                   function input(x,v){

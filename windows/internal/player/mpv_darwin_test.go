@@ -369,6 +369,14 @@ func (f ytFixture) RoundTrip(r *http.Request) (*http.Response, error) {
 }
 
 func TestAirPlayAutomaticHandoffAndTiming(t *testing.T) {
+	testAirPlayHandoff(t, false)
+}
+
+func TestAirPlayManualHandoff(t *testing.T) {
+	testAirPlayHandoff(t, true)
+}
+
+func testAirPlayHandoff(t *testing.T, manual bool) {
 	if os.Getenv("QS_TEST_MPV") == "" {
 		t.Skip("requires libmpv and ffmpeg")
 	}
@@ -452,9 +460,21 @@ high.m3u8
 	for deadline := time.Now().Add(8 * time.Second); time.Now().Before(deadline); {
 		s := p.Status()
 		if s.Width == lowWidth && s.Position > 0 {
+			if manual && !started {
+				if err := p.Quality(height); err != nil {
+					t.Fatal(err)
+				}
+			}
 			started = true
 		}
-		if started && (s.Ended || s.Position+0.12 < last) {
+		if manual && started && s.Height == height && s.QualityHeight == height && s.Position > 0.5 {
+			if useVP9 && s.Codec != "vp9" {
+				t.Fatal("unexpected codec", s.Codec)
+			}
+			t.Logf("manual decoded %dx%d %s", s.Width, s.Height, s.Codec)
+			return
+		}
+		if !manual && started && (s.Ended || s.Position+0.12 < last) {
 			t.Fatal("discontinuity", last, s)
 		}
 		last = s.Position

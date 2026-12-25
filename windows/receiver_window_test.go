@@ -1,12 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 	"quickscreen/internal/app"
 	"quickscreen/internal/receiver"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestReceiverRoutesPhysicalPixelsAndSeparatesWindowFrames(t *testing.T) {
@@ -122,5 +124,179 @@ func TestReceiverAirPlayLoadingBeforeFirstPicture(t *testing.T) {
 	tt.Frame()
 	if len(tt.Texts()) != 0 {
 		t.Fatal("native video still covered")
+	}
+}
+
+func TestLoadingSurfaceUsesGrayGradientAndAnimatesOnlyBeforePicture(t *testing.T) {
+	s := receiver.New(t.TempDir(), "test")
+	defer s.Close()
+	o := outputWindow{seen: s.Status()}
+	v := &o.seen
+	v.Enabled, v.Video, v.OnDemand, v.Source = true, true, true, "AirPlay"
+	v.Current = &receiver.Screen{Width: 1920, Height: 1080}
+	tt := ui.NewTester(o.content(s), 1280, 720)
+	frame := tt.Image()
+	corner, center := frame.RGBAAt(5, 5), frame.RGBAAt(500, 300)
+	if corner.R < 200 || center.R <= corner.R || center.B < center.R {
+		t.Fatalf("expected light gray gradient: %v %v", corner, center)
+	}
+	before := bytes.Clone(frame.Pix)
+	tt.Advance(120 * time.Millisecond)
+	if bytes.Equal(tt.Image().Pix, before) {
+		t.Fatal("loading spinner did not advance")
+	}
+	v.LoadingScalePct = 120
+	tt.Frame()
+	if !strings.Contains(strings.Join(tt.Texts(), ""), "正在加载视频") {
+		t.Fatal("missing scaled label")
+	}
+	v.Media.Width = 1920
+	tt.Frame()
+	tt.Advance(time.Second)
+	if len(tt.Texts()) != 0 || tt.FramePending() {
+		t.Fatal("animation still active over video")
+	}
+}
+
+func TestReceiverFullscreenCursor(t *testing.T) {
+	for _, source := range []string{"standby", "Direct", "AirPlay", "DLNA"} {
+		t.Run(source, func(t *testing.T) {
+			s := receiver.New(t.TempDir(), "test")
+			defer s.Close()
+			o := outputWindow{seen: s.Status()}
+			v := &o.seen
+			v.Enabled, v.Presentation, v.Mode = true, "standby", "fullscreen"
+			v.Current = &receiver.Screen{Width: 1920, Height: 1080}
+			v.Wallpapers = nil
+			if source != "standby" {
+				v.Source, v.Video = source, true
+				v.OnDemand = source != "Direct"
+			}
+			if source == "DLNA" {
+				v.Media.Width = 1920
+			}
+			tt := ui.NewTester(o.content(s), 480, 270)
+			check := func(want ui.Cursor) {
+				t.Helper()
+				if got := tt.Cursor(); got != want {
+					t.Fatalf("cursor at %v: got %v want %v", tt.Now(), got, want)
+				}
+			}
+			tt.Move(120, 100)
+			tt.Advance(4 * time.Second)
+			tt.Move(121, 100)
+			tt.Advance(time.Second)
+			check(ui.CursorDefault)
+			// Receiving the first picture or another state update is not local input.
+			v.Media.Width = 1920
+			tt.Frame()
+			tt.Advance(3999 * time.Millisecond)
+			check(ui.CursorDefault)
+			tt.Advance(time.Millisecond)
+			check(ui.CursorNone)
+			tt.Move(123, 100)
+			check(ui.CursorDefault)
+			tt.Advance(5 * time.Second)
+			check(ui.CursorNone)
+			tt.ClickAt(123, 100)
+			check(ui.CursorDefault)
+			tt.Advance(5 * time.Second)
+			check(ui.CursorNone)
+			tt.Move(-10, -10)
+			tt.Advance(6 * time.Second)
+			check(ui.CursorDefault)
+			tt.Move(123, 100)
+			check(ui.CursorDefault)
+			tt.Advance(5 * time.Second)
+			check(ui.CursorNone)
+			o.menuOpen = true
+			tt.Frame()
+			tt.Advance(6 * time.Second)
+			check(ui.CursorDefault)
+			o.menuOpen = false
+			tt.Frame()
+			check(ui.CursorDefault)
+			tt.Advance(5 * time.Second)
+			check(ui.CursorNone)
+			tt.SetWindowActive(false)
+			tt.Advance(6 * time.Second)
+			check(ui.CursorDefault)
+			tt.SetWindowActive(true)
+			tt.Advance(5 * time.Second)
+			check(ui.CursorNone)
+			for _, mode := range []string{"window", "pip"} {
+				v.Mode = mode
+				tt.Frame()
+				tt.Advance(6 * time.Second)
+				check(ui.CursorDefault)
+				v.Mode = "fullscreen"
+				tt.Frame()
+				check(ui.CursorDefault)
+				tt.Advance(5 * time.Second)
+				check(ui.CursorNone)
+			}
+			v.Enabled = false
+			tt.Frame()
+			check(ui.CursorDefault)
+		})
+	}
+}
+
+func TestReceiverPower(t *testing.T) {
+	var requests []bool
+	power := receiverPower{apply: func(on bool) bool {
+		requests = append(requests, on)
+		return true
+	}}
+	v := receiver.State{Mode: "fullscreen", Current: &receiver.Screen{ID: "panel"}, Presentation: "standby"}
+	check := func(want bool) {
+		t.Helper()
+		if power.held != want || power.blockScreenSaver(0xf140) != want {
+			t.Fatalf("power = %+v, want awake %t", power, want)
+		}
+		for _, cmd := range []uintptr{0xf141, 0xf060, 0xf170} {
+			if power.blockScreenSaver(cmd) {
+				t.Fatalf("intercepted secure or unrelated command %x", cmd)
+			}
+		}
+	}
+	power.configure(v, true)
+	check(false)
+	v.Enabled = true
+	power.configure(v, true)
+	check(true)
+	v.Presentation, v.Source = "silent", "AirPlay"
+	power.configure(v, true)
+	check(true)
+	power.minimized = true
+	power.sync()
+	check(false)
+	power.minimized, power.suspended = false, true
+	power.sync()
+	check(false)
+	power.suspended = false
+	power.sync()
+	check(true)
+	power.configure(v, false)
+	check(false)
+	for _, mode := range []string{"window", "pip"} {
+		v.Mode, v.KeepScreenOn = mode, false
+		power.configure(v, true)
+		check(false)
+		v.KeepScreenOn = true
+		power.configure(v, true)
+		check(true)
+	}
+	v.Mode, v.Source = "fullscreen", ""
+	power.configure(v, true)
+	check(false)
+	v.Presentation = "standby"
+	power.configure(v, true)
+	check(true)
+	power.release()
+	power.release()
+	check(false)
+	if len(requests) != 10 {
+		t.Fatalf("redundant or missing power transitions: %v", requests)
 	}
 }

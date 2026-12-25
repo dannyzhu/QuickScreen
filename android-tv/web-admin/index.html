@@ -455,12 +455,19 @@
     <section id="tab-system" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-system" tabindex="0" hidden>
       <div class="card">
         <h3>电视系统守护</h3>
+        <div class="slider-group">
+          <div class="slider-head">
+            <label for="slider-loading-scale">视频加载条大小</label>
+            <span id="val-loading-scale" class="mono">50%</span>
+          </div>
+          <input id="slider-loading-scale" type="range" min="40" max="120" value="50" />
+        </div>
         <label class="switch-row">
           <span>开机自动启动 QuickScreen</span>
           <input id="toggle-autostart" type="checkbox" checked />
         </label>
         <label class="switch-row">
-          <span>保持大屏常亮防休眠</span>
+          <span>欢迎页保持常亮（投屏时始终常亮）</span>
           <input id="toggle-keep-screen" type="checkbox" checked />
         </label>
         <label class="switch-row">
