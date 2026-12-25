@@ -56,10 +56,10 @@ type outputWindow struct {
 	cursorDeadline       time.Time
 }
 
-// mpv creates its video output asynchronously. Until it reports dimensions
+// mpv creates its video output asynchronously. Until output is configured
 // the Win32 video host is only a blank rectangle with no OSD.
 func waitingForPicture(v receiver.State) bool {
-	return v.OnDemand && v.Video && v.Media.Width == 0 && v.Media.Position == 0 && v.RemoteQR == ""
+	return v.AirHandoff || (v.Video && !v.Media.PictureReady && v.RemoteQR == "")
 }
 
 func showVideoHost(v receiver.State) bool {
@@ -121,8 +121,9 @@ func (o *outputWindow) show(v receiver.State) {
 	}
 	screen := v.Current.ID
 	mode := v.Mode
-	if o.lastMode != mode || o.lastScreen != screen {
-		if o.lastMode == "fullscreen" {
+	full := o.w.IsFullScreen()
+	if o.lastMode != mode || o.lastScreen != screen || full != (mode == "fullscreen") {
+		if full {
 			o.w.SetFullScreen(false)
 		}
 		o.native.PiP(mode == "pip")

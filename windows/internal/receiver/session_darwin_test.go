@@ -64,4 +64,33 @@ func TestRealDirectSessionReturnsToConfiguredStandby(t *testing.T) {
 	if !s.Status().Visible() || s.Status().Mode != "fullscreen" {
 		t.Fatal("lost manual fullscreen on return")
 	}
+	// Reverse the default and verify that a local exit also survives a remote stop.
+	if err := s.Configure(map[string]any{"displayMode": "fullscreen"}); err != nil {
+		t.Fatal(err)
+	}
+	h2 := connect("127.0.0.1", uint16(s.Status().ControlPort), "Next", &pin[0], 0, &mode)
+	if h2 == 0 {
+		t.Fatal("second connection")
+	}
+	wait("Direct")
+	s.ToggleFullscreen()
+	if s.Status().Mode != "window" {
+		t.Fatal("local exit failed")
+	}
+	stop(h2)
+	wait("")
+	if got := s.Status().Mode; got != "window" {
+		t.Fatalf("sender stop changed local window choice to %s", got)
+	}
+	s.SetMode("pip")
+	h3 := connect("127.0.0.1", uint16(s.Status().ControlPort), "PiP", &pin[0], 0, &mode)
+	if h3 == 0 {
+		t.Fatal("PiP connection")
+	}
+	wait("Direct")
+	stop(h3)
+	wait("")
+	if v := s.Status(); !v.Visible() || v.Mode != "pip" {
+		t.Fatalf("lost PiP on standby: %s", v.Mode)
+	}
 }

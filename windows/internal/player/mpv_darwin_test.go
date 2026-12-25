@@ -39,7 +39,7 @@ func TestSyntheticAnnexBDecode(t *testing.T) {
 				t.Fatal(err)
 			}
 			time.Sleep(time.Second / 30)
-			if s := p.Status(); s.Width == 320 && s.Height == 180 && s.Position > 0 {
+			if s := p.Status(); s.PictureReady && s.Width == 320 && s.Height == 180 && s.Position > 0 {
 				t.Logf("decoded %s by frame %d", codec, i)
 				p.Stop()
 				decoded = true
@@ -105,7 +105,7 @@ func TestPlayerHLSSyntheticPlaybackAndControls(t *testing.T) {
 	}
 	for i := 0; i < 120; i++ {
 		s := p.Status()
-		if s.Width == 640 && s.Position > 0 && len(s.Qualities) == 2 && s.Qualities[0] == 360 {
+		if s.PictureReady && s.Width == 640 && s.Position > 0 && len(s.Qualities) == 2 && s.Qualities[0] == 360 {
 			for _, err := range []error{p.Pause(true), p.Rate(1.5), p.Subtitle(0), p.SubtitleStyle("sans", 125, "shadow"), p.Aspect("fit"), p.OSD("调试"), p.OSD(""), p.Seek(2), p.Pause(false)} {
 				if err != nil {
 					t.Fatal(err)

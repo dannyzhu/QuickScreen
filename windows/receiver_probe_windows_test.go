@@ -155,6 +155,20 @@ func probeReceiverClicks(r *receiverController) error {
 	if err := wait("window", false); err != nil {
 		return err
 	}
+	r.send("fullscreen", nil)
+	if err := wait("fullscreen", false); err != nil {
+		return err
+	}
+	// Simulate a native restore without a change to the local display choice.
+	mygo.RunOnMain(func() { r.viewer.w.SetFullScreen(false) })
+	r.send("show", nil)
+	if err := wait("fullscreen", false); err != nil {
+		return err
+	}
+	r.send("window", nil)
+	if err := wait("window", false); err != nil {
+		return err
+	}
 	for _, video := range []bool{false, true} {
 		var sent chan error
 		if video {
@@ -180,7 +194,13 @@ func probeReceiverClicks(r *receiverController) error {
 			}
 		}
 		if video {
-			return <-sent
+			if err := double("fullscreen", true); err != nil {
+				return err
+			}
+			if err := <-sent; err != nil {
+				return err
+			}
+			return wait("fullscreen", false)
 		}
 	}
 	return nil

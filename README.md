@@ -250,6 +250,8 @@ QuickScreen 通过 DLNA 或 AirPlay 接收视频。可投内容和清晰度取�
 | 遇到的情况 | 先试这一步 |
 | --- | --- |
 | 列表里没有电视 | 确认接收端正在运行，设备间能互访。访客 Wi-Fi 可能隔离设备。电脑可试快连码或 IP，Windows 便携版请检查专用网络的防火墙权限。 |
+| 选中了电视，画面却没切过来 | 在 QuickScreen 待机页按 **OK**，选择「开启悬浮窗权限」，按系统提示允许「显示在其他应用上层」。部分电视还会限制后台启动，可先打开 QuickScreen 再投屏。 |
+| 投屏时按了电视的 Home 键 | 返回桌面或切到其他应用会断开本次投屏。重新打开 QuickScreen 会回到待机页，需要从发送端重新投屏。 |
 | Mac 已开启录屏，仍提示缺少权限 | 按 **⌘Q** 完全退出 QuickScreen。若曾安装旧调试版，在「系统设置 → 隐私与安全性 → 录屏与系统录音」中移除旧条目，用 **＋** 重新添加「应用程序」中的 QuickScreen，允许录屏与录音后重新打开。详见 [Apple 权限说明](https://support.apple.com/zh-cn/guide/mac-help/mchld6aa7d23/mac)。 |
 | iPhone 找不到接收电脑 | 在电脑「接收」页检查 AirPlay 是否可用。电脑开启投屏 PIN 后只接受 QuickScreen Direct，AirPlay 和 DLNA 会暂停。 |
 | 电视有画面没声音 | 在发送电脑勾选「声音通过 QuickScreen 播放」，检查接收端音量和静音状态。Mac 还需检查录音权限。 |

@@ -33,6 +33,9 @@ public final class ReceiverDiagnosticDecoder {
         polling = Task { [weak self] in
             while !Task.isCancelled, let interval = self?.poll() {
                 do { try await Task.sleep(for: interval) } catch { return }
+                // A probe has a finite set of samples and cannot request another
+                // keyframe. Leave them queued until the decoder can accept one.
+                await self?.playback.waitForInputSlot()
             }
         }
     }

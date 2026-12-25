@@ -189,7 +189,7 @@ fun RemoteAdminDrawer(
                             "开启悬浮窗权限",
                             onOpenOverlayPermissionGuide,
                             tint = Color(0xFFFCD34D),
-                            note = "未授权时，开机后可能无法自动显示",
+                            note = "用于后台收到投屏时自动打开 QuickScreen",
                         )
                     }
                     DrawerToggle("欢迎页保持常亮", uiState.config.system.keepScreenOn, onToggleKeepScreenOn)
@@ -380,20 +380,20 @@ fun AutoStartOverlayPermissionOverlay(
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             Text(
-                text = "开机自动启动 · 权限引导",
+                text = "后台投屏与开机启动",
                 color = Color(0xFFFCD34D),
                 fontSize = 15.sp,
                 fontWeight = FontWeight.Bold,
             )
             Text(
-                text = "需开启「悬浮窗权限」以支持开机自启",
+                text = "允许 QuickScreen 自动显示投屏画面",
                 color = Color.White,
                 fontSize = 22.sp,
                 fontWeight = FontWeight.Bold,
                 textAlign = TextAlign.Center,
             )
             Text(
-                text = "Android 10 及以上电视系统限制应用在开机后台直接启动前台画面。授予「显示在其他应用上层 / 悬浮窗权限」后，电视通电开机时 QuickScreen 可自动展示待机画面并监听投屏。",
+                text = "在系统设置中允许 QuickScreen「显示在其他应用上层」。这样在桌面或使用其他应用时，收到投屏就能自动打开接收画面。若电视仍限制后台启动，请先手动打开 QuickScreen。",
                 color = Color(0xFFCBD5E1),
                 fontSize = 14.sp,
                 lineHeight = 22.sp,

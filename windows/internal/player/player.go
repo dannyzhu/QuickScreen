@@ -23,6 +23,7 @@ type Track struct {
 	Label string
 }
 type Status struct {
+	PictureReady                      bool
 	drops                             float64
 	mediaGrade                        string
 	Position, Duration, Rate, FPS     float64
@@ -64,6 +65,7 @@ type Player struct {
 	started          time.Time
 	seen             bool
 	mediaReady       bool
+	pictureReady     bool
 	audioMu          sync.Mutex
 	audio            sound
 	volume           int
@@ -276,6 +278,7 @@ func (p *Player) stopVideo() {
 	p.rate = 1
 	p.started = time.Time{}
 	p.seen = false
+	p.pictureReady = false
 }
 func (p *Player) Stop() { p.mu.Lock(); defer p.mu.Unlock(); p.stopAudio(); p.stopVideo() }
 func (p *Player) Close() {
@@ -511,11 +514,18 @@ func (p *Player) Status() Status {
 	s.Paused = get("pause") == "yes"
 	s.Buffering = !s.Ended && (idle || get("paused-for-cache") == "yes")
 	s.Playing = !s.Ended && !s.Paused
-	s.Position = number(get("time-pos"))
+	position := get("time-pos")
+	s.Position = number(position)
 	s.Duration = number(get("duration"))
 	s.Rate = p.rate
 	s.Width = int(number(get("width")))
 	s.Height = int(number(get("height")))
+	// A resume position and decoded dimensions can precede video output.
+	// Keep the last picture across seeks and quality changes.
+	if !p.pictureReady && !idle && s.Width > 0 && position != "" && get("vo-configured") == "yes" {
+		p.pictureReady = true
+	}
+	s.PictureReady = p.pictureReady
 	s.Codec = get("video-format")
 	s.FPS = number(get("estimated-vf-fps"))
 	if s.FPS == 0 {

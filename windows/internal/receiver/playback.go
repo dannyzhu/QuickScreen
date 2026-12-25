@@ -160,7 +160,11 @@ func (s *Service) Tick() State {
 			v := l.output.Status()
 			s.state.Media = v
 			if l.url && v.Ended {
-				s.end()
+				if s.state.Source == "AirPlay" && !v.StartFailed {
+					s.airStreamEnded()
+				} else {
+					s.end()
+				}
 				if v.StartFailed {
 					s.state.Warning = "视频起播失败，请检查接收端网络或更换视频后重试。"
 				}

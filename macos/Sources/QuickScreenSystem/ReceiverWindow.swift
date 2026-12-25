@@ -22,7 +22,7 @@ public final class ReceiverWindow: NSObject, NSWindowDelegate {
     public var onScreenUnavailable: (() -> Void)?
     var onDisplayChange: ((_ enteredFullscreen: Bool) -> Void)?
     var followsWindow = false
-    var presentation: DisplayMode { mode }
+    public var presentation: MacReceiver.DisplayMode { mode }
     public private(set) var screenUnavailable = false
     public var screenID: UInt32? {
         didSet {
@@ -514,6 +514,12 @@ public final class ReceiverWindow: NSObject, NSWindowDelegate {
     }
 
     public func hide() {
+        hideForSourceChange()
+        mode = standbyStyle.preferredDisplayMode
+    }
+
+    // The sender can retire its picture, but only a local close resets the display mode.
+    func hideForSourceChange() {
         (window as? PlaybackWindow)?.trackFullscreenCursor(false)
         savedPoster = nil
         if let window, !window.styleMask.contains(.fullScreen), !transitioning {
@@ -962,9 +968,8 @@ private final class VideoView: ReceiverSurfaceView {
         layer?.backgroundColor = NSColor.black.cgColor
         playerLayer.player = player
         layer?.addSublayer(player == nil ? direct : playerLayer)
-        loading.isHidden = player == nil
-        if let player {
-            showLoading(item: player.currentItem)
+        showLoading(item: player?.currentItem)
+        if player != nil {
             readyObservation = playerLayer.observe(\.isReadyForDisplay, options: [.initial, .new]) { [weak self] _, _ in
                 Task { @MainActor in
                     guard let self, self.playerLayer.isReadyForDisplay else { return }
@@ -1087,6 +1092,7 @@ private final class VideoView: ReceiverSurfaceView {
               let sample else { return false }
         sample.sampleAttachments[0][.displayImmediately] = true
         renderer.enqueue(sample)
+        if frames == nil && !loading.isHidden { finishLoading() }
         pictureSize = NSSize(width: CVPixelBufferGetWidth(buffer), height: CVPixelBufferGetHeight(buffer))
         return true
     }

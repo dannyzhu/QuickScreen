@@ -26,7 +26,7 @@ func (v State) DisplayState() Display {
 	return d
 }
 func (v State) Visible() bool {
-	return v.Enabled && v.Current != nil && (v.Presentation == "standby" || v.Source != "" || v.Preview)
+	return v.Enabled && v.Current != nil && (v.Presentation == "standby" || v.Source != "" || v.Preview || v.AirHandoff)
 }
 func (v State) ScreenLabel(i int) string {
 	d := v.Screens[i]

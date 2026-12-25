@@ -100,6 +100,32 @@ type openingSink struct {
 
 func (e *openingSink) get(name string) string { return e.values[name] }
 
+func (e *openingSink) set(name, value string) error {
+	e.values[name] = value
+	return nil
+}
+
+func TestPictureReadyRequiresVideoOutputAndStaysReadyUntilStop(t *testing.T) {
+	be := &openingSink{values: map[string]string{"width": "1920", "time-pos": "0"}}
+	p := &Player{backend: be, started: time.Now()}
+	if p.Status().PictureReady {
+		t.Fatal("dimensions alone exposed a blank host")
+	}
+	be.values["vo-configured"] = "yes"
+	if !p.Status().PictureReady {
+		t.Fatal("first picture at time zero still covered")
+	}
+	be.values = map[string]string{}
+	if !p.Status().PictureReady {
+		t.Fatal("temporary reconfiguration covered the last picture")
+	}
+	p.Stop()
+	p.started = time.Now()
+	if p.Status().PictureReady {
+		t.Fatal("new stream inherited the old picture")
+	}
+}
+
 func TestAirPlayLoadingFailureIsNotNormalEnd(t *testing.T) {
 	for _, played := range []bool{false, true} {
 		u, _ := url.Parse("http://localhost:5989/master.m3u8")

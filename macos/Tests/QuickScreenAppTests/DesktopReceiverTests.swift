@@ -163,7 +163,8 @@ import QuickScreenSystem
         display.pictureInPicture = true
         XCTAssertFalse(window.styleMask.contains(.titled))
         let view = DesktopReceiverView(receiver: app)
-        XCTAssertEqual(view.$receiver.preferredDisplayMode.wrappedValue, .window)
+        XCTAssertEqual(view.$receiver.preferredDisplayMode.wrappedValue, .pip)
+        XCTAssertEqual(app.session.service.settings.preferredDisplayMode, .window)
         view.$receiver.preferredDisplayMode.wrappedValue = .window
         XCTAssertFalse(display.pictureInPicture)
         XCTAssertEqual(window.frame, normal)
@@ -265,7 +266,8 @@ import QuickScreenSystem
             window.toggleFullScreen(nil)
             try await Task.sleep(for: .milliseconds(1100))
             XCTAssertTrue(window.styleMask.contains(.fullScreen))
-            XCTAssertEqual(picker.selectedSegment, 0)
+            XCTAssertEqual(picker.selectedSegment, 1)
+            picker.selectedSegment = 0
             XCTAssertTrue(picker.sendAction(picker.action, to: picker.target))
             try await Task.sleep(for: .milliseconds(1100))
             XCTAssertFalse(window.styleMask.contains(.fullScreen))

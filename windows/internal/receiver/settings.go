@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"time"
 	"unicode"
 	"unicode/utf8"
 )
@@ -132,6 +133,7 @@ func defaults() Settings {
 }
 
 type State struct {
+	AirHandoff                       bool `json:"-"`
 	HasRemote, OnDemand              bool
 	RemoteQR, Version, HUD           string
 	Video                            bool
@@ -195,6 +197,8 @@ func (s *Service) snapshot() State {
 	v.Settings = s.cfg
 	v.Version = s.version
 	if s.lan != nil {
+		v.AirHandoff = v.Mode != "window" && v.Presentation == "silent" && v.AirPlay &&
+			v.Source == "" && time.Now().Before(s.lan.airHandoffUntil)
 		if v.Warning == "" {
 			v.Warning = s.lan.airHealth.message
 		}
@@ -230,7 +234,14 @@ func (s *Service) Configure(patch map[string]any) error {
 	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
-	if decoder.Decode(&next) != nil || next.validate() != nil {
+	if decoder.Decode(&next) != nil {
+		return errInvalid
+	}
+	// The shared desktop settings page encodes silent fullscreen this way.
+	if next.Presentation == "fullscreen" && next.DisplayMode == "fullscreen" {
+		next.Presentation = "silent"
+	}
+	if next.validate() != nil {
 		return errInvalid
 	}
 	data, e := json.Marshal(next)
@@ -240,7 +251,10 @@ func (s *Service) Configure(patch map[string]any) error {
 	if e = writeAtomic(filepath.Join(s.dir, "settings.json"), data); e != nil {
 		return e
 	}
-	if _, ok := patch["displayMode"]; ok {
+	// A standby-only web edit repeats the saved default. Only an explicit
+	// mode selection should supersede a choice from the playback menu.
+	_, standbyEdit := patch["presentation"]
+	if _, ok := patch["displayMode"]; ok && (!standbyEdit || next.DisplayMode != s.cfg.DisplayMode) {
 		s.state.Mode = ""
 	}
 	if _, ok := patch["presentation"]; ok {

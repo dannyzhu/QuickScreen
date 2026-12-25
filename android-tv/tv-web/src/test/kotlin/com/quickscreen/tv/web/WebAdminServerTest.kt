@@ -1194,7 +1194,6 @@ class WebAdminServerTest {
             // Bootstrap reflects managed_pairing_required = true, pairing_authorized = false, plus snapshot fields
             coordinator.onExternalQsdStarted("s-boot", "MacBook", "h264", "mirror", 1920, 1080, 60, true)
             coordinator.markFirstFrameRendered(true)
-            coordinator.updateAppForeground(false)
             coordinator.onExternalQsdGraceStarted("s-boot", 12)
 
             val bootUnpaired = json.parseToJsonElement(client.get("$baseUrl/api/v1/bootstrap").bodyAsText()).jsonObject
@@ -1202,7 +1201,7 @@ class WebAdminServerTest {
             assertFalse(bootUnpaired["pairing_authorized"]!!.jsonPrimitive.boolean)
             assertEquals(JsonNull, bootUnpaired["pairing_session"])
             assertTrue(bootUnpaired["has_first_frame"]!!.jsonPrimitive.boolean)
-            assertFalse(bootUnpaired["app_in_foreground"]!!.jsonPrimitive.boolean)
+            assertTrue(bootUnpaired["app_in_foreground"]!!.jsonPrimitive.boolean)
             assertTrue(bootUnpaired["grace_remaining_sec"]!!.jsonPrimitive.int in 1..12)
 
             // 2. Unpaired Browser B is blocked with 403 Forbidden on mutating REST calls
@@ -1219,7 +1218,7 @@ class WebAdminServerTest {
                 assertTrue(initSnap["managed_pairing_required"]!!.jsonPrimitive.boolean)
                 assertFalse(initSnap["pairing_authorized"]!!.jsonPrimitive.boolean)
                 assertTrue(initSnap["has_first_frame"]!!.jsonPrimitive.boolean)
-                assertFalse(initSnap["app_in_foreground"]!!.jsonPrimitive.boolean)
+                assertTrue(initSnap["app_in_foreground"]!!.jsonPrimitive.boolean)
 
                 send(Frame.Text("""{"type":"PREVIEW_BRAND_STYLE","logo_height_dp":120}"""))
                 val rejectedFrame = withTimeout(5_000) { incoming.receive() as Frame.Text }
@@ -1227,6 +1226,13 @@ class WebAdminServerTest {
                 assertEquals("PREVIEW_REJECTED", rejectedJson["type"]!!.jsonPrimitive.content)
                 assertNull(server.liveBrandPreview.value)
             }
+
+            coordinator.updateAppForeground(false)
+            val background = json.parseToJsonElement(client.get("$baseUrl/api/v1/bootstrap").bodyAsText()).jsonObject
+            assertFalse(background["app_in_foreground"]!!.jsonPrimitive.boolean)
+            assertFalse(background["has_first_frame"]!!.jsonPrimitive.boolean)
+            assertEquals("IDLE", background["cast_state"]!!.jsonPrimitive.content)
+            assertEquals(0, background["grace_remaining_sec"]!!.jsonPrimitive.int)
 
             // 3. Browser A creates a pairing request -> pending -> TV approves -> Browser A polls approved token
             val reqRes = client.post("$baseUrl/api/v1/pairing/request") {

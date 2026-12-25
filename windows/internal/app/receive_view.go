@@ -38,7 +38,7 @@ func (a *App) rxSwitch(c *ui.Context) {
 }
 func (a *App) rxDisplay(c *ui.Context, p *Palette, tray bool) {
 	v := a.Receive
-	segmentedBar(c, "rx-mode", []segOption{{"window", "窗口"}, {"fullscreen", "全屏"}, {"pip", "画中画"}}, v.DisplayMode, func(id string) { a.rxConfigure("displayMode", id) })
+	segmentedBar(c, "rx-mode", []segOption{{"window", "窗口"}, {"fullscreen", "全屏"}, {"pip", "画中画"}}, v.Mode, func(id string) { a.rxConfigure("displayMode", id) })
 	ui.Row(c).Wrap().Gap(12).Children(func() {
 		on := v.Presentation == "standby"
 		if ui.Checkbox(c, &on, "显示待机画面").Changed() {
@@ -162,7 +162,7 @@ func (a *App) receiveView(c *ui.Context, p *Palette) {
 					}
 				})
 				a.rxDisplay(c, p, false)
-				ui.Text(c, "投屏结束后直接回到待机画面。关闭待机画面时，接收窗口自动隐藏。").FontSize(fsSmall).TextColor(p.Text2)
+				ui.Text(c, "投屏结束后保留电脑上选择的显示方式。未开启待机画面时，接收窗口自动隐藏。").FontSize(fsSmall).TextColor(p.Text2)
 			})
 			ui.Row(c).Gap(12).Children(func() {
 				if actionButton(c, btnPrimary, nil, "在浏览器中打开设置").Height(34).Clicked() {

@@ -8,6 +8,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import java.util.Locale
 import java.util.concurrent.CopyOnWriteArrayList
@@ -255,19 +258,63 @@ class CastSessionCoordinator(
         }
     }
 
-    fun markFirstFrameRendered(rendered: Boolean = true) = synchronized(lock) {
+    fun markFirstFrameRendered(rendered: Boolean = true, expectedMediaGeneration: Long? = null) = synchronized(lock) {
         val current = _state.value
+        // Live surfaces and URL players can notify us after a replacement or a stop.
+        if (expectedMediaGeneration != null) {
+            if (current.state != CastState.CASTING_AP_VIDEO || current.mediaGeneration != expectedMediaGeneration) return@synchronized
+        } else if (current.state != CastState.CASTING_QSD && current.state != CastState.CASTING_AP_MIRROR) {
+            return@synchronized
+        }
         val effective = rendered && current.isBusy
         if (current.hasFirstFrame != effective) {
             _state.value = current.copy(hasFirstFrame = effective)
         }
     }
 
-    fun updateAppForeground(inForeground: Boolean) = synchronized(lock) {
-        appInForeground = inForeground
-        val current = _state.value
-        if (current.appInForeground != inForeground) {
-            _state.value = current.copy(appInForeground = inForeground)
+    // Only a visible receiver leaving the screen ends a session. An incoming
+    // cast while already in the background must survive until the activity starts.
+    fun updateAppForeground(inForeground: Boolean) {
+        val effects = synchronized(lock) {
+            if (appInForeground == inForeground) return
+            appInForeground = inForeground
+            val current = _state.value
+            if (!inForeground && current.state != CastState.IDLE) {
+                disconnectLocked(current)
+            } else {
+                _state.value = current.copy(appInForeground = inForeground)
+                null
+            }
+        }
+        effects?.let(::runSideEffects)
+    }
+
+    // Activity.startActivity may succeed even when Android blocks background
+    // launches. Only a visible activity acknowledges a new cast.
+    suspend fun observeCastActivation(requestLaunch: () -> Unit, showHint: (Boolean) -> Unit) {
+        state.map { snapshot ->
+            snapshot.sessionId?.takeIf {
+                !snapshot.appInForeground && snapshot.state in setOf(
+                    CastState.CASTING_QSD, CastState.CASTING_AP_MIRROR,
+                    CastState.CASTING_AP_VIDEO, CastState.CASTING_AP_AUDIO,
+                )
+            }
+        }.distinctUntilChanged().collectLatest { id ->
+            if (id == null || state.value.appInForeground || state.value.sessionId != id) return@collectLatest
+            requestLaunch()
+            delay(1_500)
+            if (state.value.appInForeground || state.value.sessionId != id) return@collectLatest
+            showHint(true)
+            try {
+                delay(10_500)
+                val effects = synchronized(lock) {
+                    val current = _state.value
+                    if (current.appInForeground || current.sessionId != id) null else disconnectLocked(current)
+                }
+                effects?.let(::runSideEffects)
+            } finally {
+                showHint(false)
+            }
         }
     }
 
@@ -951,30 +998,30 @@ class CastSessionCoordinator(
     }
 
     fun forceDisconnect(): Boolean {
-        val effects: PendingSideEffects? = synchronized(lock) {
-            val current = _state.value
-            if (current.state == CastState.IDLE) return@synchronized null
-            cancelGraceJobLocked()
-            pendingChallenge = null
-            val actions = buildStopActiveActionsLocked(
-                current = current,
-                reason = "force_disconnect",
-                clearExternalBusyOnExternalStop = true,
-                qsdAction = { id -> engineSink.onSessionEnded(id, "force_disconnect") },
-            )
-            activeSessionToken = null
-            val policyNotification = if (current.isBusy) {
-                rotateDynamicPinForTerminatedSessionLocked(current.sessionId)
-            } else {
-                null
-            }
-            _state.value = idleSnapshotLocked()
-            publishMdnsIfNeeded()
-            PendingSideEffects(actions = actions, policyNotification = policyNotification)
-        }
-        if (effects == null) return false
+        val effects = synchronized(lock) { disconnectLocked(_state.value) } ?: return false
         runSideEffects(effects)
         return true
+    }
+
+    private fun disconnectLocked(current: CastSessionSnapshot): PendingSideEffects? {
+        if (current.state == CastState.IDLE) return null
+        cancelGraceJobLocked()
+        pendingChallenge = null
+        val actions = buildStopActiveActionsLocked(
+            current = current,
+            reason = "force_disconnect",
+            clearExternalBusyOnExternalStop = true,
+            qsdAction = { id -> engineSink.onSessionEnded(id, "force_disconnect") },
+        )
+        activeSessionToken = null
+        val policyNotification = if (current.isBusy) {
+            rotateDynamicPinForTerminatedSessionLocked(current.sessionId)
+        } else {
+            null
+        }
+        _state.value = idleSnapshotLocked()
+        publishMdnsIfNeeded()
+        return PendingSideEffects(actions = actions, policyNotification = policyNotification)
     }
 
     fun onConfigUpdated(newConfig: QuickScreenConfig) {

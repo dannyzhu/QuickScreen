@@ -1,6 +1,7 @@
 package com.quickscreen.tv.ui
 
 import android.view.Surface
+import com.quickscreen.tv.airplay.VideoLoadingScreen
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import androidx.compose.animation.AnimatedVisibility
@@ -52,6 +53,7 @@ fun CastVideoSurfaceScreen(
     isGracePeriod: Boolean,
     graceRemainingSec: Int,
     hasFirstFrame: Boolean,
+    loadingScalePct: Int,
     sessionId: String?,
     onRequestKeyframeRetry: () -> Unit,
     onReturnToStandby: () -> Unit,
@@ -130,28 +132,19 @@ fun CastVideoSurfaceScreen(
             )
         }
 
-        // Waiting for first decoded video frame (distinct from active playback)
-        AnimatedVisibility(
-            visible = !isGracePeriod && !hasFirstFrame,
-            enter = fadeIn(),
-            exit = fadeOut(),
-            modifier = Modifier.align(Alignment.Center),
-        ) {
-            Column(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(20.dp))
-                    .background(Color(0xE00F172A))
-                    .padding(horizontal = 32.dp, vertical = 24.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Text(
-                    text = "已连接，正在等待首帧画面…",
-                    color = Color.White,
-                    fontSize = 20.sp,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                if (showFirstFrameStallActions) {
+        if (!isGracePeriod && !hasFirstFrame) {
+            VideoLoadingScreen(artwork = null, paused = false, scalePct = loadingScalePct)
+            if (showFirstFrameStallActions) {
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = 24.dp)
+                        .clip(RoundedCornerShape(20.dp))
+                        .background(Color(0xE00F172A))
+                        .padding(horizontal = 24.dp, vertical = 16.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
                     Text(
                         text = "等待画面超时，可请求关键帧重试或返回待机",
                         color = Color(0xFFFCD34D),

@@ -22,6 +22,7 @@ public final class MacReceivingSession {
     public private(set) var airReady = false
     private var protocolName = ""
     @ObservationIgnored private var pendingURL: Task<Void, Never>?
+    @ObservationIgnored private var airHandoff: Task<Void, Never>?
     private var pendingSeek: Double?
     private var pendingRate: Float?
     @ObservationIgnored private var hudTicker: Task<Void, Never>?
@@ -256,13 +257,18 @@ public final class MacReceivingSession {
             begin("AirPlay")
             service.setExternal(true)
             if service.settings.showStandby { display.standbyPIN = nil }
-            else { display.hide() }
+            else if airHandoff == nil { display.hideForSourceChange() }
         }
         return true
     }
 
     private func mirror(_ data: Data, _ codec: VideoCodec, _ key: Bool, _ pts: UInt32) {
         guard acceptMirror() else { return }
+        if airHandoff != nil { cancelHandoff() }
+        // Audio can arrive first. Only start the video preview on the first video packet.
+        if frameCount == 0 && (display.window == nil || display.showingStandby) {
+            display.show(player: nil, fullscreen: display.presentation == .fullscreen)
+        }
         streamMetrics.video(data.count, codec: codec, key: key, pts: pts)
         playback.video(data, codec: codec, key: key, config: false, ptsMs: pts)
     }
@@ -301,30 +307,24 @@ public final class MacReceivingSession {
 
     private func beginDirect() {
         let replacingAirPlay = source == "AirPlay" || pendingURL != nil
-        let replacingMedia = !source.isEmpty
         source = "Direct"
-        if replacingMedia {
-            // A sender can wait indefinitely before its first picture. Remove
-            // the previous presentation synchronously, including a paused item.
-            if service.settings.showStandby {
-                display.show(player: nil, fullscreen: display.presentation == .fullscreen)
-            } else { display.hide() }
-        }
         player.stop()
         if replacingAirPlay { air.stop() }
         endAirPlay()
         service.setExternal(false)
         begin("Direct")
+        display.show(player: nil, fullscreen: display.presentation == .fullscreen)
         syncServices()
     }
 
     private func begin(_ name: String) {
+        if name != "AirPlay" || player.isActive { cancelHandoff() }
         playback.stop()
         remote.revoke()
         source = name
         routeDisplay()
         route.casting = true
-        restorePresentation()
+        display.alwaysOnTop = service.settings.alwaysOnTop
         streamMetrics = ReceiverStreamMetrics()
         frameCount = 0
         updateHUD()
@@ -332,7 +332,7 @@ public final class MacReceivingSession {
 
     private func submit(_ image: CVPixelBuffer) {
         guard enabled, !source.isEmpty, !service.sending else { return }
-        if frameCount == 0 || display.window == nil {
+        if display.window == nil || display.showingStandby {
             display.show(player: nil, fullscreen: display.presentation == .fullscreen)
         }
         guard display.display(image) else { streamMetrics.drop(); return }
@@ -340,10 +340,34 @@ public final class MacReceivingSession {
         if frameCount == 1 { updateHUD() }
     }
 
+    private func cancelHandoff() {
+        airHandoff?.cancel()
+        airHandoff = nil
+    }
+
+    // iOS can end mirroring before starting the movie, and vice versa.
+    // Release the media immediately, but keep the native Space or PiP window
+    // during that short gap. Audio-only packets do not extend the deadline.
+    private func prepareHandoff() {
+        cancelHandoff()
+        guard source == "AirPlay", air.isRunning, canReceiveMedia, !service.settings.showStandby,
+              display.presentation != .window, display.window != nil else { return }
+        display.show(player: nil, fullscreen: display.presentation == .fullscreen)
+        airHandoff = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(1200)) } catch { return }
+            guard let self else { return }
+            self.airHandoff = nil
+            if self.source.isEmpty { self.idle() }
+            else if self.source == "AirPlay", !self.player.isActive, self.frameCount == 0,
+                    !self.service.settings.showStandby { self.display.hideForSourceChange() }
+        }
+    }
+
     private func clear() {
+        prepareHandoff()
         remote.revoke()
         source = ""
-        if route.remote != nil { display.hide() }
+        if route.remote != nil { display.hideForSourceChange() }
         route.casting = false
         routeDisplay()
         player.stop()
@@ -353,15 +377,6 @@ public final class MacReceivingSession {
         playback.stop()
         service.setExternal(false)
         syncServices()
-    }
-
-    // An existing native fullscreen Space belongs to the window, not the
-    // content being swapped. A new window still uses the saved mode.
-    private func restorePresentation() {
-        display.alwaysOnTop = service.settings.alwaysOnTop
-        if display.window == nil || display.presentation != .fullscreen {
-            applyPreferredDisplayMode()
-        }
     }
 
     public func applyPreferredDisplayMode() {
@@ -490,20 +505,30 @@ public final class MacReceivingSession {
         if service.connected { service.disconnect() }
         if player.isActive { player.stop() }
         if !source.isEmpty { clear() }
+        cancelHandoff()
         syncServices()
     }
 
     private func idle() {
         guard source.isEmpty else { return }
+        if airHandoff != nil {
+            if airReady, canReceiveMedia, !service.settings.showStandby,
+               display.presentation != .window { return }
+            cancelHandoff()
+        }
         if !paused, let d = service.endpoint, !service.sending,
            service.settings.showStandby {
-            restorePresentation()
+            display.alwaysOnTop = service.settings.alwaysOnTop
             display.standbyManagementURL = service.guideURL
             display.standbyPIN = service.temporaryPin
             display.standbyAirPlay = airReady
             display.standby(name: d.roomName, code: d.quickConnectCode ?? "", host: "\(d.host):\(d.port)",
                             fullscreen: display.presentation == .fullscreen, wallpaper: wallpaper)
-        } else { display.hide() }
+        } else if enabled && !paused && !service.sending {
+            display.hideForSourceChange()
+        } else {
+            display.hide()
+        }
         updateHUD()
     }
 
@@ -532,6 +557,7 @@ public final class MacReceivingSession {
         if let host { try service.start(host: host, port: port) }
         else { try service.startLAN() }
         applySettings()
+        applyPreferredDisplayMode()
         requestedHost = host
         requestedPort = port
         paused = false

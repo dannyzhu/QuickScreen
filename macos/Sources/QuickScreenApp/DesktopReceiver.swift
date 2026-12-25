@@ -48,7 +48,7 @@ final class DesktopReceiver {
     }
 
     var preferredDisplayMode: MacReceiver.DisplayMode {
-        get { session.service.settings.preferredDisplayMode }
+        get { enabled ? session.display.presentation : session.service.settings.preferredDisplayMode }
         set {
             // A double-click or playback menu can override the saved mode for this session.
             if newValue == session.service.settings.preferredDisplayMode {

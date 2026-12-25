@@ -55,6 +55,28 @@ func TestLocalAdminRequiresFreshAuthorizationAndKeepsSecretsWriteOnly(t *testing
 		t.Fatal(n)
 	}
 }
+func TestStandbyEditKeepsLocalMode(t *testing.T) {
+	s := receiver.New(t.TempDir(), "test")
+	defer s.Close()
+	if err := s.Configure(map[string]any{"displayMode": "fullscreen"}); err != nil {
+		t.Fatal(err)
+	}
+	s.SetMode("pip")
+	a, err := s.SettingsURL()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The shared settings page repeats the saved mode for legacy receivers.
+	for _, body := range []string{`{"presentation":"standby","displayMode":"fullscreen"}`, `{"presentation":"fullscreen","displayMode":"fullscreen"}`} {
+		if n, _ := request(t, a, "POST", "/api/v1/config", body, true); n != 200 || s.Status().Mode != "pip" {
+			t.Fatalf("standby edit changed the local selection: status=%d mode=%s", n, s.Status().Mode)
+		}
+	}
+	if s.Status().Presentation != "silent" {
+		t.Fatal("expected silent standby")
+	}
+}
+
 func TestGalleryAcceptsOnlyValidatedMediaAndKeepsOrder(t *testing.T) {
 	s := receiver.New(t.TempDir(), "test")
 	defer s.Close()

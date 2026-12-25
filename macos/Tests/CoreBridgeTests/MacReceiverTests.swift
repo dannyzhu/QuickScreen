@@ -292,6 +292,9 @@ import XCTest
         guard case .welcome = try await sender.connect(device: d, request: req, eventHandler: { _ in }) else {
             return XCTFail("Expected Direct")
         }
+        for _ in 0..<50 where display.window == nil { try await Task.sleep(for: .milliseconds(20)) }
+        let loading = display.window?.contentView?.layer?.sublayers?.first { $0.name == "VideoStartupBackground" }
+        XCTAssertNotNil(loading)
         let data = try QualityBridge.sample()
         var pos = 0
         for i in 0..<6 {
@@ -304,6 +307,7 @@ import XCTest
         }
         for _ in 0..<60 where receiver.frameCount == 0 { try await Task.sleep(for: .milliseconds(20)) }
         XCTAssertGreaterThan(receiver.frameCount, 0)
+        XCTAssertNil(loading?.superlayer)
         XCTAssertNotNil(display.window)
         XCTAssertFalse(receiver.status.contains("private"))
         XCTAssertTrue(display.debugText.isEmpty)

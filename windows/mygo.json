@@ -2,7 +2,7 @@
   "name": "QuickScreen",
   "slug": "quickscreen",
   "identifier": "com.quickscreen.windows",
-  "version": "1.1.95",
+  "version": "1.1.98",
   "copyright": "Copyright 2026 QuickScreen Contributors. See OpenSource.txt",
   "description": "QuickScreen 局域网无线投屏与扩展副屏客户端",
   "out": "build",

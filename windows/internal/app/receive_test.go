@@ -48,4 +48,17 @@ func TestReceiveTabAndTrayShareControls(t *testing.T) {
 	if e := tr.Click("窗口"); e != nil || a.Receive.DisplayMode != "window" {
 		t.Fatal(e, tr.Texts())
 	}
+	// A playback menu override must not leave the saved mode highlighted.
+	s.SetMode("pip")
+	a.Receive = s.Status()
+	tr.Frame()
+	if e := tr.Click("窗口"); e != nil || a.Receive.Mode != "window" {
+		t.Fatal("cannot return to saved window mode from tray", e, a.Receive.Mode)
+	}
+	s.SetMode("pip")
+	a.Receive = s.Status()
+	tt.Frame()
+	if e := tt.Click("窗口"); e != nil || a.Receive.Mode != "window" {
+		t.Fatal("cannot return to saved window mode from receive tab", e, a.Receive.Mode)
+	}
 }

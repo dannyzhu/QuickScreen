@@ -4,6 +4,7 @@ import com.quickscreen.tv.config.QuickScreenConfig
 import com.quickscreen.tv.config.RoomConfig
 import com.quickscreen.tv.config.SecurityConfig
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -699,6 +700,81 @@ class CastSessionCoordinatorTest {
         runCurrent()
         assertEquals(CastState.IDLE, coordinator.state.value.state)
         assertEquals("4004", coordinator.currentRequiredPin())
+    }
+
+    @Test
+    fun allProtocolsWakeOnceAndDisconnectOnExitOrBlockedLaunch() = runTest {
+        val sink = RecordingSink()
+        val c = CastSessionCoordinator(QuickScreenConfig(), this, engineSink = sink)
+        c.updateAppForeground(false)
+        var launches = 0
+        val hints = mutableListOf<Boolean>()
+        backgroundScope.launch { c.observeCastActivation({ launches++ }, { hints += it }) }
+        val sources = listOf<() -> Unit>(
+            { c.onExternalQsdStarted("pc", "Office", "h264", "mirror", 1920, 1080, 60, false) },
+            { c.requestAirPlayMirror("Phone") },
+            { c.requestAirPlayVideo("Phone", "https://example.org/movie.m3u8") },
+            { c.requestDlnaVideo("DLNA", "https://example.org/movie.mp4") },
+        )
+        for ((index, start) in sources.withIndex()) {
+            start()
+            c.updateAppForeground(false) // duplicate event while starting
+            runCurrent()
+            assertEquals(index + 1, launches)
+            assertTrue(c.state.value.isBusy)
+            c.updateAppForeground(true)
+            runCurrent()
+            advanceTimeBy(15_000)
+            assertTrue(c.state.value.isBusy)
+            c.updateAppForeground(false)
+            runCurrent()
+            assertEquals(CastState.IDLE, c.state.value.state)
+            assertEquals(index + 1, launches)
+        }
+        assertTrue(hints.isEmpty())
+        for (event in listOf("ended:pc:", "stop_ap_mirror:", "stop_ap_video:", "stop_dlna_video:")) {
+            assertEquals(1, sink.events.count { it.startsWith(event) })
+        }
+        sources.last()()
+        advanceTimeBy(2_000)
+        assertEquals(listOf(true), hints)
+        sources.first()()
+        advanceTimeBy(10_500)
+        assertEquals("pc", c.state.value.sessionId)
+        advanceTimeBy(2_000)
+        assertEquals(CastState.IDLE, c.state.value.state)
+        assertEquals(false, hints.last())
+    }
+
+    @Test
+    fun lateRendererNotificationsCannotDismissNextLoadingScreen() = runTest {
+        val c = CastSessionCoordinator(QuickScreenConfig(), this)
+        val old = c.requestDlnaVideo("TV", "http://example.com/a") as SessionAdmission.Admitted
+        val next = c.requestDlnaVideo("TV", "http://example.com/b", old.sessionId) as SessionAdmission.Admitted
+        c.markFirstFrameRendered(true, old.mediaGeneration)
+        c.markFirstFrameRendered(true) // prior live decoder
+        assertFalse(c.state.value.hasFirstFrame)
+        c.markFirstFrameRendered(true, next.mediaGeneration)
+        assertTrue(c.state.value.hasFirstFrame)
+        c.markFirstFrameRendered(false)
+        assertTrue(c.state.value.hasFirstFrame)
+        c.updateAppForeground(false)
+        c.markFirstFrameRendered(true, next.mediaGeneration)
+        assertFalse(c.state.value.hasFirstFrame)
+    }
+
+    @Test
+    fun leavingVisibleReceiverEndsDirectAndNeverResumesStaleFrames() = runTest {
+        val sink = RecordingSink()
+        val coordinator = CastSessionCoordinator(QuickScreenConfig(), this, engineSink = sink)
+        assertTrue(coordinator.onExternalQsdStarted("first", "Laptop", "h264", "mirror", 1920, 1080, 60, true))
+        coordinator.markFirstFrameRendered(true)
+        coordinator.updateAppForeground(false)
+        assertEquals(CastState.IDLE, coordinator.state.value.state)
+        assertFalse(coordinator.state.value.hasFirstFrame)
+        assertEquals(1, sink.events.count { it.startsWith("ended:first:") })
+        coordinator.updateAppForeground(true)
+        assertNull(coordinator.state.value.sessionId)
     }
 
     @Test

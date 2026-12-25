@@ -124,7 +124,7 @@ class MainActivity : ComponentActivity() {
             val svc = service
             if (svc != null) {
                 LaunchedEffect(svc) {
-                    if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+                    if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
                         svc.coordinator.updateAppForeground(true)
                     }
                     svc.refreshDisplayResolution()
@@ -493,6 +493,7 @@ class MainActivity : ComponentActivity() {
                                 decoderVideoSize.second.takeIf { it > 0 } ?: streamHeight
                             }
                             CastVideoSurfaceScreen(
+                                loadingScalePct = cfg.display.loadingScalePct,
                                 videoWidth = surfaceVideoWidth,
                                 videoHeight = surfaceVideoHeight,
                                 isGracePeriod = session.state == CastState.RECONNECT_GRACE,
@@ -585,7 +586,7 @@ class MainActivity : ComponentActivity() {
                                         }
                                     },
                                     onFirstFrameRendered = {
-                                        svc.coordinator.markFirstFrameRendered(true)
+                                        svc.coordinator.markFirstFrameRendered(true, boundMediaGen)
                                     },
                                     onPlaybackStateReport = { report ->
                                         if (boundMode == "dlna_video") {
@@ -732,7 +733,6 @@ class MainActivity : ComponentActivity() {
                         onCheckUpdate = { scope.launch { updates.check(true) { osdToast = it } } },
                         onInstallUpdate = { scope.launch { updates.install { osdToast = it } } },
                         overlayPermissionMissing = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
-                            cfg.system.autoStartOnBoot &&
                             !canDrawOverlaysState.value,
                         onOpenOverlayPermissionGuide = {
                             showOverlayPermissionGuideState.value = true
@@ -750,7 +750,7 @@ class MainActivity : ComponentActivity() {
                         },
                         onLater = {
                             showOverlayPermissionGuideState.value = false
-                            osdToast = "未授予悬浮窗权限，Android 10+ 开机可能无法自动拉起大屏"
+                            osdToast = "未授予悬浮窗权限，收到投屏或开机时可能无法自动显示"
                         },
                     )
 
@@ -783,19 +783,24 @@ class MainActivity : ComponentActivity() {
             awaitingOverlayPermissionReturn = false
             showOverlayPermissionGuideState.value = false
             pendingOverlayToastState.value = if (granted) {
-                "悬浮窗权限已开启，开机自动启动将自动拉起大屏"
+                "已开启悬浮窗权限，收到投屏时可自动打开 QuickScreen"
             } else {
-                "仍未授予悬浮窗权限，Android 10+ 开机可能无法自动拉起大屏"
+                "仍未授予悬浮窗权限，收到投屏或开机时可能无法自动显示"
             }
         }
         applyPreferredHdmiDisplayMode()
         ActiveRuntime.service?.refreshDisplayResolution()
-        ActiveRuntime.service?.coordinator?.updateAppForeground(true)
     }
 
-    override fun onPause() {
-        ActiveRuntime.service?.coordinator?.updateAppForeground(false)
-        super.onPause()
+    override fun onStart() {
+        super.onStart()
+        ActiveRuntime.setReceiverVisible(true)
+    }
+
+    override fun onStop() {
+        // A transient system dialog only pauses us. Home / another app actually hides the surface.
+        if (!isChangingConfigurations) ActiveRuntime.setReceiverVisible(false)
+        super.onStop()
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
@@ -812,7 +817,7 @@ class MainActivity : ComponentActivity() {
         // BACK dismisses the auto-start overlay permission modal cleanly
         if (keyCode == KeyEvent.KEYCODE_BACK && showOverlayPermissionGuideState.value) {
             showOverlayPermissionGuideState.value = false
-            pendingOverlayToastState.value = "未授予悬浮窗权限，Android 10+ 开机可能无法自动拉起大屏"
+            pendingOverlayToastState.value = "未授予悬浮窗权限，收到投屏或开机时可能无法自动显示"
             return true
         }
 

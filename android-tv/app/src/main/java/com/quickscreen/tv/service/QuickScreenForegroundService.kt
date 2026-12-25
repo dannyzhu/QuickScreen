@@ -1,6 +1,9 @@
 package com.quickscreen.tv.service
 
+import android.app.PendingIntent
 import android.app.NotificationChannel
+import android.provider.Settings
+import android.widget.Toast
 import android.app.NotificationManager
 import android.app.Service
 import android.content.BroadcastReceiver
@@ -362,6 +365,8 @@ class QuickScreenForegroundService : Service() {
             },
         )
 
+        // A sticky service can be recreated without any activity.
+        coordinator.updateAppForeground(ActiveRuntime.visible)
         uxPlayBridge = UxPlayBridge(
             coordinator = coordinator,
             videoDecoder = videoDecoder,
@@ -676,19 +681,24 @@ class QuickScreenForegroundService : Service() {
 
     private fun observeForegroundActivation() {
         serviceScope.launch {
-            var lastActivatedSessionId: String? = null
-            coordinator.state.collect { snap ->
-                updateDiscoveryWifiLock(snap.appInForeground)
-                val isActiveCast = snap.state == CastState.CASTING_QSD ||
-                    snap.state == CastState.CASTING_AP_MIRROR ||
-                    snap.state == CastState.CASTING_AP_VIDEO
-                if (isActiveCast && !snap.appInForeground && snap.sessionId != lastActivatedSessionId) {
-                    lastActivatedSessionId = snap.sessionId
-                    bringMainActivityToForeground("cast_session_started")
-                } else if (!isActiveCast) {
-                    lastActivatedSessionId = null
-                }
-            }
+            coordinator.state.collect { updateDiscoveryWifiLock(it.appInForeground) }
+        }
+        serviceScope.launch(Dispatchers.Main) {
+            coordinator.observeCastActivation(
+                requestLaunch = { bringMainActivityToForeground("cast_session_started") },
+                showHint = { blocked ->
+                    if (!destroyed) {
+                        val hint = if (!blocked) null else if (Build.VERSION.SDK_INT >= 29 && !Settings.canDrawOverlays(this@QuickScreenForegroundService)) {
+                            "请打开 QuickScreen 接收投屏，在菜单中开启悬浮窗权限以便自动唤起"
+                        } else "请打开 QuickScreen 接收投屏，并检查电视的后台启动限制"
+                        if (hint != null) {
+                            Log.w(TAG, "Cast waiting for foreground activity")
+                            Toast.makeText(this@QuickScreenForegroundService, hint, Toast.LENGTH_LONG).show()
+                        }
+                        startAsForeground(hint)
+                    }
+                },
+            )
         }
         serviceScope.launch {
             var lastPendingId: String? = null
@@ -714,7 +724,7 @@ class QuickScreenForegroundService : Service() {
                 )
             }
             startActivity(intent)
-            Log.i(TAG, "Brought MainActivity to foreground (reason=$reason)")
+            Log.i(TAG, "Requested MainActivity foreground (reason=$reason)")
         }.onFailure { e ->
             Log.w(TAG, "Failed to bring MainActivity to foreground ($reason): ${e.message}")
         }
@@ -1056,7 +1066,7 @@ class QuickScreenForegroundService : Service() {
         runCatching { nsdManager?.unregisterService(listener) }
     }
 
-    private fun startAsForeground() {
+    private fun startAsForeground(hint: String? = null) {
         val channelId = "quickscreen_service"
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val mgr = getSystemService(NotificationManager::class.java)
@@ -1065,8 +1075,12 @@ class QuickScreenForegroundService : Service() {
             )
         }
         val notification = NotificationCompat.Builder(this, channelId)
-            .setContentTitle("QuickScreen 投屏服务运行中")
-            .setContentText("等待 AirPlay 或 QuickScreen 桌面端连接")
+            .setContentTitle(if (hint == null) "QuickScreen 投屏服务运行中" else "打开 QuickScreen 接收投屏")
+            .setContentText(hint ?: "等待 Direct、AirPlay 或 DLNA 连接")
+            .setContentIntent(PendingIntent.getActivity(
+                this, 0, Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            ))
             .setSmallIcon(android.R.drawable.ic_menu_share)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .build()
@@ -1155,6 +1169,15 @@ class QuickScreenForegroundService : Service() {
 }
 
 object ActiveRuntime {
+    // Service and activity lifecycle callbacks run on the main thread.
+    var visible = false
+        private set
+
+    fun setReceiverVisible(value: Boolean) {
+        visible = value
+        service?.coordinator?.updateAppForeground(value)
+    }
+
     @Volatile
     var service: QuickScreenForegroundService? = null
         private set

@@ -106,6 +106,32 @@ func TestReceiverSurfaceConsecutiveDoubleClicks(t *testing.T) {
 	}
 }
 
+func TestReceiverLoadingAcrossProtocols(t *testing.T) {
+	for _, tc := range []struct {
+		source   string
+		onDemand bool
+	}{{"Direct", false}, {"AirPlay", false}, {"AirPlay", true}, {"DLNA", true}} {
+		v := receiver.State{Video: true, Source: tc.source, OnDemand: tc.onDemand}
+		v.Media.Position = 15
+		if !waitingForPicture(v) || showVideoHost(v) {
+			t.Errorf("missing loading overlay for %s (on demand %v)", tc.source, tc.onDemand)
+		}
+		v.RemoteQR = "remote"
+		if waitingForPicture(v) || showVideoHost(v) {
+			t.Error("video covered QR")
+		}
+		v.RemoteQR = ""
+		v.Media.Width = 1280
+		v.Media.PictureReady = true
+		if waitingForPicture(v) || !showVideoHost(v) {
+			t.Error("first picture hidden")
+		}
+	}
+	if waitingForPicture(receiver.State{Source: "AirPlay"}) {
+		t.Error("audio only session waiting for video")
+	}
+}
+
 func TestReceiverAirPlayLoadingBeforeFirstPicture(t *testing.T) {
 	s := receiver.New(t.TempDir(), "test")
 	defer s.Close()
@@ -121,6 +147,7 @@ func TestReceiverAirPlayLoadingBeforeFirstPicture(t *testing.T) {
 		t.Fatalf("no private loading surface with diagnostics: %q", before)
 	}
 	v.Media.Width, v.Media.Height = 1920, 1080
+	v.Media.PictureReady = true
 	tt.Frame()
 	if len(tt.Texts()) != 0 {
 		t.Fatal("native video still covered")
@@ -151,6 +178,7 @@ func TestLoadingSurfaceUsesGrayGradientAndAnimatesOnlyBeforePicture(t *testing.T
 		t.Fatal("missing scaled label")
 	}
 	v.Media.Width = 1920
+	v.Media.PictureReady = true
 	tt.Frame()
 	tt.Advance(time.Second)
 	if len(tt.Texts()) != 0 || tt.FramePending() {
@@ -174,6 +202,7 @@ func TestReceiverFullscreenCursor(t *testing.T) {
 			}
 			if source == "DLNA" {
 				v.Media.Width = 1920
+				v.Media.PictureReady = true
 			}
 			tt := ui.NewTester(o.content(s), 480, 270)
 			check := func(want ui.Cursor) {
@@ -189,6 +218,7 @@ func TestReceiverFullscreenCursor(t *testing.T) {
 			check(ui.CursorDefault)
 			// Receiving the first picture or another state update is not local input.
 			v.Media.Width = 1920
+			v.Media.PictureReady = true
 			tt.Frame()
 			tt.Advance(3999 * time.Millisecond)
 			check(ui.CursorDefault)
@@ -298,5 +328,16 @@ func TestReceiverPower(t *testing.T) {
 	check(false)
 	if len(requests) != 10 {
 		t.Fatalf("redundant or missing power transitions: %v", requests)
+	}
+}
+
+func TestAirPlayHandoffShowsLoadingWithoutOldVideo(t *testing.T) {
+	v := receiver.State{AirHandoff: true, Mode: "fullscreen", Enabled: true, Current: &receiver.Screen{}}
+	if !v.Visible() || !waitingForPicture(v) || showVideoHost(v) {
+		t.Fatal("handoff should show the empty loading surface")
+	}
+	v.AirHandoff = false
+	if v.Visible() || waitingForPicture(v) {
+		t.Fatal("disconnected silent receiver did not hide")
 	}
 }

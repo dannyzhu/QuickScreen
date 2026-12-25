@@ -22,6 +22,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -654,7 +657,7 @@ fun AirPlayVideoPlayerScreen(
     var retriedWithStrictAvc by remember(mediaUrl) { mutableStateOf(false) }
     val initialMime = remember(mediaUrl) { inferInitialStreamMimeType(mediaUrl) }
     val preview = remember(activeSessionId, mediaUrl, activeMode) {
-        if (activeMode == "airplay_video") StartupPreview() else null
+        StartupPreview()
     }
     var currentMimeType by remember(mediaUrl) { mutableStateOf(initialMime) }
     var triedMimeTypes by remember(mediaUrl) { mutableStateOf<Set<String?>>(setOf(initialMime)) }
@@ -804,6 +807,16 @@ fun AirPlayVideoPlayerScreen(
         player.prepare()
     }
 
+    // Compose may suspend disposal while the activity is stopped. Silence
+    // the old stream immediately even when no further UI frame is scheduled.
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    DisposableEffect(lifecycle, player) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP) player.stop()
+        }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer) }
+    }
     val playback = remember(player) { PlaybackMenu().apply { speed = player.playbackParameters.speed } }
     var displayedHeight by remember(player) { mutableIntStateOf(player.videoSize.height) }
     var variants by remember(player) { mutableStateOf(emptyList<VideoVariant>()) }
@@ -916,7 +929,7 @@ fun AirPlayVideoPlayerScreen(
         }
         val listener = object : Player.Listener {
             override fun onMediaMetadataChanged(mediaMetadata: MediaMetadata) {
-                preview?.offer(mediaMetadata.artworkData)
+                preview.offer(mediaMetadata.artworkData)
             }
 
             override fun onPlaybackParametersChanged(parameters: androidx.media3.common.PlaybackParameters) {
@@ -959,7 +972,7 @@ fun AirPlayVideoPlayerScreen(
             }
 
             override fun onRenderedFirstFrame() {
-                if (preview?.waiting == true) {
+                if (preview.waiting) {
                     val hadArtwork = preview.artwork != null
                     preview.rendered()
                     Log.i("AirPlayVideoPlayer", "Startup firstFrameMs=${SystemClock.elapsedRealtime() - playbackStartedMs} " +
@@ -1168,7 +1181,7 @@ fun AirPlayVideoPlayerScreen(
             }
         }
         player.addListener(listener)
-        preview?.offer(player.mediaMetadata.artworkData)
+        preview.offer(player.mediaMetadata.artworkData)
         updateMenus(player.currentTracks)
         lastSpeed = player.playbackParameters.speed
         emitPlaybackReport(player)
@@ -1422,9 +1435,9 @@ fun AirPlayVideoPlayerScreen(
         )
 
         val errorMessage = playbackErrorText
-        val showPreview = preview?.waiting == true && errorMessage == null
+        val showPreview = preview.waiting && errorMessage == null
         if (showPreview) {
-            VideoLoadingScreen(preview?.artwork, paused = !playWhenReadyState, scalePct = loadingScalePct)
+            VideoLoadingScreen(preview.artwork, paused = !playWhenReadyState, scalePct = loadingScalePct)
         }
         if (errorMessage != null) {
             Box(

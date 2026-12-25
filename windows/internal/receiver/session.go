@@ -14,13 +14,14 @@ import (
 
 type playback struct {
 	controls
-	output    *player.Player
-	air       *airplay.Receiver
-	airHealth airRecovery
-	renderer  *dlna.Renderer
-	active    *liveSession
-	url       bool
-	start     time.Time
+	output          *player.Player
+	air             *airplay.Receiver
+	airHealth       airRecovery
+	renderer        *dlna.Renderer
+	active          *liveSession
+	url             bool
+	start           time.Time
+	airHandoffUntil time.Time
 }
 type liveSession struct {
 	id      string
@@ -42,6 +43,7 @@ func (s *Service) clear() {
 	if l == nil {
 		return
 	}
+	l.airHandoffUntil = time.Time{}
 	l.retire()
 	l.closeRemote()
 	s.state.RemoteQR = ""
@@ -51,9 +53,7 @@ func (s *Service) clear() {
 		l.output.Stop()
 	}
 	if s.state.Source != "" {
-		if s.state.Mode != "fullscreen" {
-			s.state.Mode = ""
-		}
+		// The display mode belongs to the receiving computer, across senders.
 		s.state.Preview = false
 		if s.cfg.DynamicPin {
 			l.pin = s.cfg.newPIN()
@@ -327,6 +327,7 @@ func (s *Service) take(l *listener, source string) error {
 		}
 		s.clear()
 	}
+	l.airHandoffUntil = time.Time{}
 	l.start = time.Now()
 	s.state.Source = source
 	s.state.Warning = ""
@@ -354,6 +355,17 @@ func (s *Service) awaitMirrorDecoder(l *listener, a *airplay.Receiver, room <-ch
 		s.state.Warning = "AirPlay 镜像解码超时，请重新连接。"
 		s.end()
 	}
+}
+
+// iOS can stop one stream just before sending the next. Drop the media
+// immediately, keeping only the empty fullscreen or PiP window through this gap.
+func (s *Service) airStreamEnded() {
+	hold := s.state.Video && s.cfg.Presentation == "silent" && s.snapshot().Mode != "window"
+	s.clear()
+	if hold {
+		s.lan.airHandoffUntil = time.Now().Add(1200 * time.Millisecond)
+	}
+	s.updateLAN()
 }
 
 func (s *Service) airEvent(l *listener, e airplay.Event) <-chan struct{} {
@@ -418,8 +430,7 @@ func (s *Service) airEvent(l *listener, e airplay.Event) <-chan struct{} {
 			p.Rate(e.Value)
 		}
 	case "end":
-		s.clear()
-		s.updateLAN()
+		s.airStreamEnded()
 	}
 	return nil
 }

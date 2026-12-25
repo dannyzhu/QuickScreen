@@ -153,8 +153,8 @@ struct DesktopReceiverView: View {
                 .disabled(session.service.configurationInvalid)
             }
             Text(config.showStandby
-                 ? "投屏结束后回到待机画面。已进入全屏时，开始和结束投屏都会保持全屏。"
-                 : "空闲时隐藏接收窗口，收到投屏后按下方选择的方式显示。")
+                 ? "投屏结束后回到待机画面，保留电脑上选择的显示方式。"
+                 : "空闲时隐藏接收窗口，再次投屏时沿用电脑上选择的显示方式。")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             adaptiveRow {
                 Text("显示方式")

@@ -130,10 +130,17 @@ final class ReceiverWindowTests: XCTestCase {
         XCTAssertNil(preview.superlayer)
         XCTAssertNil(preview.contents)
         output.show(player: nil, fullscreen: false)
-        XCTAssertFalse(output.window?.contentView?.layer?.sublayers?.contains { $0.name == "VideoStartupBackground" } == true)
-        XCTAssertFalse(output.window?.contentView?.subviews.contains {
-            ($0 as? NSTextField)?.stringValue.contains("正在加载") == true && !$0.isHidden
-        } == true)
+        let live = try XCTUnwrap(output.window?.contentView)
+        let overlay = try XCTUnwrap(live.layer?.sublayers?.first { $0.name == "VideoStartupBackground" })
+        let wheel = try XCTUnwrap(overlay.sublayers?.first { $0.name == "LoadingSpinner" })
+        XCTAssertNotNil(wheel.animation(forKey: "spin"))
+        XCTAssertTrue(labels(live).contains("正在加载视频…"))
+        var pixel: CVPixelBuffer?
+        XCTAssertEqual(CVPixelBufferCreate(nil, 640, 360, kCVPixelFormatType_32BGRA,
+            [kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary, &pixel), kCVReturnSuccess)
+        XCTAssertTrue(output.display(try XCTUnwrap(pixel)))
+        XCTAssertNil(overlay.superlayer)
+        XCTAssertNil(wheel.animation(forKey: "spin"))
     }
 
     func testStreamingWindowNeverExposesStandbyPictureDuringLoading() async throws {
@@ -1106,6 +1113,22 @@ extension ReceiverWindowTests {
         if window.isVisible { window.sendEvent(event) } else { view.mouseDown(with:event) }
     }
 
+    func testReceiverFullscreenAcrossVideoStopAndRestartWithoutStandby() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let display = ReceiverWindow(present: false)
+        let session = MacReceivingSession(directory: root, display: display)
+        try session.start(host: "127.0.0.1", port: 0)
+        defer { session.stop() }
+        session.service.onStart?()
+        try clickSurface(try XCTUnwrap(display.window), count: 2)
+        XCTAssertEqual(display.presentation, .fullscreen)
+        session.service.onClear?()
+        XCTAssertNil(display.window)
+        session.service.onStart?()
+        XCTAssertEqual(display.presentation, .fullscreen, "reconnected after sender closed video")
+    }
+
     func testDoubleClickFullscreenSurvivesContentChangesUntilWindowCloses() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -1347,7 +1370,7 @@ extension ReceiverWindowTests {
         XCTAssertEqual(try debugItem().state, .on)
     }
 
-    func testLiveDisplayPreferencesAndBothWaysToEndCastRestoreConfiguredStandby() async throws {
+    func testLiveDisplayPreferencesAndBothWaysToEndCastKeepPiP() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at:root, withIntermediateDirectories:true)
         defer { try? FileManager.default.removeItem(at:root) }
@@ -1378,6 +1401,7 @@ extension ReceiverWindowTests {
         for local in [false,true] {
             session.service.onStart?()
             session.playback.onFrame?(frame)
+            if local { XCTAssertTrue(try checked("画中画"), "Reconnecting must retain PiP") }
             let video = try XCTUnwrap(surface.contentView)
             config.preferredDisplayMode = .pip
             config.alwaysOnTop = true
@@ -1393,9 +1417,12 @@ extension ReceiverWindowTests {
             XCTAssertTrue(surface.contentView === video)
             display.pictureInPicture = true
             display.alwaysOnTop = false
+            let miniFrame = surface.frame
             if local { surface.performClose(nil) } else { session.service.onClear?() }
             XCTAssertTrue(surface === display.window)
-            XCTAssertTrue(try checked("窗口"))
+            XCTAssertTrue(try checked("画中画"))
+            XCTAssertFalse(surface.styleMask.contains(.titled))
+            XCTAssertEqual(surface.frame, miniFrame)
             XCTAssertEqual(surface.level,.floating)
             XCTAssertEqual(display.currentWallpaper,file)
             XCTAssertTrue(display.debugText.contains("等待投屏"))
