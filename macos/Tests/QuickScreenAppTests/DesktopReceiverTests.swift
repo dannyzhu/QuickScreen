@@ -15,6 +15,28 @@ import QuickScreenSystem
         XCTAssertEqual(app.hasScreenRecordingPermission, current)
     }
 
+    func testPhysicalResolutionAnd4KCompatibilityOptionInMenuAndMainWindow() async throws {
+        let app = AppContainer()
+        var device = DiscoveredDevice(id:"mini", roomName:"Screen", host:"localhost", displayPixels:"5120x2880@60",
+            maxResolution:"5120x2880@60", codecCapabilities:"h265:8192x4320@60,h264:3840x2160@60")
+        for (hint, badge) in [("5120x2880@60","5K"), ("6016x3384@60","6K")] {
+            device.displayPixels = hint
+            let target = try XCTUnwrap(device.displayHint)
+            XCTAssertEqual(device.screenSpec.tierBadge, badge)
+            for compact in [true,false] {
+                let controls = DesktopFitControls(controller:app.castController, device:device, target:target,compact:compact)
+                let native = try XCTUnwrap(controls.resolutions.first)
+                await controls.select(native)
+                XCTAssertEqual(controls.activeFit?.width, target.width)
+                XCTAssertTrue(controls.resolutions.contains { $0.title.contains(badge + " HiDPI") })
+                let uhd = try XCTUnwrap(controls.resolutions.first { $0.shortEdge == 2160 })
+                await controls.select(uhd)
+                XCTAssertEqual(controls.activeFit?.width, 3840)
+                XCTAssertEqual(controls.selection, uhd.id)
+            }
+        }
+    }
+
     func testMatchedResolutionMenuIncludesBothHiDPIModesAndNative() async throws {
         let app = AppContainer()
         let device = DiscoveredDevice(id: "mini", roomName: "Screen", host: "localhost", displayPixels: "5120x2880@60")

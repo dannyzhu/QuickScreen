@@ -3,7 +3,7 @@ import CoreBridge
 import CoreGraphics
 import CoreVideo
 import QuickScreenKit
-import QuickScreenSystem
+@testable import QuickScreenSystem
 import XCTest
 
 /// Exercises the real virtual display, codec, encrypted Direct and receiver without reading a desktop.
@@ -51,22 +51,40 @@ private final class PatternSource: ScreenCapturing, @unchecked Sendable {
         let target = try XCTUnwrap(DisplayTarget(hint: "5120x2880@60"))
         let first = try XCTUnwrap(target.fit(scalePercent: 200))
         let handle = try manager.createDisplay(forDeviceID: "retina-test", name: "HiDPI Test", preset: first.preset)
-        for (scale, width, height, density) in [(200, 1920, 1080, 2), (150, 2560, 1440, 2),
-                                                (100, 3840, 2160, 1), (200, 1920, 1080, 2)] {
+        for (scale, width, height, density) in [(200, 2560, 1440, 2), (150, 3413, 1920, 2),
+                                                (100, 5120, 2880, 1), (200, 2560, 1440, 2)] {
             let fit = try XCTUnwrap(target.fit(scalePercent: scale))
             if manager.activeDisplay?.preset != fit.preset { try manager.updatePreset(fit.preset) }
             let actual = try XCTUnwrap(CGDisplayCopyDisplayMode(handle.displayID))
             XCTAssertEqual([actual.width, actual.height], [width, height])
             XCTAssertEqual([actual.pixelWidth, actual.pixelHeight], [width * density, height * density])
-            XCTAssertEqual([fit.width, fit.height], [3840, 2160])
+            XCTAssertEqual([fit.width, fit.height], [5120, 2880])
         }
     }
 
     func testTwoPhysicalOutputsRoundTripSyntheticImages() async throws {
         try prepareWindowServer()
+        try await roundTrip()
+    }
+
+    func testNativePixelsOverDirect() async throws {
+        try prepareWindowServer()
+        for (w,h) in [(5120,2880),(6016,3384),(5120,1440),(2880,5120),(7680,4320),(8192,4320)] {
+            try await roundTrip(target: DisplayTarget(id:"monitor", width:w, height:h,
+                logicalWidth:w/2, logicalHeight:h/2, hz:60))
+        }
+    }
+
+    private func roundTrip(target: DisplayTarget? = nil) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let receiver = MacReceivingSession(directory:root, display:ReceiverWindow(present:false))
         defer { receiver.stop(); try? FileManager.default.removeItem(at: root) }
+        if let target {
+            let first = try XCTUnwrap(receiver.monitors.first)
+            receiver.readMonitors = {
+                [ReceiverMonitor(number: first.number, name: "Test", frame: first.frame, target: target)]
+            }
+        }
         var prefs = receiver.service.settings
         prefs.allowDisplaySelection = true
         prefs.airPlay = false
@@ -80,6 +98,10 @@ private final class PatternSource: ScreenCapturing, @unchecked Sendable {
         await sender.connect(to:try XCTUnwrap(receiver.service.endpoint))
         defer { manager.destroyDisplay() }
         let current = try XCTUnwrap(sender.remoteDisplay?.current, sender.lastError ?? "")
+        if let target {
+            XCTAssertEqual(current, target)
+            XCTAssertEqual(receiver.service.endpoint?.maxResolution, "\(target.width)x\(target.height)@60")
+        }
         func check(_ output: DisplayTarget) async throws {
             let fit = try XCTUnwrap(output.fit())
             let expected = CGSize(width:fit.width,height:fit.height)

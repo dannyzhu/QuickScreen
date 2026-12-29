@@ -162,6 +162,9 @@ data class QuickScreenUiState(
             val h = minOf(displayWidth, displayHeight).takeIf { it > 0 } ?: 1080
             val hz = displayRefreshHz.takeIf { it > 0 } ?: 60
             return when {
+                w >= 7680 && h >= 4320 -> "8K ${w}×${h}@${hz}Hz"
+                w >= 6016 && h >= 3384 -> "6K ${w}×${h}@${hz}Hz"
+                w >= 5120 && h >= 2880 -> "5K ${w}×${h}@${hz}Hz"
                 w >= 3840 && h >= 2160 -> "4K ${w}×${h}@${hz}Hz"
                 w >= 2560 && h >= 1440 -> "2K ${w}×${h}@${hz}Hz"
                 w >= 1920 && h >= 1080 -> "1080p ${w}×${h}@${hz}Hz"

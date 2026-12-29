@@ -108,6 +108,7 @@ fn parse_mirror_aspect(raw: &str) -> Result<MirrorAspectMode, Error> {
 
 fn parse_resolution_preset(raw: &str) -> Result<MirrorResolutionPreset, Error> {
     match raw.trim().to_ascii_lowercase().as_str() {
+        "native" => Ok(MirrorResolutionPreset::Native),
         "1080p" => Ok(MirrorResolutionPreset::Hd1080p),
         "4k" => Ok(MirrorResolutionPreset::Uhd4k),
         other => Err(Error::other(format!("unknown resolution preset: {other}"))),

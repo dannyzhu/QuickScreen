@@ -135,8 +135,11 @@ struct ReceiverStreamMetrics {
     private var jitter: Double?
     private var lastDecode: Double?
     private var averageDecode: Double?
+    private var stages: (queue: Double, processing: Double, main: Double)?
     private(set) var hardware: Bool?
+    private(set) var hardwareRequestFailed = false
     private var keys = 0, dropped = 0, frames = 0, videoBytes = 0, audioBytes = 0
+    var decodeFailures = 0, displayRefusals = 0
     private var audioRate = 0
     private var since = ProcessInfo.processInfo.systemUptime
     private var previousNacks: UInt64 = 0
@@ -175,10 +178,20 @@ struct ReceiverStreamMetrics {
         dropped += 1
     }
 
-    mutating func decoded(_ pts: UInt32, time: UInt64, hardware: Bool?) {
+    mutating func decoded(_ pts: UInt32, time: DirectPlayback.DecodeTiming, hardware: Bool?) {
         self.hardware = hardware
-        guard let start = pending.removeValue(forKey: pts), start <= time else { return }
-        let delay = Double(time - start) / 1e6
+        hardwareRequestFailed = time.hardwareRequestFailed
+        let now = DispatchTime.now().uptimeNanoseconds
+        guard let start = pending.removeValue(forKey: pts), start <= time.startedNS,
+              time.startedNS <= time.finishedNS, time.finishedNS <= now else { return }
+        func smooth(_ previous: Double?, _ ns: UInt64) -> Double {
+            let ms = Double(ns) / 1e6
+            return (previous ?? ms) * 0.9 + ms * 0.1
+        }
+        stages = (smooth(stages?.queue, time.startedNS - start),
+                  smooth(stages?.processing, time.finishedNS - time.startedNS),
+                  smooth(stages?.main, now - time.finishedNS))
+        let delay = Double(time.finishedNS - start) / 1e6
         lastDecode = delay
         averageDecode = (averageDecode ?? delay) * 0.9 + delay * 0.1
     }
@@ -213,7 +226,7 @@ struct ReceiverStreamMetrics {
     }
 
     @MainActor mutating func lines(direct: MacReceiver?, picture: CGSize?, output: Int,
-                                   playback: DirectPlayback.Stats? = nil) -> [String] {
+                                   playback: DirectPlayback.Stats? = nil, catchup: Int = 0) -> [String] {
         let active = direct.map { $0.settings.debug && $0.connected && !$0.sending && !$0.reconnecting } ?? false
         let link = active ? direct?.linkStats() : nil
         let now = ProcessInfo.processInfo.systemUptime
@@ -226,7 +239,7 @@ struct ReceiverStreamMetrics {
         // The helper's IPC carries decoded PCM only, never wire byte counts.
         let mirror = codec == nil ? "AirPlay 音频" : "AirPlay 屏幕镜像 · 视频 TCP"
         let header = direct == nil ? mirror + (audioRate > 0 ? " · 音频 RTP/UDP" : "") : "QuickScreen Direct · \(mode)"
-        let encoding = ["hardware":"硬编", "software":"软编"][link?.encoder ?? ""] ?? "编码未知"
+        let encoding = ["hardware":"硬编", "software":"软编"][link?.encoder ?? ""] ?? "硬软编未知"
         let format = (codec ?? direct?.codec).map { $0 == .h265 ? "H.265" : "H.264" } ?? "—"
         let w = picture.map { Int($0.width) } ?? direct?.width ?? 0
         let h = picture.map { Int($0.height) } ?? direct?.height ?? 0
@@ -242,7 +255,9 @@ struct ReceiverStreamMetrics {
         let rtt = link?.rtt_ms
         let variation = link?.rtt_jitter_ms ?? jitter
         let jitterName = link?.rtt_jitter_ms != nil ? "抖动" : "帧抖动"
-        let grade = quality(rtt: rtt, jitter: variation)
+        let avcFallback = direct == nil && codec == .h264 && (max(w, h) > 3840 || min(w, h) > 2160)
+            && (hardware == false || (hardware == nil && hardwareRequestFailed))
+        let grade = avcFallback ? "硬解受限，建议 4K 或 Direct 5K" : quality(rtt: rtt, jitter: variation)
         let stats = link.map { "NACK \($0.nack_sent_packets) (+\(nackRate)/s) | PLI \($0.force_idr_count) | 接收 \($0.rx_packets) 包 | " } ?? ""
         var values = [
             header,
@@ -252,6 +267,10 @@ struct ReceiverStreamMetrics {
             "质量 \(grade) | RTT \(ms(rtt)) | \(jitterName) \(ms(variation)) | 解码延迟 \(ms(averageDecode)) (最近 \(ms(lastDecode)))",
             stats + "关键帧 \(keys) | 已渲染帧 \(output)"
         ]
+        if direct == nil, let stages {
+            values[5] += " | 排队 \(ms(stages.queue)) · 处理 \(ms(stages.processing)) · 主线程 \(ms(stages.main))"
+            values[2] += " | 追赶 \(catchup) · 解码失败 \(decodeFailures) · 显示拒帧 \(displayRefusals)"
+        }
         if direct?.audioEnabled == true, let playback {
             if directAudio.kbps != nil { values[3] += " | 音视频合计 " + throughput }
             values += directAudio.lines(link: link, playback: playback, showEndpoints: active)

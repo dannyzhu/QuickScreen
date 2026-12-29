@@ -16,7 +16,10 @@ import (
 )
 
 type Settings struct {
+	AirPlayResolution     string `json:"airPlayResolution"`
+	AirPlayFPS            string `json:"airPlayFPS"`
 	LoadingScalePct       int    `json:"loadingScalePct"`
+	SubtitleBottomDp      int    `json:"subtitleBottomDp"`
 	SubtitleSize          int    `json:"subtitleSize"`
 	SubtitleEffect        string `json:"subtitleEffect"`
 	SubtitleFont          string `json:"subtitleFont"`
@@ -77,11 +80,13 @@ type Settings struct {
 }
 
 func defaults() Settings {
-	return Settings{LoadingScalePct: 50, SubtitleSize: 100, SubtitleFont: "auto", SubtitleEffect: "default", DisplayMode: "window",
+	return Settings{LoadingScalePct: 50, SubtitleBottomDp: 3, SubtitleSize: 100, SubtitleFont: "auto", SubtitleEffect: "default", DisplayMode: "window",
 		Name:                  "QuickScreen Windows",
 		Presentation:          "silent",
 		Diagnostics:           false,
 		AirPlay:               true,
+		AirPlayResolution:     "auto",
+		AirPlayFPS:            "auto",
 		DLNA:                  true,
 		DynamicPin:            false,
 		Debug:                 false,
@@ -287,7 +292,7 @@ func (s *Service) Configure(patch map[string]any) error {
 		if l.output != nil {
 			l.output.Volume(next.Volume, next.Muted)
 			l.output.Aspect(next.Aspect)
-			l.output.SubtitleStyle(next.SubtitleFont, next.SubtitleSize, next.SubtitleEffect)
+			l.output.SubtitleStyle(next.SubtitleFont, next.SubtitleSize, next.SubtitleEffect, next.SubtitleBottomDp)
 		}
 	}
 	s.invalid = false
@@ -339,7 +344,10 @@ func (c Settings) name() string {
 	return strings.TrimSpace(c.Name)
 }
 func (c Settings) validate() error {
-	if !one(c.SubtitleFont, "auto", "sans", "serif", "mono") || !one(c.SubtitleEffect, "default", "outline", "none", "shadow", "background") || c.SubtitleSize < 50 || c.SubtitleSize > 200 {
+	if !one(c.AirPlayResolution, "auto", "1080p", "2k", "4k", "5k") || !one(c.AirPlayFPS, "auto", "30", "60") {
+		return errInvalid
+	}
+	if !one(c.SubtitleFont, "auto", "sans", "serif", "mono") || !one(c.SubtitleEffect, "default", "outline", "none", "shadow", "background") || c.SubtitleSize < 50 || c.SubtitleSize > 200 || c.SubtitleBottomDp < 0 || c.SubtitleBottomDp > 100 {
 		return errInvalid
 	}
 	if strings.TrimSpace(c.Name) == "" || !validName(c.Name) || !validName(c.CustomBroadcastName) || !one(c.DisplayMode, "window", "pip", "fullscreen") || !one(c.Presentation, "silent", "standby") || !one(c.Template, "classic", "meeting", "minimal") || !one(c.WallpaperMotion, "none", "pan", "breathe", "both") || !one(c.CardTheme, "auto", "light", "dark") || !one(c.InfoAlign, "center", "left") || !one(c.Aspect, "fit", "fill", "stretch") || !one(c.FitMode, "cover", "contain") || !one(c.Policy, "last", "lock") || c.ControlPort == c.WebPort {

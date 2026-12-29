@@ -118,7 +118,7 @@ func (s *Service) start(host string, hwnd uintptr) error {
 			}
 			l.output.Volume(c.Volume, c.Muted)
 			l.output.Aspect(c.Aspect)
-			l.output.SubtitleStyle(c.SubtitleFont, c.SubtitleSize, c.SubtitleEffect)
+			l.output.SubtitleStyle(c.SubtitleFont, c.SubtitleSize, c.SubtitleEffect, c.SubtitleBottomDp)
 		}
 		s.lan = l
 		go s.readEvents(l)
@@ -165,10 +165,32 @@ func (v State) pixels() string {
 	return ""
 }
 func (v State) maxRes() string {
-	if m := v.Current; m != nil && (max(m.Width, m.Height) > 1920 || min(m.Width, m.Height) > 1080) {
-		return "3840x2160@60"
+	if m := v.Current; m != nil && m.Width > 0 && m.Height > 0 {
+		w, h := fitPixels(m, 8192, 4320)
+		fps := m.Hz
+		if fps <= 0 || fps > 60 {
+			fps = 60
+		}
+		return fmt.Sprintf("%dx%d@%d", max(w, h), min(w, h), fps)
 	}
 	return "1920x1080@60"
+}
+func (v State) codecCaps() string {
+	// The user may select a larger display after the initial handshake.
+	// Keep individual monitor identifiers out of discovery metadata.
+	long, short := 1920, 1080
+	for i := range v.Screens {
+		m := &v.Screens[i]
+		if !v.AllowDisplaySelection && (v.Current == nil || m.ID != v.Current.ID) {
+			continue
+		}
+		if min(m.Width, m.Height) < 240 || max(m.Width, m.Height) > 32768 {
+			continue
+		}
+		w, h := fitPixels(m, 8192, 4320)
+		long, short = max(long, w, h), max(short, min(w, h))
+	}
+	return fmt.Sprintf("h265:%dx%d@60,h264:%dx%d@60", long, short, min(3840, long), min(2160, short))
 }
 func bit(b bool) string {
 	if b {
@@ -206,7 +228,7 @@ func (s *Service) updateLAN() {
 	if l.iface.Flags&net.FlagLoopback != 0 {
 		return
 	}
-	txt := []string{"v=1", "platform=windows", "org=QuickScreen", "codecs=h265,h264", "id=" + l.id, "room=" + v.name(), "web_port=" + strconv.Itoa(l.web), "display_px=" + v.pixels(), "ver=" + s.version, "busy=" + bit(v.Busy), "pin=" + bit(v.RequiresPin), "preempt=" + v.Policy, "max_res=" + v.maxRes()}
+	txt := []string{"v=1", "platform=windows", "org=QuickScreen", "codecs=h265,h264", "id=" + l.id, "room=" + v.name(), "web_port=" + strconv.Itoa(l.web), "display_px=" + v.pixels(), "ver=" + s.version, "busy=" + bit(v.Busy), "pin=" + bit(v.RequiresPin), "preempt=" + v.Policy, "max_res=" + v.maxRes(), "codec_caps=" + v.codecCaps()}
 	if slices.Equal(l.txt, txt) {
 		return
 	}
@@ -247,7 +269,7 @@ func (s *Service) publicRequest(w http.ResponseWriter, r *http.Request) {
 		} else if v.Busy {
 			state = "BUSY"
 		}
-		jsonReply(w, map[string]any{"device_id": v.DeviceID, "room_name": v.name(), "lan_ip": v.Host, "control_port": v.ControlPort, "web_port": v.WebPort, "app_version": s.version, "cast_state": state, "max_res": v.maxRes(), "supported_codecs": []string{"h264", "h265"}, "diagnostics_supported": true, "diagnostics_v1": v.Diagnostics && !v.Busy && v.Current != nil, "diagnostics_pin_required": v.RequiresPin, "platform": "windows", "display_px": v.pixels()})
+		jsonReply(w, map[string]any{"device_id": v.DeviceID, "room_name": v.name(), "lan_ip": v.Host, "control_port": v.ControlPort, "web_port": v.WebPort, "app_version": s.version, "cast_state": state, "max_res": v.maxRes(), "codec_caps": v.codecCaps(), "supported_codecs": []string{"h264", "h265"}, "diagnostics_supported": true, "diagnostics_v1": v.Diagnostics && !v.Busy && v.Current != nil, "diagnostics_pin_required": v.RequiresPin, "platform": "windows", "display_px": v.pixels()})
 	default:
 		w.WriteHeader(404)
 	}

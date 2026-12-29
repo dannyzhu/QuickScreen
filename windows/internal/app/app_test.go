@@ -326,17 +326,21 @@ func saveSnap(t *testing.T, tt *ui.Tester, name string) {
 }
 
 func TestSoftwareResolutionControlWhileStreaming(t *testing.T) {
-	const label = "4K 软编时自动调整分辨率"
-	for _, mode := range []string{"extend", "mirror", "app_window"} {
+	const label = "软编时自动调整分辨率"
+	for _, mode := range []string{"extend", "mirror", "app_window", "native"} {
 		t.Run(mode, func(t *testing.T) {
 			snap := sampleSnapshot()
 			snap.SelectedMode = mode
 			snap.SelectedPreset = "4k60"
 			snap.MirrorResolutionPreset = "4k"
 			snap.WindowResolutionPreset = "4k"
+			if mode == "native" {
+				snap.SelectedMode = "mirror"
+				snap.MirrorResolutionPreset = "native"
+			}
 			snap.VddStatus = VddStatus{Kind: "vmware_tools"}
 			snap.SessionState = SessionState{Kind: "streaming", Session: &ActiveCastSession{
-				Device: snap.Devices[0], Codec: "h264", Mode: mode, Width: 3840, Height: 2160, FPS: 30,
+				Device: snap.Devices[0], Codec: "h264", Mode: snap.SelectedMode, Width: 3840, Height: 2160, FPS: 30,
 			}}
 			be := &fakeBackend{snap: snap}
 			a := New(snap, be, &fakeHost{})

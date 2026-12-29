@@ -168,3 +168,35 @@ func TestAirPlayLoadingFailureIsNotNormalEnd(t *testing.T) {
 		}
 	}
 }
+
+type captionSink struct {
+	overlaySink
+	values map[string]string
+}
+
+func (c *captionSink) get(key string) string       { return c.values[key] }
+func (c *captionSink) set(key, value string) error { c.values[key] = value; return nil }
+
+func TestSubtitlePositionUsesOutputSizeAndDPI(t *testing.T) {
+	out := &captionSink{values: map[string]string{"osd-height": "1200", "display-hidpi-scale": "2", "sid": "1"}}
+	p := &Player{backend: out, started: time.Now(), relay: &Relay{}}
+	if err := p.SubtitleStyle("sans", 125, "outline", 3); err != nil {
+		t.Fatal(err)
+	}
+	if out.get("sub-margin-y") != "0" || number(out.get("sub-pos")) != 99.5 {
+		t.Fatal(out.values)
+	}
+	out.values["osd-height"] = "600"
+	p.Status()
+	if number(out.get("sub-pos")) != 99 {
+		t.Fatal(out.values)
+	}
+	out.values["display-hidpi-scale"] = "1.5"
+	p.Status()
+	if number(out.get("sub-pos")) != 99.25 {
+		t.Fatal(out.values)
+	}
+	if err := p.SubtitleStyle("sans", 125, "outline", 0); err != nil || number(out.get("sub-pos")) != 100 {
+		t.Fatal(err, out.values)
+	}
+}

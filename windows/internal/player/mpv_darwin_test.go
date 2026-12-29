@@ -106,7 +106,7 @@ func TestPlayerHLSSyntheticPlaybackAndControls(t *testing.T) {
 	for i := 0; i < 120; i++ {
 		s := p.Status()
 		if s.PictureReady && s.Width == 640 && s.Position > 0 && len(s.Qualities) == 2 && s.Qualities[0] == 360 {
-			for _, err := range []error{p.Pause(true), p.Rate(1.5), p.Subtitle(0), p.SubtitleStyle("sans", 125, "shadow"), p.Aspect("fit"), p.OSD("调试"), p.OSD(""), p.Seek(2), p.Pause(false)} {
+			for _, err := range []error{p.Pause(true), p.Rate(1.5), p.Subtitle(0), p.SubtitleStyle("sans", 125, "shadow", 3), p.Aspect("fit"), p.OSD("调试"), p.OSD(""), p.Seek(2), p.Pause(false)} {
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -239,6 +239,12 @@ func TestMirrorCodecChangeAndStillPicture(t *testing.T) {
 		if codec == "hevc" {
 			enc, aud, width = "x265", []byte{0, 0, 0, 1, 70, 1}, 640
 			size = "640x360"
+		}
+		if os.Getenv("QS_TEST_4K") == "1" {
+			size, width = "3840x2160", 3840
+			if codec == "hevc" {
+				size, width = "5120x2880", 5120
+			}
 		}
 		video, err := exec.Command("ffmpeg", "-loglevel", "error", "-f", "lavfi", "-i", "testsrc2=size="+size+":rate=30", "-frames:v", "2", "-an", "-c:v", "lib"+enc, "-preset", "ultrafast", "-tune", "zerolatency", "-"+enc+"-params", "aud=1:keyint=70", "-f", codec, "-").Output()
 		if err != nil {

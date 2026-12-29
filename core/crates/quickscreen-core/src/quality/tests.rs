@@ -165,3 +165,54 @@ async fn authenticated_network_and_decoder_feedback() {
     s.shutdown().await;
     w.abort();
 }
+
+#[tokio::test]
+async fn discovery_probe_requires_a_live_answer_from_the_selected_host() {
+    let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let destination = target.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        let mut packet = [0u8; 512];
+        let (n, peer) = target.recv_from(&mut packet).await.unwrap();
+        assert_eq!(
+            &packet[12..n],
+            b"\x08_airplay\x04_tcp\x05local\0\0\x0c\0\x01"
+        );
+        let mut answer = packet[..n].to_vec();
+        answer[2] = 0x84;
+        answer[7] = 1;
+        answer.extend_from_slice(b"\xc0\x0c\0\x0c\0\x01\0\0\0\x78\0\x05\x02TV\xc0\x0c");
+        target.send_to(&answer, peer).await.unwrap();
+        let (_, peer) = target.recv_from(&mut packet).await.unwrap();
+        target.send_to(&answer, peer).await.unwrap();
+    });
+    let local = destination.ip();
+    assert!(discovery::responds(local, destination, local)
+        .await
+        .unwrap());
+    assert!(
+        !discovery::responds(local, destination, "127.0.0.2".parse().unwrap())
+            .await
+            .unwrap()
+    );
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn quick_detection_only_queries_capable_receivers() {
+    for (capability, expected) in [("", None), (",\"discovery_probe\":true", Some(false))] {
+        let web = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = web.local_addr().unwrap();
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let response = format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{{\"diagnostics_supported\":true{capability}}}");
+        tokio::spawn(async move {
+            let (mut client, _) = web.accept().await.unwrap();
+            client.read(&mut [0; 512]).await.unwrap();
+            client.write_all(response.as_bytes()).await.unwrap();
+        });
+        let status = supported(addr, Some(udp.local_addr().unwrap()))
+            .await
+            .unwrap();
+        assert_eq!(status, (true, expected));
+        assert_eq!(udp.try_recv_from(&mut [0; 512]).is_ok(), expected.is_some());
+    }
+}

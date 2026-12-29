@@ -8,10 +8,14 @@ class TvServicePublisherTest {
     @Test fun refreshUsesOnlyCurrentInterfaceAndDoesNotMistakeLoopbackForAnExternalClient() {
         val ip = "192.0.2.1"
         val peer = "192.0.2.2"
-        assertEquals(true, needsDiscoveryAnnouncement(ip, ip, listOf(ip)))
-        assertEquals(false, needsDiscoveryAnnouncement(ip, ip, listOf(ip, peer)))
-        assertEquals(false, needsDiscoveryAnnouncement(ip, peer, emptyList()))
-        assertEquals(false, needsDiscoveryAnnouncement(ip, "", emptyList()))
+        assertEquals(null, externalRecordAge(ip, ip, ip, 0))
+        assertEquals(null, externalRecordAge(ip, ip, "127.0.0.1", 0))
+        assertEquals(null, externalRecordAge(ip, ip, null, 0))
+        assertEquals(15_000L, externalRecordAge(ip, ip, peer, 15_000))
+        assertEquals(null, externalRecordAge(ip, ip, peer, 15_001))
+        assertEquals(null, externalRecordAge(ip, ip, peer, -1))
+        assertEquals(null, externalRecordAge(ip, peer, peer, 0))
+        assertEquals(null, externalRecordAge(ip, "", peer, 0))
     }
 
     @Test fun preservesAdvertisedIdentityPortAndBinaryTxtAcrossAllThreeServices() {

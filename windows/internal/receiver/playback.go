@@ -170,6 +170,9 @@ func (s *Service) Tick() State {
 		if l.output != nil && s.state.Source != "" {
 			v := l.output.Status()
 			s.state.Media = v
+			if !l.url && s.state.Source == "AirPlay" && v.PictureReady {
+				l.mirrorReady = true
+			}
 			if l.url && v.Ended {
 				if s.state.Source == "AirPlay" && !v.StartFailed {
 					s.airStreamEnded()
@@ -216,6 +219,21 @@ func (s *Service) updateHUD(l *listener) {
 	}
 	l.lastHUD = time.Now()
 	s.state.HUD = l.hud.Text(v.Media, v.Source, v.Host, display, l.rx.Stats())
+	if v.Source == "AirPlay" && !l.url && v.Video && l.mirrorMode != "" {
+		var w, h, f int
+		if n, _ := fmt.Sscan(l.mirrorMode, &w, &h, &f); n == 3 {
+			s.state.HUD += fmt.Sprintf("\n镜像协商  声明 %d×%d @%d fps", w, h, f)
+			if l.mirrorRetry.fallback != "" {
+				s.state.HUD += " · 兼容回退"
+			}
+			if v.Media.Width > 0 && v.Media.Height > 0 {
+				s.state.HUD += fmt.Sprintf(" | 实收 %d×%d", v.Media.Width, v.Media.Height)
+				if v.Media.SoftwareDecode && (max(v.Media.Width, v.Media.Height) > 3840 || min(v.Media.Width, v.Media.Height) > 2160) {
+					s.state.HUD += " · 建议 4K 或 Direct 5K"
+				}
+			}
+		}
+	}
 	if l.output != nil {
 		if v.Video {
 			l.output.OSD(s.state.HUD)

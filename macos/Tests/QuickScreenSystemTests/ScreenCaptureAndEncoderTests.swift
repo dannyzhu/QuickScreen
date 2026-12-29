@@ -308,6 +308,9 @@ final class ScreenCaptureAndEncoderTests: XCTestCase {
     }
 
     func testVideoToolboxRecommendedBitrateTiersFor4K2KAnd1080p() {
+        XCTAssertEqual(VideoToolboxEncoder.recommendedBitrateKbps(width: 5120, height: 2880, fps: 60, codec: .h265), 48_000)
+        XCTAssertEqual(VideoToolboxEncoder.recommendedBitrateKbps(width: 3384, height: 6016, fps: 60, codec: .h265), 60_000)
+        XCTAssertTrue(StreamQualityTier.high.detailDescription(maxWidth: 5120, maxHeight: 2880).contains("5K 约 48 Mbps"))
         XCTAssertEqual(VideoToolboxEncoder.recommendedBitrateKbps(width: 3840, height: 2160, fps: 60, codec: .h265), 36_000)
         XCTAssertEqual(VideoToolboxEncoder.recommendedBitrateKbps(width: 3840, height: 2160, fps: 60, codec: .h264), 42_000)
 

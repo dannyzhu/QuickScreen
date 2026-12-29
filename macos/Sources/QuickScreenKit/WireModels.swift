@@ -99,6 +99,9 @@ public struct DeviceResolutionSpec: Sendable, Equatable, Hashable {
     }
 
     public var tierBadge: String {
+        if width >= 7680 && height >= 4320 { return "8K" }
+        if width >= 6016 && height >= 3384 { return "6K" }
+        if width >= 5120 && height >= 2880 { return "5K" }
         if width >= 3840 && height >= 2160 {
             return "4K"
         }
@@ -130,6 +133,7 @@ public struct DeviceResolutionSpec: Sendable, Equatable, Hashable {
 public enum MirrorResolutionPreset: String, Sendable, Equatable, Codable, CaseIterable, Identifiable {
     case hd1080p = "1080p"
     case uhd4K = "4k"
+    case native
 
     public var id: String { rawValue }
 
@@ -137,6 +141,7 @@ public enum MirrorResolutionPreset: String, Sendable, Equatable, Codable, CaseIt
         switch self {
         case .hd1080p: return "1080p 流畅"
         case .uhd4K: return "4K 超清"
+        case .native: return "原生匹配"
         }
     }
 
@@ -144,6 +149,7 @@ public enum MirrorResolutionPreset: String, Sendable, Equatable, Codable, CaseIt
         switch self {
         case .hd1080p: return 1920
         case .uhd4K: return 3840
+        case .native: return DisplayTarget.pixelLimit.width
         }
     }
 
@@ -151,16 +157,18 @@ public enum MirrorResolutionPreset: String, Sendable, Equatable, Codable, CaseIt
         switch self {
         case .hd1080p: return 1080
         case .uhd4K: return 2160
+        case .native: return DisplayTarget.pixelLimit.height
         }
     }
 
     public func isSupported(by spec: DeviceResolutionSpec) -> Bool {
-        maxWidth <= spec.width && maxHeight <= spec.height
+        if self == .native { return spec.width > 1920 || spec.height > 1080 }
+        return maxWidth <= spec.width && maxHeight <= spec.height
     }
 
     public static func supportedPresets(for device: DiscoveredDevice?) -> [MirrorResolutionPreset] {
         guard let device else { return allCases }
-        let supported = allCases.filter { $0.isSupported(by: device.resolutionSpec) }
+        let supported = allCases.filter { $0.isSupported(by: device.screenSpec) }
         return supported.isEmpty ? [.hd1080p] : supported
     }
 
@@ -192,6 +200,13 @@ public enum StreamQualityTier: String, Sendable, Equatable, Codable, CaseIterabl
     public func detailDescription(maxWidth: Int, maxHeight: Int) -> String {
         let w = max(maxWidth, maxHeight)
         let h = min(maxWidth, maxHeight)
+        if self != .smooth, w > 3840 || h > 2160 {
+            let tier = DeviceResolutionSpec(width: w, height: h).tierBadge
+            let mbps = Self.recommendedBitrateKbps(width: w, height: h, qualityTier: self) / 1000
+            let label = self == .high ? "均衡高画质" : "原画高码率"
+            let size = w <= 8192 && h > 0 && w * 9 == h * 16 ? tier : "\(maxWidth)×\(maxHeight)"
+            return "\(label)（\(size) 约 \(mbps) Mbps）"
+        }
         switch self {
         case .smooth:
             return "省流低延迟（适合信号一般的多人无线网络）"
@@ -236,9 +251,15 @@ public enum StreamQualityTier: String, Sendable, Equatable, Codable, CaseIterabl
         codec: VideoCodec = .h265,
         qualityTier: StreamQualityTier = .high
     ) -> Int {
-        let pixels = max(0, width) * max(0, height)
+        let pixels = min(8192, max(0, width)) * min(8192, max(0, height))
         let base: Int
-        if pixels >= 3840 * 2000 {
+        if pixels >= 7680 * 4320 {
+            base = (codec == .h265) ? 72_000 : 84_000
+        } else if pixels >= 6016 * 3384 {
+            base = (codec == .h265) ? 60_000 : 70_000
+        } else if pixels >= 5120 * 2880 {
+            base = (codec == .h265) ? 48_000 : 56_000
+        } else if pixels >= 3840 * 2000 {
             base = (codec == .h265) ? 36_000 : 42_000
         } else if pixels >= 2560 * 1400 {
             base = (codec == .h265) ? 24_000 : 28_000
@@ -497,6 +518,10 @@ public struct DiscoveredDevice: Sendable, Equatable, Identifiable, Hashable, Cod
     public var supportedCodecs: [VideoCodec]
     public var displayPixels: String?
     public var displayHint: DisplayTarget? { displayPixels.flatMap(DisplayTarget.init(hint:)) }
+    public var screenSpec: DeviceResolutionSpec {
+        guard let fit = displayHint?.fit(cap: resolutionSpec) else { return resolutionSpec }
+        return .init(width: fit.width, height: fit.height, refreshRateHz: fit.hz)
+    }
     public var maxResolution: String
     public var codecCapabilities: String
     public var requiresPin: Bool

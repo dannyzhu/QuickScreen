@@ -282,3 +282,33 @@ export function formatCastStatusLabel(snap = {}) {
   }
   return `${caster} · ${snap.active_mode || snap.cast_state}${fgSuffix}`;
 }
+
+// A local announcement is not evidence that a remote client can resolve the TV.
+export function discoveryView(s, mode) {
+  const age = value => value == null ? '暂无记录' : value === 0 ? '刚刚' : value + ' 秒前';
+  const system = s.backend === 'system';
+  const pending = s.applied !== mode;
+  const warning = s.fallback || s.reception === 'silent' || s.local === 'missing' || s.lock_held === false;
+  const address = system ? '系统管理' : ({ dual: 'IPv4 + IPv6', ipv4: 'IPv4' }[s.addresses] || '等待广播');
+  const registered = (s.registered || []).map(v => ({ DIRECT: 'Direct', AIRPLAY: 'AirPlay', RAOP: 'RAOP' }[v])).filter(Boolean);
+  const lastRepair = { rejoin: '重新加入组播', rebuild: '重建广播', missing: '重新注册', switch: '切换广播方式' }[s.last_repair];
+  return {
+    warning, address: address + (s.fallback ? ' · 自动降级' : ''),
+    backend: system ? 'Android 系统' : s.backend === 'local' ? '应用内广播' : '初始化中',
+    local: s.busy ? '暂停检测' : ({ ok: '通过', missing: '部分异常', partial: '未完整解析' }[s.local] || '待检测'),
+    send: system ? '系统管理' : age(s.last_send_seconds),
+    reception: system ? '系统管理' : ({ recent: '已收到', silent: '连续未响应', probing: '探测中' }[s.reception] || '尚未观察到')
+      + (s.last_peer_seconds != null ? ' · 上次 ' + age(s.last_peer_seconds) : ''),
+    services: registered.join(' · ') || '等待注册',
+    lock: s.lock_held == null ? '不适用' : s.lock_held ? '已持有' : '未持有',
+    repairs: (s.repairs || 0) + ' 次' + (lastRepair ? ' · ' + lastRepair : ''),
+    probes: (s.probes || 0) + ' 次',
+    hint: pending && s.busy ? '设置已保存，投屏或配对结束、电视空闲后生效。'
+      : system && mode !== 'auto' ? '当前由 Android 系统管理广播，暂时无法限制 IPv6。'
+      : pending ? '正在应用发现策略…'
+      : s.busy ? '投屏或配对期间暂停主动检测和自动修复。'
+      : warning && mode === 'ipv4_only' ? '已使用 IPv4。若仍无法连接，请检查路由器的组播转发和设备隔离设置。'
+      : warning ? '发现链路可能异常。若能看到电视却无法连接，可试用「仅 IPv4」并重新选择电视。'
+      : '本机自检和外部组播分别统计。没有其他设备发出广播时，外部记录可能为空。',
+  };
+}

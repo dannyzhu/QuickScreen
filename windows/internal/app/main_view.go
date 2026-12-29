@@ -566,7 +566,7 @@ func (a *App) castModeCard(c *ui.Context, p *Palette) {
 			switch a.Snap.SelectedMode {
 			case "mirror":
 				a.mirrorModeControls(c, p)
-				is4K = a.Snap.MirrorResolutionPreset == "4k"
+				is4K = a.Snap.MirrorResolutionPreset == "4k" || a.Snap.MirrorResolutionPreset == "native"
 			case "app_window":
 				a.appWindowModeControls(c, p)
 				is4K = a.Snap.WindowResolutionPreset == "4k"
@@ -719,7 +719,7 @@ func (a *App) extendModeControls(c *ui.Context, p *Palette) {
 
 func (a *App) softwareResolutionControl(c *ui.Context, p *Palette) {
 	c.Key("chk-auto-reduce-resolution")
-	if ui.Checkbox(c, &a.autoReduceCheckbox, "4K 软编时自动调整分辨率").Changed() {
+	if ui.Checkbox(c, &a.autoReduceCheckbox, "软编时自动调整分辨率").Changed() {
 		a.Snap.AutoReduceResolution = a.autoReduceCheckbox
 		if a.Be != nil {
 			a.Be.SetAutoReduceResolution(a.autoReduceCheckbox)

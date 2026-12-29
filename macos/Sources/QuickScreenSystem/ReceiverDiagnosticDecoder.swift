@@ -23,7 +23,8 @@ public final class ReceiverDiagnosticDecoder {
         guard self.receiver !== receiver else { return }
         stop()
         self.receiver = receiver
-        playback.onDecoded = { [weak self] pts, end, hardware in
+        playback.onDecoded = { [weak self] pts, timing, hardware in
+            let end = timing.finishedNS
             guard let self, let id = self.runID,
                   let start = self.submitted.removeValue(forKey: pts), end >= start else { return }
             self.decoded += 1

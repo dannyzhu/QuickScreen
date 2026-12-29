@@ -278,7 +278,7 @@ extension MacReceiver {
         }
       };
       const displayFields = ['presentation', 'displayMode', 'alwaysOnTop', 'allowDisplaySelection', 'outputScreen'];
-      const fields = ['name', 'policy', 'airPlay', 'dlna', ...displayFields, 'aspect', 'loadingScalePct', 'volume', 'muted',
+      const fields = ['name', 'policy', 'airPlay', 'airPlayResolution', 'airPlayFPS', 'dlna', ...displayFields, 'aspect', 'loadingScalePct', 'volume', 'muted',
         ...templateKeys, 'diagnostics', 'dynamicPin', 'debug', 'keepScreenOn', 'controlPort', 'webPort', 'oledPixelShift', 'customBroadcastName', 'showWifiHint', 'wifiSsid'];
       let saving = false, statusPending = false, message = '', debugState = 'idle';
       const debugMessages = {

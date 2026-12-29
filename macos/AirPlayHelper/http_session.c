@@ -14,6 +14,7 @@ static char controllerID[1025]; // Same header bound as UxPlay.
 static char playbackID[sizeof controllerID];
 static bool ownsPlayback;
 void qs_controller_changed(bool connected);
+void qs_apply_mirror_mode(void *ctx);
 
 static bool sameSession(void) {
     return requestSession && ((controllerID[0] && !strcmp(requestSession, controllerID)) ||
@@ -34,6 +35,8 @@ void qs_watch_controller(bool localPlaylist) {
 }
 
 static void trackRequest(void *client, http_request_t *request, http_response_t **response) {
+    const char *url = http_request_get_url(request);
+    if (url && !strncmp(url, "/info", 5)) qs_apply_mirror_mode(upstream.opaque);
     requestSession = http_request_get_header(request, "X-Apple-Session-ID");
     upstream.conn_request(client, request, response);
     if (httpd_get_connection_by_type(server, CONNECTION_TYPE_EVENT, 1) == client) {

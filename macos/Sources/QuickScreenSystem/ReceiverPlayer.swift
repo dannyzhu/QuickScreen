@@ -16,6 +16,7 @@ public final class ReceiverPlayer {
     private static let scaleKey = "receiver.subtitle.scale"
     private static let backgroundKey = "receiver.subtitle.background"
     private static let fontKey = "receiver.subtitle.font"
+    private static let bottomKey = "receiver.subtitle.bottomDp"
     private static let effectKey = "receiver.subtitle.effect"
 
     public enum SubtitleFont: String, CaseIterable, Sendable {
@@ -57,6 +58,15 @@ public final class ReceiverPlayer {
             applySubtitleStyle()
         }
     }
+    weak var captionOverlay: ReceiverCaptions?
+    public var subtitleBottomDp = 3 {
+        didSet {
+            guard (0...100).contains(subtitleBottomDp) else { subtitleBottomDp = oldValue; return }
+            preferences?.set(subtitleBottomDp, forKey: Self.bottomKey)
+            captionOverlay?.redraw()
+        }
+    }
+
     public static let subtitleScales = [0.75, 1, 1.25, 1.5]
     public var subtitleScale: Double = 1 {
         didSet {
@@ -78,6 +88,9 @@ public final class ReceiverPlayer {
     public init(allowLoopback: Bool = false, preferences: UserDefaults? = nil) {
         self.allowLoopback = allowLoopback
         self.preferences = preferences ?? (allowLoopback ? nil : UserDefaults.standard)
+        if let dp = self.preferences?.object(forKey: Self.bottomKey) as? Int, (0...100).contains(dp) {
+            subtitleBottomDp = dp
+        }
         if let scale = self.preferences?.double(forKey: Self.scaleKey), Self.subtitleScales.contains(scale) {
             subtitleScale = scale
         }
@@ -331,6 +344,7 @@ public final class ReceiverPlayer {
         observe(item)
         loadOptions(item)
         item.textStyleRules = subtitleRules
+        captionOverlay?.attach(item)
         player.replaceCurrentItem(with: item)
         return item
     }
@@ -354,6 +368,7 @@ public final class ReceiverPlayer {
         selectedHeight = nil
         selectedSubtitle = nil
         player.pause()
+        captionOverlay?.attach(nil)
         player.replaceCurrentItem(with: nil)
         speed = 1
         onEnd?()
@@ -418,7 +433,9 @@ public final class ReceiverPlayer {
     private var subtitles: AVMediaSelectionGroup?
     private var resolutions: [Int: CGSize] = [:]
     private var options: Task<Void, Never>?
-    public private(set) var selectedSubtitle: Int?
+    public private(set) var selectedSubtitle: Int? {
+        didSet { if selectedSubtitle != oldValue { captionOverlay?.clear() } }
+    }
     public private(set) var selectedHeight: Int?
     public var heights: [Int] { resolutions.keys.sorted(by: >) }
     public var subtitleNames: [String] { subtitles?.options.map(\.displayName) ?? [] }
@@ -457,6 +474,7 @@ public final class ReceiverPlayer {
 
     private func applySubtitleStyle() {
         player.currentItem?.textStyleRules = subtitleRules
+        captionOverlay?.redraw()
         changed()
     }
 

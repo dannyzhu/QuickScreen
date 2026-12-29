@@ -149,6 +149,7 @@ final class ReceiverSystemMetrics {
         let w = mode?.pixelWidth ?? Int(active.width), h = mode?.pixelHeight ?? Int(active.height)
         let tier: String = switch (max(w, h), min(w, h)) {
         case (7680..., 4320...): "8K "
+        case (6016..., 3384...): "6K "
         case (5120..., 2880...): "5K "
         case (3840..., 2160...): "4K "
         case (2560..., 1440...): "2K "

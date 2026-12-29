@@ -183,7 +183,13 @@ impl DeviceResolutionSpec {
     }
 
     pub fn tier_badge(&self) -> String {
-        if self.width >= 3840 && self.height >= 2160 {
+        if self.width >= 7680 && self.height >= 4320 {
+            "8K".to_string()
+        } else if self.width >= 6016 && self.height >= 3384 {
+            "6K".to_string()
+        } else if self.width >= 5120 && self.height >= 2880 {
+            "5K".to_string()
+        } else if self.width >= 3840 && self.height >= 2160 {
             "4K".to_string()
         } else if self.width >= 2560 && self.height >= 1440 {
             "2K".to_string()
@@ -237,6 +243,8 @@ impl Serialize for DeviceResolutionSpec {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum MirrorResolutionPreset {
+    #[serde(rename = "native")]
+    Native,
     #[serde(rename = "1080p")]
     Hd1080p,
     #[serde(rename = "4k")]
@@ -258,6 +266,7 @@ impl MirrorResolutionPreset {
     pub fn id(self) -> &'static str {
         match self {
             Self::Hd1080p => "1080p",
+            Self::Native => "native",
             Self::Uhd4k => "4k",
         }
     }
@@ -265,6 +274,7 @@ impl MirrorResolutionPreset {
     pub fn display_title(self) -> &'static str {
         match self {
             Self::Hd1080p => "1080p 流畅",
+            Self::Native => "原生匹配",
             Self::Uhd4k => "4K 超清",
         }
     }
@@ -272,6 +282,7 @@ impl MirrorResolutionPreset {
     pub fn max_width(self) -> u32 {
         match self {
             Self::Hd1080p => 1920,
+            Self::Native => 8192,
             Self::Uhd4k => 3840,
         }
     }
@@ -279,6 +290,7 @@ impl MirrorResolutionPreset {
     pub fn max_height(self) -> u32 {
         match self {
             Self::Hd1080p => 1080,
+            Self::Native => 4320,
             Self::Uhd4k => 2160,
         }
     }
@@ -292,10 +304,13 @@ impl MirrorResolutionPreset {
             return Self::ALL.to_vec();
         };
         let spec = dev.resolution_spec();
-        let supported: Vec<Self> = Self::ALL
+        let mut supported: Vec<Self> = Self::ALL
             .into_iter()
             .filter(|p| p.is_supported(spec))
             .collect();
+        if dev.matched_display(Default::default(), None).is_some() {
+            supported.push(Self::Native);
+        }
         if supported.is_empty() {
             vec![Self::Hd1080p]
         } else {
@@ -304,6 +319,10 @@ impl MirrorResolutionPreset {
     }
 
     pub fn clamped(self, device: Option<&DiscoveredDevice>) -> Self {
+        // Before connecting there is no active session to clamp against.
+        if self == Self::Native && device.is_none() {
+            return self;
+        }
         let supported = Self::supported_presets(device);
         if supported.contains(&self) {
             self
@@ -1043,7 +1062,14 @@ impl Serialize for DiscoveredDevice {
             app_version: &self.app_version,
             estimated_latency_ms: self.estimated_latency_ms,
             quick_connect_code: self.quick_connect_code(),
-            resolution_spec: self.resolution_spec(),
+            resolution_spec: self
+                .matched_display(Default::default(), None)
+                .map(|p| DeviceResolutionSpec::new(
+                    p.pixel_width(),
+                    p.pixel_height(),
+                    p.refresh_rate_hz(),
+                ))
+                .unwrap_or_else(|| self.resolution_spec()),
         };
         dto.serialize(serializer)
     }

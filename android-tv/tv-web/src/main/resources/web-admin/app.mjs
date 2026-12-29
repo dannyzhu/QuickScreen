@@ -10,6 +10,7 @@ import {
   createTrailingThrottle,
   formatApkUploadFeedback,
   formatBytes,
+  discoveryView,
   formatCastStatusLabel,
   formatPairingRemaining,
   formatVerificationCode,
@@ -779,6 +780,17 @@ function applyConfigToUi(cfg, { preserveFocused = false } = {}) {
   $('open-admin-notice').classList.toggle('hidden', adminPasswordSet);
 
   // System
+  $('airplay-mirror-card').hidden = !cfg.system.airplay_resolution;
+  for (const key of ['airplay_resolution', 'airplay_fps']) $(key).value = cfg.system[key] || 'auto';
+  const mode = cfg.system.discovery_mode;
+  $('discovery-card').hidden = !mode;
+  setSegmentActive('discovery-mode', 'mode', mode);
+  $('discovery-help').textContent = ({
+    auto: '默认广播 IPv4 和可用的 IPv6。Wi-Fi 上曾收到外部组播、随后持续失联时，暂时退回 IPv4。',
+    prefer_ipv4: '先广播 IPv4，外部组播持续稳定 20 秒后再加入 IPv6。',
+    ipv4_only: '仅在 QuickScreen 的发现广播中使用 IPv4，不修改电视系统网络设置。',
+  })[mode] || '';
+  refreshDiscovery();
   setCheckboxIfNotFocused('toggle-autostart', cfg.system.auto_start_on_boot, preserveFocused);
   setCheckboxIfNotFocused('toggle-keep-screen', cfg.system.keep_screen_on, preserveFocused);
   setCheckboxIfNotFocused('toggle-oled-shift', cfg.system.oled_pixel_shift, preserveFocused);
@@ -791,6 +803,37 @@ function setSegmentActive(containerId, attr, value) {
     btn.classList.toggle('active', active);
     btn.setAttribute('aria-checked', String(active));
   });
+}
+
+let discoveryTimer;
+let discoveryRequest;
+async function refreshDiscovery() {
+  clearTimeout(discoveryTimer);
+  discoveryRequest?.abort();
+  if ($('tab-system').hidden || $('discovery-card').hidden || document.hidden ||
+      !$('auth-gate').classList.contains('hidden') || !currentConfig) return;
+  const request = discoveryRequest = new AbortController();
+  const timer = setTimeout(() => request.abort(), 4000);
+  try {
+    const data = await apiJson('/api/v1/discovery', { signal: request.signal });
+    if (request !== discoveryRequest) return;
+    const view = discoveryView(data, currentConfig.system.discovery_mode);
+    for (const [key, value] of Object.entries(view)) {
+      if (key !== 'warning') $('discovery-' + key).textContent = value;
+    }
+    $('discovery-grid').hidden = false;
+    $('discovery-card').classList.toggle('warning', view.warning);
+  } catch {
+    if (request !== discoveryRequest) return;
+    $('discovery-grid').hidden = true;
+    $('discovery-hint').textContent = '暂时无法读取电视状态，将自动重试。';
+  } finally {
+    clearTimeout(timer);
+    if (request === discoveryRequest) {
+      discoveryRequest = null;
+      discoveryTimer = setTimeout(refreshDiscovery, 5000);
+    }
+  }
 }
 
 function activateTab(tabName, { focusButton = false } = {}) {
@@ -810,6 +853,7 @@ function activateTab(tabName, { focusButton = false } = {}) {
     p.classList.toggle('active', isActive);
     p.hidden = !isActive;
   });
+  refreshDiscovery();
 }
 
 function renderWallpapers(items) {
@@ -920,6 +964,23 @@ async function compressImageForTv(file, maxW = maxWallpaperWidth, maxH = maxWall
 }
 
 function bindEvents() {
+  document.addEventListener('visibilitychange', refreshDiscovery);
+  $('discovery-refresh').addEventListener('click', refreshDiscovery);
+  for (const key of ['airplay_resolution', 'airplay_fps']) {
+    const field = $(key);
+    field.addEventListener('change', async () => {
+      field.disabled = true;
+      try { await patchConfig({ system: { [key]: field.value } }); }
+      finally { field.value = currentConfig.system[key]; field.disabled = false; }
+    });
+  }
+  const modes = document.querySelectorAll('#discovery-mode button');
+  modes.forEach(btn => btn.addEventListener('click', async () => {
+    if (currentConfig.system.discovery_mode === btn.dataset.mode) return;
+    modes.forEach(b => { b.disabled = true; });
+    try { await patchConfig({ system: { discovery_mode: btn.dataset.mode } }); }
+    finally { modes.forEach(b => { b.disabled = false; }); }
+  }));
   const tabButtons = Array.from(document.querySelectorAll('.tab'));
   tabButtons.forEach((btn, idx) => {
     btn.addEventListener('click', () => activateTab(btn.dataset.tab));

@@ -63,3 +63,28 @@ func TestPCMPrerollJitterAndCatchup(t *testing.T) {
 		t.Fatal(st)
 	}
 }
+
+func TestMirrorSpreadsEarlyPicturesAndRebasesAfterStillFrame(t *testing.T) {
+	s := NewMirrorStream()
+	defer s.Close()
+	for i, pts := range []uint32{^uint32(0) - 10, 22, 55, 88, 121, 154, 1500} {
+		if !s.Push([]byte{byte(i)}, pts, i == 0) {
+			t.Fatal("dropped")
+		}
+	}
+	b := make([]byte, 1)
+	started := time.Now()
+	for i := 0; i < 6; i++ {
+		if _, err := s.Read(b); err != nil || b[0] != byte(i) {
+			t.Fatal(i, b, err)
+		}
+	}
+	if time.Since(started) < 60*time.Millisecond {
+		t.Fatal("burst was not paced")
+	}
+	start := time.Now()
+	s.Read(b)
+	if time.Since(start) > 50*time.Millisecond || b[0] != 6 {
+		t.Fatal("paused clock not reset")
+	}
+}

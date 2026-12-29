@@ -127,7 +127,13 @@ static void ignore(void *ctx) {}
 // UxPlay requires a callback even when error logging is intentionally disabled.
 static void discardLog(void *ctx, int level, const char *message) {}
 
+#include "mirror_mode.h"
+
 static void command(const char *line) {
+    if (!strncmp(line,"D ",2)) {
+        if (setMirrorMode(line+2)) event('D',line+2,strcspn(line+2,"\r\n"));
+        return;
+    }
     double position, duration;
     float rate;
     int ready = 1, buffering = 0;
@@ -294,10 +300,8 @@ int main(int argc, char **argv) {
     if (!server) return 4;
     raop_set_log_callback(server,discardLog,NULL);
     if (raop_init2(server, 1, argv[2], "") != 0) return 4;
-    raop_set_plist(server,"width",1920);
-    raop_set_plist(server,"height",1080);
-    raop_set_plist(server,"refreshRate",60);
-    raop_set_plist(server,"maxFPS",60);
+    setMirrorMode(getenv("QS_MIRROR_MODE"));
+    qs_apply_mirror_mode(server);
     raop_set_plist(server,"hls",1);
     raop_set_lang(server,"zh-Hans:zh:en","zh-Hans:zh:en","zh-Hans:zh:en");
     dnssd_set_airplay_features(dns,0,1);

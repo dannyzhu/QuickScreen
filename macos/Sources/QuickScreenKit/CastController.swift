@@ -440,7 +440,7 @@ public final class CastController {
     public func desktopFit(for device: DiscoveredDevice, codec: VideoCodec? = nil) -> DesktopFit? {
         let target = remoteDisplay == nil ? device.displayHint : remoteDisplay?.current
         let cap = (codec ?? activeSession?.codec).map { device.resolutionSpec(for: $0) } ?? device.resolutionSpec
-        return target?.fit(cap: cap, shortEdge: desktopShortEdge == 0 ? 2160 : desktopShortEdge,
+        return target?.fit(cap: cap, shortEdge: desktopShortEdge,
                            scalePercent: desktopScale)
     }
 
@@ -463,7 +463,13 @@ public final class CastController {
         guard switchingGeneration == nil, case .streaming(let session) = state else { return }
         let previous = remoteDisplay?.current
         readDisplay()
-        guard previous != remoteDisplay?.current, remoteDisplay?.current != nil, session.mode == .extend else { return }
+        guard previous != remoteDisplay?.current, remoteDisplay?.current != nil else { return }
+        if session.mode != .extend {
+            if (session.mode == .mirror ? mirrorResolutionPreset : windowResolutionPreset) == .native {
+                await switchMode(to: session.mode)
+            }
+            return
+        }
         let oldTier = qualityTier
         if previous?.id != remoteDisplay?.current?.id { loadDesktop(session.device) }
         if oldTier != qualityTier { updateQualityTier(to: qualityTier) }
@@ -538,15 +544,27 @@ public final class CastController {
         )
         state = .connecting(device: device)
 
-        let dims = desiredResolution(for: plan, targetDevice: device)
+        var dims = desiredResolution(for: plan, targetDevice: device)
         var codecs = device.preferredCodecs(forWidth: dims.width, height: dims.height)
         let fallback = device.preferredCodecs(forWidth: dims.width, height: dims.height, hardwareHEVC: false)
-        if codecs != fallback {
+        let needsLargeEncoder = max(dims.width,dims.height) > 3840 || min(dims.width,dims.height) > 2160
+        if codecs != fallback || (needsLargeEncoder && codecs.first == .h265 && codecs.contains(.h264)) {
+            let requested = dims
             let hardware = await Task.detached(priority: .userInitiated) { [screenCapturer] in
-                screenCapturer.supportsHardwareHEVC(width: dims.width, height: dims.height, fps: dims.fps)
+                screenCapturer.supportsHardwareHEVC(width: requested.width, height: requested.height, fps: requested.fps)
             }.value
             guard connectOperationID == opID else { return }
-            if !hardware { codecs = fallback }
+            if !hardware {
+                codecs = fallback
+                if needsLargeEncoder, codecs.contains(.h264) {
+                    codecs = [.h264] + codecs.filter { $0 != .h264 }
+                    var compatible = plan
+                    if plan.mode == .extend, let fit = desktopFit(for: device, codec: .h264) {
+                        compatible.extendPreset = fit.preset
+                    }
+                    dims = desiredResolution(for: compatible, targetDevice: device, preferredCodec: .h264)
+                }
+            }
         }
         let request = CastHandshakeRequest(
             clientID: clientID,
@@ -1486,8 +1504,13 @@ public final class CastController {
         }
 
         let dims = desiredResolution(for: plan, targetDevice: device, preferredCodec: welcome.selectedCodec)
-        if plan.mode == .extend, case .matched = plan.extendPreset {
-            try await transport.sendSwitchMode(mode: .extend, width: dims.width, height: dims.height, fps: dims.fps)
+        let resolvedFromDisplay = switch plan.mode {
+        case .extend: if case .matched = plan.extendPreset { true } else { false }
+        case .mirror: plan.mirrorResolutionPreset == .native
+        case .appWindow: plan.windowResolutionPreset == .native
+        }
+        if resolvedFromDisplay {
+            try await transport.sendSwitchMode(mode: plan.mode, width: dims.width, height: dims.height, fps: dims.fps)
             guard connectOperationID == opID, captureGeneration == generation else { throw CancellationError() }
         }
         let session = ActiveCastSession(
@@ -2190,6 +2213,12 @@ public final class CastController {
         }
         let maxCapW = capSpec?.width ?? Int.max
         let maxCapH = capSpec?.height ?? Int.max
+        func nativeBounds() -> (Int, Int, Int) {
+            let target = remoteDisplay == nil ? resolvedDevice?.displayHint : remoteDisplay?.current
+            let cap = capSpec ?? .init(width: 1920, height: 1080)
+            if let fit = target?.fit(cap: cap) { return (fit.width, fit.height, fit.hz) }
+            return (min(cap.width, DisplayTarget.pixelLimit.width), min(cap.height, DisplayTarget.pixelLimit.height), min(60,cap.refreshRateHz))
+        }
         let capFps: (Int) -> Int = { desired in
             if let capSpec {
                 return max(1, min(desired, capSpec.refreshRateHz))
@@ -2218,6 +2247,17 @@ public final class CastController {
             return (desiredW, desiredH, fps)
         case .mirror:
             let preset = plan.mirrorResolutionPreset.clamped(to: resolvedDevice)
+            if preset == .native {
+                let (w, h, hz) = nativeBounds()
+                // The fixed 16:9 hardware mirror creates a 3840×2160 backing.
+                let mirror = plan.mirrorAspectMode == .fit16x9
+                let source = physicalDisplays.first { $0.id == plan.mirrorDisplayID } ?? physicalDisplays.first
+                let dims = Self.normalizedWindowResolution(
+                    sourceWidth: mirror ? 3840 : source?.pixelWidth ?? w,
+                    sourceHeight: mirror ? 2160 : source?.pixelHeight ?? h,
+                    maxWidth: w, maxHeight: h, minWidth: 2, minHeight: 2)
+                return (dims.width, dims.height, hz)
+            }
             let maxW = min(preset.maxWidth, maxCapW)
             let maxH = min(preset.maxHeight, maxCapH)
             let fps = capFps(60)
@@ -2257,6 +2297,12 @@ public final class CastController {
             return (fallback.width, fallback.height, fps)
         case .appWindow:
             let preset = plan.windowResolutionPreset.clamped(to: resolvedDevice)
+            if preset == .native, let window = plan.window {
+                let (w, h, hz) = nativeBounds()
+                let dims = Self.normalizedWindowResolution(sourceWidth: window.width * 2, sourceHeight: window.height * 2,
+                    maxWidth: w, maxHeight: h, minWidth: 2, minHeight: 2)
+                return (dims.width, dims.height, hz)
+            }
             let maxW = min(preset.maxWidth, maxCapW)
             let maxH = min(preset.maxHeight, maxCapH)
             let fps = capFps(60)

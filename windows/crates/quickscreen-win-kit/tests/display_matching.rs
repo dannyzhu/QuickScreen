@@ -47,3 +47,61 @@ fn odd_physical_or_decoder_bounds_never_round_up_above_the_panel() {
     let p = d.matched_display(DisplayOptions::default(), None).unwrap();
     assert_eq!((p.pixel_width(), p.pixel_height()), (1920, 1080));
 }
+
+#[test]
+fn automatic_uses_native_pixels_until_the_codec_or_transport_limit() {
+    let mut d = DiscoveredDevice::new("native", "panel", "localhost");
+    d.max_resolution = "8192x4320@60".into();
+    for (px, expected) in [
+        ("5120x2880@60", (5120, 2880)),
+        ("3384x6016@60", (3384, 6016)),
+        ("5120x1440@120", (5120, 1440)),
+        ("16384x8640@60", (8192, 4320)),
+    ] {
+        d.display_px = Some(px.into());
+        let p = d.matched_display(DisplayOptions::default(), None).unwrap();
+        assert_eq!((p.pixel_width(), p.pixel_height()), expected);
+        let low = d
+            .matched_display(
+                DisplayOptions {
+                    tier: 1080,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        assert!(low.pixel_width().max(low.pixel_height()) <= 3840);
+        assert!(low.pixel_width().min(low.pixel_height()) <= 1080);
+    }
+}
+
+#[test]
+fn mirror_native_choice_is_explicit_and_requires_a_reported_output() {
+    let mut d = DiscoveredDevice::new("native", "5K", "localhost");
+    assert!(!MirrorResolutionPreset::supported_presets(Some(&d))
+        .contains(&MirrorResolutionPreset::Native));
+    d.display_px = Some("5120x2880@60".into());
+    d.max_resolution = "5120x2880@60".into();
+    assert!(MirrorResolutionPreset::supported_presets(Some(&d))
+        .contains(&MirrorResolutionPreset::Native));
+}
+
+#[test]
+fn native_screen_label_uses_actual_display_not_decoder_ceiling() {
+    let mut d = DiscoveredDevice::new("native", "5K", "localhost");
+    d.display_px = Some("5120x2880@60".into());
+    d.max_resolution = "5120x2880@60".into();
+    d.codec_caps = "h265:8192x4320@60,h264:3840x2160@60".into();
+    d.supported_codecs = vec![VideoCodec::H265, VideoCodec::H264];
+    let view = serde_json::to_value(&d).unwrap();
+    assert_eq!(view["resolutionSpec"]["width"], 5120);
+    assert_eq!(view["resolutionSpec"]["tierBadge"], "5K");
+}
+
+#[test]
+fn native_selection_before_connection_survives_until_capabilities_arrive() {
+    assert_eq!(
+        MirrorResolutionPreset::Native.clamped(None),
+        MirrorResolutionPreset::Native
+    );
+}

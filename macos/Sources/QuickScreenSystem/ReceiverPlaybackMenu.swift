@@ -108,6 +108,12 @@ enum ReceiverPlaybackMenu {
         for scale in ReceiverPlayer.subtitleScales {
             add("\(Int(scale * 100))%", to: sizes, checked: player.subtitleScale == scale) { $0.subtitleScale = scale }
         }
+        let gap = submenu("底部间距", in: captions)
+        let dp = player.subtitleBottomDp
+        gap.addItem(withTitle: "当前 \(dp) dp", action: nil, keyEquivalent: "").isEnabled = false
+        add("增加 1 dp", to: gap, enabled: dp < 100) { $0.subtitleBottomDp += 1 }
+        add("减少 1 dp", to: gap, enabled: dp > 0) { $0.subtitleBottomDp -= 1 }
+        add("恢复默认（3 dp）", to: gap) { $0.subtitleBottomDp = 3 }
         add("字幕背景", to: captions, checked: player.subtitleBackground) { $0.subtitleBackground.toggle() }
         let fonts = submenu("字幕字体", in: captions)
         for font in ReceiverPlayer.SubtitleFont.allCases {

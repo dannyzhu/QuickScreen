@@ -3109,6 +3109,21 @@ impl CastController {
             }
             CastMode::Mirror => {
                 let preset = plan.mirror_resolution_preset.clamped(target_device);
+                if preset == MirrorResolutionPreset::Native {
+                    if let Some(output) = target_device.and_then(|d| g.matched(d, preferred_codec)) {
+                        let (w, h) = (output.pixel_width(), output.pixel_height());
+                        let source = g.physical_displays.iter()
+                            .find(|d| Some(d.id) == plan.mirror_display_id)
+                            .or_else(|| g.physical_displays.first());
+                        let (sw, sh) = if plan.mirror_aspect_mode == MirrorAspectMode::Fit16x9 {
+                            (8192, 4608)
+                        } else {
+                            source.map(|d| (d.pixel_width, d.pixel_height)).unwrap_or((w, h))
+                        };
+                        let (width, height) = Self::normalized_window_resolution(sw, sh, w, h, 240, 240);
+                        return (width, height, output.refresh_rate_hz());
+                    }
+                }
                 let max_w = preset.max_width().min(max_cap_w);
                 let max_h = preset.max_height().min(max_cap_h);
                 let fps = cap_fps(60);
@@ -3531,7 +3546,8 @@ impl AppCoordinator {
             supported_extend.retain(|p| matches!(p, VirtualDisplayPreset::Hd1080p60 | VirtualDisplayPreset::Uhd4k60));
         }
         let supported_mirror = MirrorResolutionPreset::supported_presets(active_or_target.as_ref());
-        let supported_window = MirrorResolutionPreset::supported_presets(active_or_target.as_ref());
+        let mut supported_window = supported_mirror.clone();
+        supported_window.retain(|p| *p != MirrorResolutionPreset::Native);
 
         let (max_w, max_h) = match &active_or_target {
             Some(dev) => {

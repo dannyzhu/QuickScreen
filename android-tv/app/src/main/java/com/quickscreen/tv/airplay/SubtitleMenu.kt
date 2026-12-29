@@ -68,7 +68,8 @@ internal class SubtitleMenu(context: Context) {
     private var cursor by mutableIntStateOf(-1)
     val visible get() = cursor >= 0
     private val sizeRow get() = tracks.size + 2
-    private val lastRow get() = sizeRow + 1
+    private val backgroundRow get() = sizeRow + 1
+    private val lastRow get() = backgroundRow + 1
     private val sizes = listOf("小", "标准", "大")
     private val backgrounds = listOf("透明", "半透明", "不透明")
 
@@ -92,7 +93,10 @@ internal class SubtitleMenu(context: Context) {
 
     fun style(view: SubtitleView) {
         view.setApplyEmbeddedStyles(false)
-        view.setFractionalTextSize(when (settings.size) { 0 -> .040f; 2 -> .071f; else -> .053f })
+        view.setBottomPaddingFraction(0f)
+        view.setPadding(view.paddingLeft, view.paddingTop, view.paddingRight,
+            settings.bottomPixels(view.resources.displayMetrics.density))
+        view.setFractionalTextSize(when (settings.size) { 0 -> .040f; 2 -> .071f; else -> .053f }, true)
         val background = when (settings.background) { 0 -> 0; 2 -> 0xff000000.toInt(); else -> 0x99000000.toInt() }
         view.setStyle(CaptionStyleCompat(
             android.graphics.Color.WHITE, background, android.graphics.Color.TRANSPARENT,
@@ -120,7 +124,12 @@ internal class SubtitleMenu(context: Context) {
                 val step = if (key == KeyEvent.KEYCODE_DPAD_LEFT) 2 else 1
                 when (cursor) {
                     sizeRow -> save(settings.copy(size = (settings.size + step) % 3))
-                    lastRow -> save(settings.copy(background = (settings.background + step) % 3))
+                    lastRow -> save(settings.stepBottom(when (key) {
+                        KeyEvent.KEYCODE_DPAD_LEFT -> -1
+                        KeyEvent.KEYCODE_DPAD_RIGHT -> 1
+                        else -> 0
+                    }))
+                    backgroundRow -> save(settings.copy(background = (settings.background + step) % 3))
                     else -> if (key == KeyEvent.KEYCODE_DPAD_CENTER || key == KeyEvent.KEYCODE_ENTER) {
                         manual = tracks.getOrNull(cursor - 2)
                         val tag = manual?.language?.tag?.takeUnless { it == "und" }
@@ -155,7 +164,8 @@ internal class SubtitleMenu(context: Context) {
                     0 -> "关闭字幕"
                     1 -> "自动选择" + (if (checked == 1) selected?.let { " · " + tracks[it].label }.orEmpty() else "")
                     sizeRow -> "字幕大小    ‹  ${sizes[settings.size]}  ›"
-                    lastRow -> "字幕背景    ‹  ${backgrounds[settings.background]}  ›"
+                    lastRow -> "底部间距    ‹  ${settings.bottomDp} dp  ›"
+                    backgroundRow -> "字幕背景    ‹  ${backgrounds[settings.background]}  ›"
                     else -> tracks[row - 2].label
                 }
                 Text(
@@ -166,7 +176,7 @@ internal class SubtitleMenu(context: Context) {
                     maxLines = 1, overflow = TextOverflow.Ellipsis, fontSize = 16.sp, color = Color.White,
                 )
             }
-            Text("← → 调整样式" + if (lastRow > 6) "    ${cursor + 1} / ${lastRow + 1}" else "",
+            Text((if (cursor == lastRow) "← → 调整 1 dp · OK 恢复 3 dp" else "← → 调整样式") + if (lastRow > 6) "    ${cursor + 1} / ${lastRow + 1}" else "",
                 color = Color(0xffbdcde1), fontSize = 13.sp)
         }
     }

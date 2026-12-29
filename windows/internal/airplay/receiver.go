@@ -85,6 +85,15 @@ func (r *Receiver) waitExit() uint32 {
 }
 
 func Start(name, deviceID, host string, onEvent func(Event)) (*Receiver, error) {
+	return StartMirror(name, deviceID, host, "1920 1080 60", onEvent)
+}
+
+func (r *Receiver) SetMirrorMode(mode string) error {
+	_, err := fmt.Fprintln(r.input, "D "+mode)
+	return err
+}
+
+func StartMirror(name, deviceID, host, mode string, onEvent func(Event)) (*Receiver, error) {
 
 	if name == "" || name != strings.TrimSpace(name) || len(name) > 50 || deviceID == "" || !utf8.ValidString(name) || strings.IndexFunc(name, unicode.IsControl) >= 0 || strings.Contains(strings.ToLower(name), ".local") || onEvent == nil {
 		return nil, errors.New("invalid AirPlay receiver configuration")
@@ -107,6 +116,7 @@ func Start(name, deviceID, host string, onEvent func(Event)) (*Receiver, error) 
 	key := strings.ReplaceAll(addr, ":", "")
 	r := &Receiver{cmd: exec.Command(helper, name, addr), done: make(chan struct{})}
 	r.cmd.Dir = filepath.Dir(helper)
+	r.cmd.Env = append(os.Environ(), "QS_MIRROR_MODE="+mode)
 	hideConsole(r.cmd)
 	if r.input, err = r.cmd.StdinPipe(); err != nil {
 		return nil, err

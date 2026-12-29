@@ -41,18 +41,18 @@ impl DiscoveredDevice {
         let cap = codec
             .map(|c| self.resolution_spec_for_codec(c))
             .unwrap_or_else(|| self.resolution_spec());
-        let factor = (cap.width.min(3840) as f64 / w.max(h) as f64)
-            .min(cap.height.min(2160) as f64 / w.min(h) as f64)
-            .min(1.);
-        let factor = match options.tier {
-            1080 | 1440 => factor.min(options.tier as f64 / w.min(h) as f64),
-            _ => factor,
+        let (max_long, max_short) = match options.tier {
+            1080 | 1440 => (3840, options.tier),
+            _ => (8192, 4320),
         };
+        let (long, short) = (cap.width.min(max_long), cap.height.min(max_short));
+        let factor = (long as f64 / w.max(h) as f64)
+            .min(short as f64 / w.min(h) as f64)
+            .min(1.);
         let align = |x: u32, limit: u32| {
             let even = ((x as f64 * factor / 2.).round() as u32) * 2;
             even.min(x.min(limit) & !1)
         };
-        let (long, short) = (cap.width.min(3840), cap.height.min(2160));
         let (width, height) = if w >= h {
             (align(w, long), align(h, short))
         } else {

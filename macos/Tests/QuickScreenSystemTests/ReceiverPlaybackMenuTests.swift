@@ -222,6 +222,54 @@ extension ReceiverPlaybackMenuTests {
 }
 
 extension ReceiverPlaybackMenuTests {
+    func testSubtitleBottomGap() async throws {
+        let suite = "qs-margin-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let media = try LocalMedia()
+        defer { media.finish() }
+        let player = ReceiverPlayer(allowLoopback: true, preferences: defaults)
+        let display = ReceiverWindow(present: false)
+        defer { display.hide(); player.stop() }
+        player.muted = true
+        try await playCaptionedMovie(media, on: player)
+        display.showMedia(player, fullscreen: false)
+        player.selectSubtitle(0)
+        let view = try XCTUnwrap(display.window?.contentView)
+        func gapMenu() throws -> NSMenu {
+            try submenu(submenu(menu(player), "字幕"), "底部间距")
+        }
+        XCTAssertEqual(try gapMenu().items.first?.title, "当前 3 dp")
+        func caption() -> CALayer? {
+            view.layer?.sublayers?.first { $0.name == "ReceiverCaptions" && !$0.isHidden }
+        }
+        for _ in 0..<100 where caption() == nil { try await Task.sleep(for: .milliseconds(50)) }
+        player.pause()
+        let text = try XCTUnwrap(caption())
+        XCTAssertEqual(text.frame.minY, 3, accuracy: 0.01)
+        try click(gapMenu(), "增加 1 dp")
+        XCTAssertEqual(text.frame.minY, 4, accuracy: 0.01)
+        view.setFrameSize(NSSize(width: 480, height: 270))
+        view.layoutSubtreeIfNeeded()
+        XCTAssertEqual(text.frame.minY, 4, accuracy: 0.01)
+        XCTAssertEqual(text.frame.midX, view.bounds.midX, accuracy: 0.01)
+        XCTAssertEqual(ReceiverPlayer(allowLoopback: true, preferences: defaults).subtitleBottomDp, 4)
+        try click(gapMenu(), "减少 1 dp")
+        XCTAssertEqual(text.frame.minY, 3, accuracy: 0.01)
+        for _ in 0..<3 { try click(gapMenu(), "减少 1 dp") }
+        XCTAssertEqual(text.frame.minY, 0, accuracy: 0.01)
+        XCTAssertFalse(try XCTUnwrap(gapMenu().item(withTitle: "减少 1 dp")).isEnabled)
+        try click(gapMenu(), "恢复默认（3 dp）")
+        XCTAssertEqual(text.frame.minY, 3, accuracy: 0.01)
+        XCTAssertEqual(player.selectedSubtitle, 0)
+        player.subtitleBottomDp = 100
+        XCTAssertFalse(try XCTUnwrap(gapMenu().item(withTitle: "增加 1 dp")).isEnabled)
+        player.subtitleBottomDp = 101
+        XCTAssertEqual(player.subtitleBottomDp, 100)
+        player.selectSubtitle(nil)
+        XCTAssertTrue(text.isHidden)
+    }
+
     func testSubtitleStylesTrackLivePlayerAndNeverApplyToReplacement() async throws {
         let media = try LocalMedia()
         defer { media.finish() }

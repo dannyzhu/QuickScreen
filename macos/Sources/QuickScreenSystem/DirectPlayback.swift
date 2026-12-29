@@ -39,9 +39,14 @@ public final class DirectPlayback {
     }
     public var onFrame: ((CVPixelBuffer) -> Void)?
     public var onNeedsKeyFrame: (() -> Void)?
-    /// Timestamp of VideoToolbox output, before dispatch back to the UI.
+    struct DecodeTiming: Sendable {
+        let startedNS, finishedNS: UInt64
+        let hardwareRequestFailed: Bool
+    }
     var onDropped: ((UInt32) -> Void)?
-    var onDecoded: ((_ ptsMs: UInt32, _ uptimeNS: UInt64, _ hardware: Bool?) -> Void)?
+    var onDecodeFailure: (() -> Void)?
+    var onKeyDecodeFailure: (() -> Void)?
+    var onDecoded: ((_ ptsMs: UInt32, _ timing: DecodeTiming, _ hardware: Bool?) -> Void)?
     private var pending = 0
     private var videoInputFull: Bool { pending >= 6 }
 
@@ -102,8 +107,18 @@ public final class DirectPlayback {
     }
 
     public func video(_ data: Data, codec: VideoCodec, key: Bool, config: Bool, ptsMs: UInt32) {
+        enqueue(data, codec: codec, key: key, config: config, ptsMs: ptsMs, limit: 4 * 1024 * 1024)
+    }
+
+    func mirrorVideo(_ data: Data, codec: VideoCodec, key: Bool, ptsMs: UInt32) {
+        // AirPlay carries a whole access unit plus a 5-byte header over its bounded pipe.
+        enqueue(data, codec: codec, key: key, config: false, ptsMs: ptsMs, limit: 16 * 1024 * 1024 - 5, mirror: true)
+    }
+
+    private func enqueue(_ data: Data, codec: VideoCodec, key: Bool, config: Bool, ptsMs: UInt32, limit: Int,
+                         mirror: Bool = false) {
         // Limit retained compressed and decoded pictures even when the UI thread stalls.
-        guard !videoInputFull, data.count <= 4 * 1024 * 1024 else {
+        guard !videoInputFull, data.count <= limit else {
             awaitingRecovery = true
             if !config { onDropped?(ptsMs) }
             return requestRecovery()
@@ -114,14 +129,19 @@ public final class DirectPlayback {
         let current = decoder
         current.queue.async { [weak self, weak current] in
             guard let current else { return }
+            let started = DispatchTime.now().uptimeNanoseconds
             current.decode(data, codec: codec, key: key, config: config, ptsMs: ptsMs) { [weak self] picture in
                 Task { @MainActor [weak self] in
                     guard let self, current === self.decoder else { return }
                     if let picture {
                         self.requestedAt = nil
-                        self.onDecoded?(ptsMs, picture.uptimeNS, picture.hardware)
-                        self.present(picture.pixel, pts: ptsMs)
+                        self.onDecoded?(ptsMs, DecodeTiming(startedNS: started, finishedNS: picture.uptimeNS,
+                                                          hardwareRequestFailed: picture.hardwareRequestFailed), picture.hardware)
+                        if mirror { self.presentMirror(picture.pixel, pts: ptsMs) }
+                        else { self.present(picture.pixel, pts: ptsMs) }
                     } else {
+                        if key && !config { self.onKeyDecodeFailure?() }
+                        if !config { self.onDecodeFailure?() }
                         if !config { self.onDropped?(ptsMs) }
                         self.requestRecovery()
                     }
@@ -139,11 +159,51 @@ public final class DirectPlayback {
         let deadline: ContinuousClock.Instant
         let late: Bool
     }
-    private var videoCatchupDrops = 0
+    private(set) var videoCatchupDrops = 0
     private var lastSkew: Int?
     private var newestVideoPTS: UInt32?
     private var waiting = [TimedPicture]()
     private var wakeup: Task<Void, Never>?
+    private var mirrorClock: (pts: UInt32, target: ContinuousClock.Instant)?
+
+    // Mirror PCM has no paired timestamp. Advance on video PTS so timer
+    // overshoot doesn't accumulate into a persistent backlog at 60 fps.
+    private func presentMirror(_ pixel: CVPixelBuffer, pts: UInt32) {
+        if waiting.count >= 5 { skip(waiting.removeFirst().pts) }
+        waiting.append(.init(pixel: pixel, pts: pts, deadline: .now + .milliseconds(120), late: true))
+        armMirror()
+    }
+
+    private func armMirror() {
+        guard wakeup == nil, let first = waiting.first else { return }
+        let now = ContinuousClock.now
+        guard let last = mirrorClock else { return showNextMirror() }
+        let delta = first.pts &- last.pts
+        // Drain a burst at up to one frame per 60 Hz refresh. If the stream
+        // pauses or restarts, let its first new picture through immediately.
+        let normal = (1...100).contains(delta) ? min(50, Int(delta)) : 0
+        let step = waiting.count >= 3 ? min(16, normal) : waiting.count == 2 ? min(24, normal) : normal
+        let due = min(last.target + .milliseconds(step), first.deadline)
+        guard due > now else { return showNextMirror(target: due) }
+        wakeup = Task { [weak self] in
+            do { try await Task.sleep(until: due, clock: .continuous) } catch { return }
+            guard !Task.isCancelled, let self else { return }
+            self.wakeup = nil
+            self.showNextMirror(target: due)
+        }
+    }
+
+    private func showNextMirror(target: ContinuousClock.Instant? = nil) {
+        let now = ContinuousClock.now
+        while waiting.count > 1, waiting[0].deadline <= now { skip(waiting.removeFirst().pts) }
+        guard !waiting.isEmpty else { return }
+        let next = waiting.removeFirst()
+        // Limit correction to 6 ms. Rebase after stalls instead of draining
+        // the whole queue in a single run-loop turn.
+        mirrorClock = (next.pts, max(target ?? now, now - .milliseconds(6)))
+        show(next.pixel, pts: next.pts)
+        armMirror()
+    }
 
     private func skip(_ pts: UInt32) {
         videoCatchupDrops += 1
@@ -222,6 +282,7 @@ public final class DirectPlayback {
         wakeup?.cancel()
         wakeup = nil
         newestVideoPTS = nil
+        mirrorClock = nil
         lastSkew = nil
         let latest = keepLatest ? waiting.popLast() : nil
         for entry in waiting { skip(entry.pts) }
@@ -900,6 +961,7 @@ private final class PlaybackAudio: @unchecked Sendable {
 private struct Picture: @unchecked Sendable {
     let pixel: CVPixelBuffer
     let hardware: Bool?
+    let hardwareRequestFailed: Bool
     let uptimeNS = DispatchTime.now().uptimeNanoseconds
 }
 
@@ -907,6 +969,7 @@ private final class PictureDecoder: @unchecked Sendable {
     let queue = DispatchQueue(label: "com.quickscreen.direct.decoder", qos: .userInteractive)
     private var session: VTDecompressionSession?
     private var hardware: Bool?
+    private var hardwareRequestFailed = false
     private var format: CMVideoFormatDescription?
     private var codec: VideoCodec?
     private var parameters = [UInt8: Data]()
@@ -956,9 +1019,20 @@ private final class PictureDecoder: @unchecked Sendable {
             guard randomAccess else { return output(nil) }
             let attrs = [kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
                          kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary
-            guard VTDecompressionSessionCreate(allocator: kCFAllocatorDefault, formatDescription: format,
-                                               decoderSpecification: nil, imageBufferAttributes: attrs,
-                                               outputCallback: nil, decompressionSessionOut: &session) == noErr else { return output(nil) }
+            func create(_ spec: CFDictionary?) -> Bool {
+                VTDecompressionSessionCreate(allocator: kCFAllocatorDefault, formatDescription: format,
+                                             decoderSpecification: spec, imageBufferAttributes: attrs,
+                                             outputCallback: nil, decompressionSessionOut: &session) == noErr
+            }
+            // A codec-wide capability check cannot tell if this particular 5K
+            // stream runs in hardware. Probe once per format and keep VT fallback.
+            let size = CMVideoFormatDescriptionGetDimensions(format)
+            if max(size.width, size.height) > 3840 || min(size.width, size.height) > 2160 {
+                let required = [kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder: true] as CFDictionary
+                hardwareRequestFailed = !create(required)
+                if !hardwareRequestFailed { hardware = true }
+            }
+            guard session != nil || create(nil) else { return output(nil) }
             var value: Unmanaged<CFBoolean>?
             if let session, VTSessionCopyProperty(session, key: kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
                                                   allocator: kCFAllocatorDefault, valueOut: &value) == noErr,
@@ -968,8 +1042,11 @@ private final class PictureDecoder: @unchecked Sendable {
         }
         guard let session, let sample = Self.sample(units, format: format, ptsMs: ptsMs) else { return output(nil) }
         let acceleration = hardware
+        let fallback = hardwareRequestFailed
         let status = VTDecompressionSessionDecodeFrame(session, sampleBuffer: sample, flags: [], infoFlagsOut: nil) { status, _, image, _, _ in
-            if status == noErr, let image { output(Picture(pixel: image, hardware: acceleration)) }
+            if status == noErr, let image {
+                output(Picture(pixel: image, hardware: acceleration, hardwareRequestFailed: fallback))
+            }
             else { output(nil) }
         }
         if status != noErr {
@@ -1002,6 +1079,7 @@ private final class PictureDecoder: @unchecked Sendable {
         if let session { VTDecompressionSessionInvalidate(session) }
         session = nil
         hardware = nil
+        hardwareRequestFailed = false
         format = nil
     }
 

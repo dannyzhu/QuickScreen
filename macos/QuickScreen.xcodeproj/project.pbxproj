@@ -44,6 +44,7 @@
 		2ABB8295D5A5703FE9A973C4 /* QuickScreenKit.framework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = F672A24B4EFADDF8BE23D9B0 /* QuickScreenKit.framework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
 		2ADA858244812EDF86CCF9FC /* ReceiverPlaybackMenuTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 98F438FC3544DAF18FFF841F /* ReceiverPlaybackMenuTests.swift */; };
 		2B45A5A4C30E283814B0389C /* OpenSource.txt in Resources */ = {isa = PBXBuildFile; fileRef = 0DD5FDA8118843E35B73B609 /* OpenSource.txt */; };
+		2C10ECD74F9809AE0FA4860A /* ReceiverCaptions.swift in Sources */ = {isa = PBXBuildFile; fileRef = ADC281762B57C2EA7138D1C8 /* ReceiverCaptions.swift */; };
 		2D4BD1EA32738562A55E8ACC /* AirPlaySessionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C2324B5B0971AA87311419AB /* AirPlaySessionTests.swift */; };
 		2D92CB1F05474C60B4BC197E /* SoftwareVideoPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = 86A638418C5221B183310809 /* SoftwareVideoPolicy.swift */; };
 		2E79A9825F8224363D837F76 /* DirectPlayback.swift in Sources */ = {isa = PBXBuildFile; fileRef = F11D1AF6EFD90376DB6448B8 /* DirectPlayback.swift */; };
@@ -361,6 +362,7 @@
 		A505FAE3999B33342FBDCF55 /* alpine.jpg */ = {isa = PBXFileReference; lastKnownFileType = image.jpeg; path = alpine.jpg; sourceTree = "<group>"; };
 		A78F98F8CD455816432757DD /* ReceiverPageTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReceiverPageTests.swift; sourceTree = "<group>"; };
 		A85A6CCA34C6282AE18B1CDE /* WireProtocolTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WireProtocolTests.swift; sourceTree = "<group>"; };
+		ADC281762B57C2EA7138D1C8 /* ReceiverCaptions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReceiverCaptions.swift; sourceTree = "<group>"; };
 		AE5A561D25050B3541FBA94A /* RustCoreFFIIntegrationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RustCoreFFIIntegrationTests.swift; sourceTree = "<group>"; };
 		B0983298EE71F77E6337B8E6 /* Module.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Module.swift; sourceTree = "<group>"; };
 		B33D7620E6681B7CE8647290 /* Module.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Module.swift; sourceTree = "<group>"; };
@@ -494,6 +496,7 @@
 				CCD6E5F31ACD11001704C620 /* PhysicalDisplayEnumerator.swift */,
 				C6B1242644A103F39FAA183C /* QualityBridge.swift */,
 				DBC959D56D16B45436861E9B /* ReceiverAdvertisement.swift */,
+				ADC281762B57C2EA7138D1C8 /* ReceiverCaptions.swift */,
 				6C583616B26550052A26A20A /* ReceiverDiagnosticDecoder.swift */,
 				4D30B4B2B93C2CB33C8C16BB /* ReceiverDisplayRoute.swift */,
 				F04E437DF565CADE495AB7C9 /* ReceiverHTTP.swift */,
@@ -1143,6 +1146,7 @@
 				9041177C98DD1C586AAD8630 /* PhysicalDisplayEnumerator.swift in Sources */,
 				2F8B747B0DC33C07E9658601 /* QualityBridge.swift in Sources */,
 				C967091E99EC9C6AAAC2163C /* ReceiverAdvertisement.swift in Sources */,
+				2C10ECD74F9809AE0FA4860A /* ReceiverCaptions.swift in Sources */,
 				08AC4CC52D431A052BA94EE3 /* ReceiverDiagnosticDecoder.swift in Sources */,
 				3301F0475978B79CAEA086E0 /* ReceiverDisplayRoute.swift in Sources */,
 				D09DF462E7FA11F3F1791152 /* ReceiverHTTP.swift in Sources */,

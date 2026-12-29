@@ -106,6 +106,7 @@ target_include_directories(qs_uxplay_core PRIVATE
     "${LIBPLIST_DIR}/include"
 )
 target_compile_definitions(qs_uxplay_core PRIVATE
+    QS_TV_MIRROR_MODE=1
     STANDALONE=1
     TARGET_POSIX=1
     _LINUX=1

@@ -44,6 +44,7 @@ import com.quickscreen.tv.airplay.ExoVideoDiagnostics
 import com.quickscreen.tv.coordinator.CastSessionSnapshot
 import com.quickscreen.tv.coordinator.CastState
 import com.quickscreen.tv.service.QuickScreenForegroundService
+import com.quickscreen.tv.service.hudLine
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.doubleOrNull
@@ -72,6 +73,7 @@ data class TvDiagnosticsSnapshot(
     val tvModelLine: String = "",
     val androidVersionLine: String = "",
     val networkLine: String = "",
+    val discoveryLine: String = "",
     val cpuLine: String = "",
     val memoryLine: String = "",
     val hwDecodersLine: String = "",
@@ -387,6 +389,7 @@ class TvDiagnosticsCollector(
                 tvModelLine = staticDeviceModel,
                 androidVersionLine = staticAndroidVersion,
                 networkLine = networkLine,
+                discoveryLine = service.discoveryStatus().hudLine(),
                 cpuLine = cpuLine,
                 memoryLine = memoryLine,
                 hwDecodersLine = hwDecodersLine,
@@ -439,6 +442,7 @@ class TvDiagnosticsCollector(
             tvModelLine = staticDeviceModel,
             androidVersionLine = staticAndroidVersion,
             networkLine = networkLine,
+            discoveryLine = service.discoveryStatus().hudLine(),
             cpuLine = cpuLine,
             memoryLine = memoryLine,
             hwDecodersLine = hwDecodersLine,
@@ -631,7 +635,14 @@ class TvDiagnosticsCollector(
                 outFps,
                 decStats.droppedFrames,
                 audioKbps,
-            ),
+            ) + service.airPlayOffer.let { offer ->
+                val actual = if (decStats.outputWidth > 0 && decStats.outputHeight > 0)
+                    "${decStats.outputWidth}×${decStats.outputHeight}" else "等待首帧"
+                val warning = if (decStats.decoderName != null && !decStats.isHardware &&
+                    (maxOf(streamW, streamH) > 3840 || minOf(streamW, streamH) > 2160))
+                    " · 软件解码，建议改用 4K 或 Direct" else ""
+                "\n镜像协商  声明 ${offer.width}×${offer.height} @${offer.fps} fps | 实收 $actual$warning"
+            },
             bitrateBandwidthLine = "实时码率 ${formatMbps(videoMbps)} | 带宽 $bwLabel",
             networkQualityTier = quality,
             networkQualityLatencyLine = String.format(
@@ -1107,6 +1118,7 @@ private fun DiagnosticsHudPanel(
             HudRow(label = "设备型号", value = data.tvModelLine)
             HudRow(label = "系统版本", value = data.androidVersionLine)
             HudRow(label = "网络与IP", value = data.networkLine)
+            HudRow(label = "投屏发现", value = data.discoveryLine, maxLines = 2)
             HudRow(label = "CPU信息", value = data.cpuLine)
             HudRow(label = "内存信息", value = data.memoryLine)
             HudRow(label = "硬件解码", value = data.hwDecodersLine, maxLines = 2)
@@ -1119,7 +1131,7 @@ private fun DiagnosticsHudPanel(
             )
 
             HudRow(label = "投屏状态", value = data.castHeaderLine, highlight = data.isCasting)
-            data.videoStreamLine?.let { HudRow(label = "传入流", value = it, maxLines = 2) }
+            data.videoStreamLine?.let { HudRow(label = "传入流", value = it, maxLines = if ('\n' in it) 4 else 2) }
             data.videoTracksLine?.let { HudRow(label = "源→可用", value = it, maxLines = 3) }
             data.startupLine?.let { HudRow(label = "起播 ms", value = it, maxLines = 4) }
             data.bitrateBandwidthLine?.let { HudRow(label = "码率带宽", value = it) }

@@ -1,6 +1,9 @@
 package com.quickscreen.tv.web
 
 import com.quickscreen.tv.config.ConfigBounds
+import com.quickscreen.tv.config.DiscoveryMode
+import com.quickscreen.tv.config.MirrorFrameRate
+import com.quickscreen.tv.config.MirrorResolution
 import com.quickscreen.tv.config.QuickScreenConfig
 import com.quickscreen.tv.security.ApprovedPairingSession
 import kotlinx.serialization.SerialName
@@ -77,6 +80,7 @@ data class BootstrapResponse(
     @SerialName("max_res") val maxRes: String = "1920x1080@60",
     @SerialName("codec_caps") val codecCaps: String = "",
     @SerialName("supported_codecs") val supportedCodecs: List<String> = emptyList(),
+    @SerialName("discovery_probe") val discoveryProbe: Boolean = false,
     @SerialName("diagnostics_supported") val diagnosticsSupported: Boolean = false,
     @SerialName("diagnostics_v1") val diagnosticsV1: Boolean = false,
     @SerialName("diagnostics_pin_required") val diagnosticsPinRequired: Boolean = false,
@@ -176,6 +180,9 @@ data class SecurityPatch(
 
 @Serializable
 data class SystemPatch(
+    @SerialName("airplay_resolution") val airPlayResolution: MirrorResolution? = null,
+    @SerialName("airplay_fps") val airPlayFps: MirrorFrameRate? = null,
+    @SerialName("discovery_mode") val discoveryMode: DiscoveryMode? = null,
     @SerialName("auto_start_on_boot") val autoStartOnBoot: Boolean? = null,
     @SerialName("keep_screen_on") val keepScreenOn: Boolean? = null,
     @SerialName("oled_pixel_shift") val oledPixelShift: Boolean? = null,
@@ -296,3 +303,22 @@ data class WsErrorEvent(
 fun interface UpdateChecker {
     suspend fun check(): UpdateCheckResponse
 }
+
+/** Local observations only. No peer identifiers, IPs, TXT contents or session data. */
+@Serializable
+data class DiscoveryStatus(
+    val backend: String = "pending",
+    val applied: DiscoveryMode? = null,
+    val addresses: String = "pending",
+    val reception: String = "unknown",
+    val fallback: Boolean = false,
+    val busy: Boolean = false,
+    val local: String = "pending",
+    val registered: List<String> = emptyList(),
+    @SerialName("last_peer_seconds") val lastPeerSeconds: Long? = null,
+    @SerialName("last_send_seconds") val lastSendSeconds: Long? = null,
+    val probes: Int = 0,
+    val repairs: Int = 0,
+    @SerialName("last_repair") val lastRepair: String? = null,
+    @SerialName("lock_held") val lockHeld: Boolean? = null,
+)

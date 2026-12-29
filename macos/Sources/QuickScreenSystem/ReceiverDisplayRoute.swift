@@ -3,6 +3,33 @@ import CryptoKit
 import IOKit.graphics
 import QuickScreenKit
 
+/// Physical pixels requested on /info. The sender chooses the encoded size.
+struct AirPlayMirrorMode: Equatable {
+    let width, height, fps: Int
+    var wireValue: String { "\(width) \(height) \(fps)" }
+
+    static func resolve(_ prefs: MacReceiver.Settings, target: DisplayTarget?, hardwareHEVC: Bool) -> Self {
+        let slow = prefs.airPlayFPS == "30" || (target?.hz ?? 60) < 50
+        let compatible = Self(width: 1920, height: 1080, fps: slow ? 30 : 60)
+        guard hardwareHEVC, prefs.airPlayResolution != "1080p",
+              let target, target.fit() != nil else { return compatible }
+        let cap = switch prefs.airPlayResolution {
+        case "5k": (5120, 2880)
+        case "2k": (2560, 1440)
+        default: (3840, 2160)
+        }
+        let long = max(target.width, target.height), short = min(target.width, target.height)
+        let scale = min(1, Double(cap.0) / Double(long), Double(cap.1) / Double(short))
+        let w = Int(Double(target.width) * scale) & ~1
+        let h = Int(Double(target.height) * scale) & ~1
+        guard min(w,h) >= 240 else { return compatible }
+        // Automatic resolution fits within UHD. Only the explicit 5K mode
+        // can exceed that envelope, where AVC may lose hardware acceleration.
+        let prefer30 = prefs.airPlayFPS == "auto" && (max(w, h) > 3840 || min(w, h) > 2160)
+        return Self(width: w, height: h, fps: slow || prefer30 ? 30 : 60)
+    }
+}
+
 /// Monitor names and AppKit handles stay local. Only the anonymous mode crosses Direct.
 public struct ReceiverMonitor: Identifiable, Equatable {
     let number: CGDirectDisplayID

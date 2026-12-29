@@ -67,6 +67,18 @@ func outputMenu(v receiver.State, send receiveAction) []*mygo.MenuItem {
 			return menu
 		}
 		sub.Submenu = append(sub.Submenu, options("字体", "subtitleFont", v.SubtitleFont, []string{"自动", "无衬线", "衬线", "等宽"}, "auto", "sans", "serif", "mono"), options("大小", "subtitleSize", v.SubtitleSize, []string{"75%", "100%", "125%", "150%"}, 75, 100, 125, 150), options("效果", "subtitleEffect", v.SubtitleEffect, []string{"默认", "无", "描边", "阴影", "背景"}, "default", "none", "outline", "shadow", "background"))
+		dp := v.SubtitleBottomDp
+		gap := &item{Label: "底部间距"}
+		adjust := func(label string, value int) *item {
+			option := add(label, "configure", map[string]any{"subtitleBottomDp": value})
+			option.Disabled = value < 0 || value > 100
+			return option
+		}
+		gap.Submenu = []*item{
+			{Label: fmt.Sprintf("当前 %d dp", dp), Disabled: true},
+			adjust("增加 1 dp", dp+1), adjust("减少 1 dp", dp-1), adjust("恢复默认（3 dp）", 3),
+		}
+		sub.Submenu = append(sub.Submenu, gap)
 		out = append(out, speed, quality, sub, options("画面比例", "aspect", v.Aspect, []string{"适应", "填满", "拉伸"}, "fit", "fill", "stretch"))
 		sep()
 	}

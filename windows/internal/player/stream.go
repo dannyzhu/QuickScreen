@@ -24,6 +24,15 @@ type Stream struct {
 	closed, needsKey bool
 	dropped          uint64
 	audioClock       func() (uint32, bool)
+	mirror           bool
+	lastPTS          uint32
+	target           time.Time
+}
+
+func NewMirrorStream() *Stream {
+	s := NewStream()
+	s.mirror = true
+	return s
 }
 
 func NewStream() *Stream { s := new(Stream); s.signal = sync.NewCond(&s.mu); return s }
@@ -85,7 +94,35 @@ func (s *Stream) Read(buf []byte) (int, error) {
 			s.signal.Wait()
 			continue
 		}
-		if !waited && len(s.frames) < 4 && s.audioClock != nil {
+		// Annex B has no presentation times for mpv. Space early pictures
+		// using the original sender clock, without delaying audio or Direct.
+		if !waited && s.mirror {
+			now := time.Now()
+			pts := s.frames[0].pts
+			delta := pts - s.lastPTS
+			due := now
+			if !s.target.IsZero() && delta > 0 && delta <= 100 {
+				step := min(delta, 50)
+				if len(s.frames) >= 3 {
+					step = min(step, 16)
+				} else if len(s.frames) == 2 {
+					step = min(step, 24)
+				}
+				due = s.target.Add(time.Duration(step) * time.Millisecond)
+				if due.Before(now.Add(-6 * time.Millisecond)) {
+					due = now
+				}
+			}
+			s.lastPTS, s.target = pts, due
+			if due.After(now) {
+				s.mu.Unlock()
+				time.Sleep(time.Until(due))
+				s.mu.Lock()
+				waited = true
+				continue
+			}
+		}
+		if !waited && !s.mirror && len(s.frames) < 4 && s.audioClock != nil {
 			if pts, ok := s.audioClock(); ok {
 				if delta := int32(s.frames[0].pts - pts); delta > 12 && delta < 200 {
 					s.mu.Unlock()

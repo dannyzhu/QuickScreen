@@ -315,6 +315,7 @@ public final class ReceiverWindow: NSObject, NSWindowDelegate {
         view.setAspect(aspect)
         view.mediaMetrics = controller?.mediaMetrics
         if let controller {
+            view.bindCaptions(controller)
             view.setPaused(controller.pausedByUser)
             controller.onPauseIndicator = { [weak view] in view?.setPaused($0) }
         }
@@ -914,6 +915,21 @@ private final class VideoView: ReceiverSurfaceView {
 
     let hud = ReceiverHUD()
     private let playerLayer = AVPlayerLayer()
+    private var captions: ReceiverCaptions?
+
+    func bindCaptions(_ player: ReceiverPlayer) {
+        let overlay = ReceiverCaptions(player: player)
+        captions = overlay
+        layer?.addSublayer(overlay.text)
+        player.captionOverlay = overlay
+        overlay.attach(player.player.currentItem)
+        overlay.resize(bounds: bounds, scale: window?.backingScaleFactor ?? 2)
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        needsLayout = true
+    }
     weak var mediaMetrics: ReceiverMediaMetrics?
     private var frames: AVPlayerItemVideoOutput?
     private weak var followedItem: AVPlayerItem?
@@ -1153,6 +1169,9 @@ private final class VideoView: ReceiverSurfaceView {
     }
 
     func clear() {
+        captions?.attach(nil)
+        captions?.text.removeFromSuperlayer()
+        captions = nil
         detachFrames()
         pictureSize = nil
         readyObservation = nil
@@ -1197,6 +1216,7 @@ private final class VideoView: ReceiverSurfaceView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         playerLayer.frame = bounds
+        captions?.resize(bounds: bounds, scale: window?.backingScaleFactor ?? 2)
         direct.frame = bounds
         if resumeButton.superlayer != nil {
             let d = min(120, max(42, min(bounds.width, bounds.height) * 0.14))

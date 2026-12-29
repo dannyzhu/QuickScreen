@@ -106,6 +106,7 @@ class WebAdminServer(
     private val pairingApprovedProvider: (() -> Boolean)? = null,
     // null means that the listening receiver does not implement diagnostics.
     private val diagnosticsAvailable: () -> Boolean? = { null },
+    private val discoveryStatus: () -> DiscoveryStatus = { DiscoveryStatus() },
 ) {
     private data class WsClientSession(
         val session: DefaultWebSocketServerSession,
@@ -240,6 +241,9 @@ class WebAdminServer(
                             maxRes = coordinator.maxResolution(),
                             codecCaps = coordinator.codecCapabilities(),
                             supportedCodecs = coordinator.supportedCodecsList(),
+                            discoveryProbe = snap.state == CastState.IDLE && discoveryStatus().let {
+                                it.backend == "local" && !it.busy && "AIRPLAY" in it.registered
+                            },
                             diagnosticsSupported = diagnostics != null,
                             diagnosticsV1 = diagnostics == true && cfg.security.diagnosticsEnabled &&
                                 snap.state == CastState.IDLE,
@@ -363,6 +367,12 @@ class WebAdminServer(
                 }
 
                 // Protected REST endpoints
+                get("/api/v1/discovery") {
+                    if (!call.requireAuthorized(requirePairing = false)) return@get
+                    call.response.headers.append("Cache-Control", "no-store")
+                    call.respond(discoveryStatus())
+                }
+
                 get("/api/v1/config") {
                     if (!call.requireAuthorized(requirePairing = false)) return@get
                     call.respond(currentConfigResponse())
@@ -1139,6 +1149,9 @@ class WebAdminServer(
                 autoStartOnBoot = sys.autoStartOnBoot ?: cfg.system.autoStartOnBoot,
                 keepScreenOn = sys.keepScreenOn ?: cfg.system.keepScreenOn,
                 oledPixelShift = sys.oledPixelShift ?: cfg.system.oledPixelShift,
+                airPlayResolution = sys.airPlayResolution ?: cfg.system.airPlayResolution,
+                airPlayFps = sys.airPlayFps ?: cfg.system.airPlayFps,
+                discoveryMode = sys.discoveryMode ?: cfg.system.discoveryMode,
                 showDiagnosticsHud = sys.showDiagnosticsHud ?: cfg.system.showDiagnosticsHud,
                 webPort = sys.webPort ?: cfg.system.webPort,
                 controlPort = sys.controlPort ?: cfg.system.controlPort,

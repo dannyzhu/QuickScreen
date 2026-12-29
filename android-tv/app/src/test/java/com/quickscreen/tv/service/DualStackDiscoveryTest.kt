@@ -1,5 +1,6 @@
 package com.quickscreen.tv.service
 
+import com.quickscreen.tv.config.DiscoveryMode
 import java.net.InetAddress
 import javax.jmdns.impl.DNSOutgoing
 import javax.jmdns.impl.DNSRecord
@@ -39,5 +40,26 @@ class DualStackDiscoveryTest {
         val query = response(flags = 0)
         addLocalIpv6(query, name, listOf(v6))
         assertEquals(1, query.numberOfAnswers)
+    }
+
+    @Test fun addressPolicyWithdrawsStaleAAAAAndKeepsIPv4DuringDegradation() {
+        val policy = DiscoveryAddresses()
+        fun advertise(mode: DiscoveryMode, fallback: Boolean = false, stable: Boolean = false,
+                      idle: Boolean = true): Int? {
+            val packet = response()
+            policy.update(mode, fallback, stable, idle)
+            policy.append(packet, name, listOf(v4, v6))
+            assertEquals(1, packet.allAnswers.filterIsInstance<DNSRecord.IPv4Address>().size)
+            return packet.allAnswers.filterIsInstance<DNSRecord.IPv6Address>().singleOrNull()?.getTTL()
+        }
+        assertEquals(120, advertise(DiscoveryMode.AUTO))
+        assertEquals(120, advertise(DiscoveryMode.IPV4_ONLY, idle = false))
+        assertEquals(0, advertise(DiscoveryMode.IPV4_ONLY))
+        assertEquals(null, advertise(DiscoveryMode.IPV4_ONLY, stable = true))
+        assertEquals(null, advertise(DiscoveryMode.PREFER_IPV4))
+        assertEquals(120, advertise(DiscoveryMode.PREFER_IPV4, stable = true))
+        assertEquals(0, advertise(DiscoveryMode.AUTO, fallback = true))
+        assertEquals(null, advertise(DiscoveryMode.AUTO, fallback = true))
+        assertEquals(120, advertise(DiscoveryMode.AUTO))
     }
 }

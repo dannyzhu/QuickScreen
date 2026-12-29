@@ -79,3 +79,32 @@ func checkAirPlayHandoff(t *testing.T, mode string) {
 		}
 	}
 }
+
+func TestMirrorRetryOnlyStepsDownAfterFailedStart(t *testing.T) {
+	v := State{Settings: defaults(), Current: &Screen{ID: "main", Width: 5120, Height: 2880, Hz: 60}}
+	v.AirPlayResolution = "5k"
+	var r mirrorRetry
+	if r.next(v) != "5120 2880 30" {
+		t.Fatal("initial offer")
+	}
+	r.finish(1, false)
+	if r.next(v) != "5120 2880 30" {
+		t.Fatal("short connection")
+	}
+	r.finish(3, true)
+	if r.next(v) != "5120 2880 30" {
+		t.Fatal("working mirror")
+	}
+	r.finish(2, false)
+	if r.next(v) != "3840 2160 60" {
+		t.Fatal("first fallback")
+	}
+	r.finish(2, false)
+	if r.next(v) != "1920 1080 60" {
+		t.Fatal("compatibility fallback")
+	}
+	v.Current.ID = "other"
+	if r.next(v) != "5120 2880 30" {
+		t.Fatal("new monitor")
+	}
+}

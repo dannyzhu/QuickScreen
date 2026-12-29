@@ -51,6 +51,8 @@ import com.quickscreen.tv.ui.TvNetworkTransport
 import com.quickscreen.tv.ui.sanitizeWifiSsid
 import com.quickscreen.tv.update.ApkInstaller
 import com.quickscreen.tv.web.WebAdminServer
+import com.quickscreen.tv.web.DiscoveryStatus
+import com.quickscreen.tv.config.DiscoveryMode
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -92,6 +94,8 @@ internal data class HardwareVideoCodecCap(
     val maxHeight: Int,
     val maxFpsAt4K: Int,
     val maxFpsAt1080p: Int,
+    val maxFpsAtDisplay: Int = 0,
+    val supportedRate: ((Int, Int) -> Int)? = null,
 )
 
 internal fun resolveSingleCodecCapability(
@@ -103,19 +107,17 @@ internal fun resolveSingleCodecCapability(
     if (cap.maxWidth <= 0 || cap.maxHeight <= 0) return null
     val capLong = maxOf(cap.maxWidth, cap.maxHeight)
     val capShort = minOf(cap.maxWidth, cap.maxHeight)
-    val canDecodeAbove1080p = capLong >= 3840 && capShort >= 2160 && cap.maxFpsAt4K > 0
-    return if ((dispW > 1920 || dispH > 1088) && canDecodeAbove1080p) {
-        val effW = minOf(dispW, capLong).coerceAtLeast(1280)
-        val effH = minOf(dispH, capShort).coerceAtLeast(720)
-        val effFps = minOf(dispHz, cap.maxFpsAt4K).coerceIn(24, 120)
-        Triple(effW, effH, effFps)
-    } else {
-        if (cap.maxFpsAt1080p <= 0) return null
-        val effW = minOf(dispW, 1920, capLong).coerceAtLeast(1280)
-        val effH = minOf(dispH, 1080, capShort).coerceAtLeast(720)
-        val effFps = minOf(dispHz, cap.maxFpsAt1080p).coerceIn(24, 120)
-        Triple(effW, effH, effFps)
+    if (cap.maxFpsAtDisplay >= 24 && dispW <= capLong && dispH <= capShort) {
+        return Triple(dispW, dispH, minOf(dispHz, cap.maxFpsAtDisplay))
     }
+    // Width and height maxima can describe mutually exclusive decoder modes.
+    for ((long, short, rate) in listOf(Triple(3840,2160,cap.maxFpsAt4K), Triple(1920,1080,cap.maxFpsAt1080p))) {
+        if (rate < 24 || long > capLong || short > capShort) continue
+        val (w,h) = fitPanel(dispW, dispH, long, short)
+        val verified = cap.supportedRate?.invoke(w,h) ?: rate
+        if (verified >= 24) return Triple(w,h,minOf(dispHz, verified))
+    }
+    return null
 }
 
 internal fun resolvePerCodecCapabilities(
@@ -124,8 +126,8 @@ internal fun resolvePerCodecCapabilities(
     displayRefreshHz: Int,
     decoderCaps: List<HardwareVideoCodecCap>,
 ): Map<String, Triple<Int, Int, Int>> {
-    val dispW = maxOf(displayWidth, displayHeight).coerceIn(1280, 3840)
-    val dispH = minOf(displayWidth, displayHeight).coerceIn(720, 2160)
+    val dispW = maxOf(displayWidth, displayHeight).coerceIn(1280, 8192)
+    val dispH = minOf(displayWidth, displayHeight).coerceIn(720, 4320)
     val dispHz = displayRefreshHz.coerceIn(24, 120)
     if (decoderCaps.isEmpty()) return emptyMap()
 
@@ -188,8 +190,8 @@ internal fun intersectDisplayAndDecoderCapabilities(
     displayRefreshHz: Int,
     decoderCaps: List<HardwareVideoCodecCap>,
 ): Triple<Int, Int, Int> {
-    val dispW = maxOf(displayWidth, displayHeight).coerceIn(1280, 3840)
-    val dispH = minOf(displayWidth, displayHeight).coerceIn(720, 2160)
+    val dispW = maxOf(displayWidth, displayHeight).coerceIn(1280, 8192)
+    val dispH = minOf(displayWidth, displayHeight).coerceIn(720, 4320)
     val dispHz = displayRefreshHz.coerceIn(24, 120)
     if (decoderCaps.isEmpty()) {
         return Triple(dispW, dispH, dispHz)
@@ -273,6 +275,7 @@ class QuickScreenForegroundService : Service() {
             address = { detectLanIpv4() },
             idle = { ::coordinator.isInitialized && discoveryIdle() },
             refreshLock = ::renewMulticastLock,
+            mode = { configRepository.current.system.discoveryMode },
         )
 
         renewMulticastLock()
@@ -367,6 +370,7 @@ class QuickScreenForegroundService : Service() {
 
         // A sticky service can be recreated without any activity.
         coordinator.updateAppForeground(ActiveRuntime.visible)
+        videoDecoder.mirrorSessionActive = { coordinator.state.value.state == CastState.CASTING_AP_MIRROR }
         uxPlayBridge = UxPlayBridge(
             coordinator = coordinator,
             videoDecoder = videoDecoder,
@@ -417,10 +421,19 @@ class QuickScreenForegroundService : Service() {
         }
 
         // Sync initial PIN into AirPlay engine before starting so DNS-SD advertises accurate pw flag (E3)
+        activeDisplay.value = displayCaps
+        applyMirrorOffer(displayCaps)
         uxPlayBridge.updatePin(coordinator.currentRequiredPin())
         val airplayStarted = uxPlayBridge.start(cfg.resolvedBroadcastName(), cfg.deviceId)
         if (!airplayStarted) {
             Log.w(TAG, "UxPlay AirPlay engine failed to start")
+        }
+        serviceScope.launch {
+            combine(activeDisplay, configRepository.configFlow, coordinator.state) { caps, config, session ->
+                // Keep the current session and video handoff on their negotiated mode.
+                if (session.state == CastState.IDLE) Triple(caps, config.system.airPlayResolution, config.system.airPlayFps)
+                else null
+            }.distinctUntilChanged().collect { it?.first?.let(::applyMirrorOffer) }
         }
         val selfTestOk = uxPlayBridge.selfTestCallbacks()
         if (selfTestOk) {
@@ -557,7 +570,7 @@ class QuickScreenForegroundService : Service() {
         runCatching { if (old?.isHeld == true) old.release() }
     }
 
-    private fun discoveryIdle() = !destroyed && coordinator.state.value.state == CastState.IDLE
+    private fun discoveryIdle() = !destroyed && coordinator.state.value.state == CastState.IDLE && pairingRegistry.pendingRequests.value.isEmpty()
 
     private fun advertisedServices(): Map<DiscoveryService, DiscoveryEndpoint?> = buildMap {
         if (coreBridge.isListening) put(DiscoveryService.DIRECT, directPublishedName?.let { DiscoveryEndpoint(it, coreBridge.boundTcpPort) })
@@ -568,12 +581,25 @@ class QuickScreenForegroundService : Service() {
         }
     }
 
+    @Volatile private var localDiscoveryCheck = "pending"
+
+    internal fun discoveryStatus(): DiscoveryStatus {
+        val current = nsdManager?.status() ?: DiscoveryStatus()
+        return current.copy(
+            busy = !discoveryIdle(),
+            local = localDiscoveryCheck,
+            registered = advertisedServices().filterValues { it != null }.keys.map { it.name },
+            lockHeld = if (discoveryOnWifi) multicastLock?.isHeld == true else null,
+        )
+    }
+
     private fun startDiscoveryMonitor() {
         val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
         serviceScope.launch(Dispatchers.IO) {
             val evidence = DiscoveryEvidence()
             var lastProbeSummary = ""
             val watchdog = DiscoveryWatchdog()
+            var lastPolicy = configRepository.current.system.discoveryMode
             var nextProbe = SystemClock.elapsedRealtime() + 20_000L
             var lastTick = SystemClock.elapsedRealtime()
             while (isActive && !destroyed) {
@@ -606,6 +632,12 @@ class QuickScreenForegroundService : Service() {
                         val failed = if (replies == null || lockMissing) services.keys - registered.keys else {
                             evidence.missing("$link/$path", services.keys, registered.keys, silent, resolved)
                         }
+                        localDiscoveryCheck = when {
+                            failed.isNotEmpty() -> "missing"
+                            replies == null || registered.isEmpty() -> "pending"
+                            resolved.containsAll(registered.keys) -> "ok"
+                            else -> "partial"
+                        }
                         if (BuildConfig.DEBUG) {
                             val summary = "path=$path registered=${registered.keys} local=${registered.keys - silent} resolved=$resolved failed=$failed"
                             if (summary != lastProbeSummary) Log.d(TAG, "Discovery check $summary")
@@ -613,14 +645,27 @@ class QuickScreenForegroundService : Service() {
                         }
                         failed
                     } else null
-                    val repair = watchdog.sample(
+                    val planned = watchdog.sample(
                         now, link, discoveryIdle(), missing, wifi,
                         selfAnnouncing = nsdManager?.selfAnnouncing == true,
                         canSwitch = canSwitch,
                     )
+                    val policy = configRepository.current.system.discoveryMode
+                    val repair = when {
+                        planned != null -> planned
+                        link == null || !discoveryIdle() || path == null -> null
+                        policy != lastPolicy && (path == DiscoveryPath.SYSTEM || (!wifi && policy == DiscoveryMode.AUTO)) ->
+                            DiscoveryRepair(DiscoveryService.entries.toSet(), "policy")
+                        nsdManager?.rebuildRequested == true -> DiscoveryRepair(DiscoveryService.entries.toSet(), "rebuild")
+                        else -> { lastPolicy = policy; null }
+                    }
                     if (repair != null && ip == detectLanIpv4() && network == cm?.activeNetwork) {
                         withContext(Dispatchers.Main) {
-                            if (discoveryIdle() && path == nsdManager?.path) refreshDiscovery(repair, wifi)
+                            if (discoveryIdle() && path == nsdManager?.path &&
+                                (repair.reason != "rebuild" || nsdManager?.rebuildRequested == true)) {
+                                if (repair.reason == "policy") lastPolicy = policy
+                                refreshDiscovery(repair, wifi)
+                            }
                         }
                     }
                 } catch (e: Exception) {
@@ -634,6 +679,8 @@ class QuickScreenForegroundService : Service() {
 
     private fun refreshDiscovery(repair: DiscoveryRepair, wifi: Boolean) {
         if (wifi) renewMulticastLock()
+        localDiscoveryCheck = "pending"
+        if (repair.reason in setOf("rebuild", "switch", "missing")) nsdManager?.noteRepair(repair.reason)
         if (repair.services.size == DiscoveryService.entries.size) nsdManager?.reset(repair.reason)
         // Once reset has been queued, complete the batch or a cast starting between
         // registrations can leave one of the services unpublished until the next repair.
@@ -783,6 +830,7 @@ class QuickScreenForegroundService : Service() {
 
     fun refreshDisplayResolution() {
         val caps = detectTvDisplayCapabilities()
+        activeDisplay.value = caps
         publishOutputPixels(caps.output)
         val (w, h, fps) = caps.displaySpec
         if (::coordinator.isInitialized) {
@@ -829,8 +877,25 @@ class QuickScreenForegroundService : Service() {
 
     override fun onBind(intent: Intent?): IBinder? = null
 
+    private val activeDisplay = kotlinx.coroutines.flow.MutableStateFlow<TvDisplayCapabilities?>(null)
+    @Volatile internal var airPlayOffer = MirrorOffer(1920, 1080, 30)
+        private set
+
+    private fun applyMirrorOffer(caps: TvDisplayCapabilities) {
+        val offer = mirrorOffer(configRepository.current.system, caps.output) { w, h ->
+            // On mixed-capability TVs the sender might still send AVC. Do
+            // not infer a 4K AVC decoder from the presence of a HEVC one.
+            caps.decoders.filter { it.codec == "h264" }.maxOfOrNull {
+                it.supportedRate?.invoke(w, h) ?: 0
+            } ?: 0
+        }
+        uxPlayBridge.configureMirror(offer.width, offer.height, offer.fps)
+        airPlayOffer = offer
+    }
+
     private data class TvDisplayCapabilities(
         val output: Triple<Int, Int, Int>,
+        val decoders: List<HardwareVideoCodecCap>,
         val displaySpec: Triple<Int, Int, Int>,
         val codecCaps: String,
         val supportedCodecs: List<String>,
@@ -859,10 +924,10 @@ class QuickScreenForegroundService : Service() {
                 dm.widthPixels to dm.heightPixels
             }
         }
-        val longEdge = maxOf(w, h).coerceIn(1280, 3840)
-        val shortEdge = minOf(w, h).coerceIn(720, 2160)
+        val longEdge = maxOf(w, h).coerceIn(1280, 8192)
+        val shortEdge = minOf(w, h).coerceIn(720, 4320)
         val fps = (best?.refreshRate?.roundToInt() ?: 60).coerceIn(24, 120)
-        val decoderCaps = queryHardwareVideoDecoderCaps()
+        val decoderCaps = queryHardwareVideoDecoderCaps(longEdge, shortEdge)
         val perCodec = resolvePerCodecCapabilities(
             displayWidth = longEdge,
             displayHeight = shortEdge,
@@ -870,7 +935,7 @@ class QuickScreenForegroundService : Service() {
             decoderCaps = decoderCaps,
         )
         val unified = perCodec["h265"] ?: perCodec["h264"] ?: perCodec.values.firstOrNull()
-            ?: Triple(longEdge, shortEdge, fps)
+            ?: Triple(1920, 1080, minOf(fps, 60))
         // Current HDMI mode can differ from the best supported mode and the UI surface.
         @Suppress("DEPRECATION")
         val output = runCatching {
@@ -884,13 +949,14 @@ class QuickScreenForegroundService : Service() {
         }.getOrNull() ?: Triple(w, h, fps)
         return TvDisplayCapabilities(
             output = output,
+            decoders = decoderCaps,
             displaySpec = unified,
             codecCaps = formatCodecCapabilities(perCodec),
             supportedCodecs = resolveSupportedCodecOrder(perCodec),
         )
     }
 
-    private fun queryHardwareVideoDecoderCaps(): List<HardwareVideoCodecCap> {
+    private fun queryHardwareVideoDecoderCaps(displayW: Int, displayH: Int): List<HardwareVideoCodecCap> {
         val targets = listOf(
             MediaFormat.MIMETYPE_VIDEO_HEVC to "h265",
             MediaFormat.MIMETYPE_VIDEO_AVC to "h264",
@@ -941,12 +1007,18 @@ class QuickScreenForegroundService : Service() {
                 } else {
                     runCatching { videoCaps.supportedFrameRates.upper.toInt() }.getOrDefault(60)
                 }
+                fun rateFor(w: Int, h: Int): Int = runCatching {
+                    if (!videoCaps.isSizeSupported(w, h)) 0
+                    else videoCaps.getSupportedFrameRatesFor(w, h).upper.toInt()
+                }.getOrDefault(0)
                 results += HardwareVideoCodecCap(
                     codec = codecLabel,
                     maxWidth = maxW,
                     maxHeight = maxH,
                     maxFpsAt4K = fps4k,
                     maxFpsAt1080p = fps1080,
+                    maxFpsAtDisplay = rateFor(displayW, displayH),
+                    supportedRate = ::rateFor,
                 )
             }
         }
@@ -986,6 +1058,7 @@ class QuickScreenForegroundService : Service() {
                 maxWallpaperHeightProvider = { detectTvDisplayResolution().second },
                 controlPortProvider = { boundDirectPort },
                 diagnosticsAvailable = { coreBridge.diagnosticsAvailable },
+                discoveryStatus = ::discoveryStatus,
                 apkInstallTrigger = { apkPath -> apkInstaller.launchSystemInstaller(apkPath) },
                 staticAssetsProvider = assetLoader,
                 host = "0.0.0.0",

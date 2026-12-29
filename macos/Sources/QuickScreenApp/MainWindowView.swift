@@ -16,8 +16,8 @@ struct MainWindowView: View {
                 return min(fit.width, fit.height) > 1080
             }
             return presetBinding.wrappedValue.pixelWidth > 1920
-        case .mirror: return mirrorResolutionBinding.wrappedValue == .uhd4K
-        default: return windowResolutionBinding.wrappedValue == .uhd4K
+        case .mirror: return mirrorResolutionBinding.wrappedValue != .hd1080p
+        default: return windowResolutionBinding.wrappedValue != .hd1080p
         }
     }
 
@@ -377,7 +377,7 @@ struct MainWindowView: View {
                                 }
                                 .labelsHidden()
                                 .disabled(allowedExtendPresets.count <= 1)
-                                if let spec = effectiveCapabilityDevice?.resolutionSpec, allowedExtendPresets.count <= 1 {
+                                if let spec = effectiveCapabilityDevice?.screenSpec, allowedExtendPresets.count <= 1 {
                                     Text("当前电视最高支持 \(spec.dimensionsText)，已自动限制清晰度上限以避免浪费带宽。")
                                         .font(.caption2)
                                         .foregroundStyle(.secondary)
@@ -427,7 +427,7 @@ struct MainWindowView: View {
                                     }
                                 }
                                 .pickerStyle(.segmented)
-                            } else if let spec = effectiveCapabilityDevice?.resolutionSpec {
+                            } else if let spec = effectiveCapabilityDevice?.screenSpec {
                                 Text("清晰度上限：\(spec.compactLabel)（已匹配目标电视分辨率，避免浪费带宽）")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
@@ -435,7 +435,7 @@ struct MainWindowView: View {
                             }
                             Text(
                                 castController.mirrorAspectMode == .fit16x9
-                                    ? "电脑屏幕将临时切换为 16:9（上下留黑边），画面零拉伸，断开或切回后自动恢复。"
+                                    ? "临时切换为 16:9，最高 4K，断开后自动恢复。更高分辨率请选保持原屏比例。"
                                     : "电脑屏幕保持原分辨率不变，电视端等比居中显示（左右留窄黑边），画面零拉伸。"
                             )
                             .font(.caption2)
@@ -452,7 +452,7 @@ struct MainWindowView: View {
                                     }
                                 }
                                 .pickerStyle(.segmented)
-                            } else if let spec = effectiveCapabilityDevice?.resolutionSpec {
+                            } else if let spec = effectiveCapabilityDevice?.screenSpec {
                                 Text("清晰度上限：\(spec.compactLabel)（已匹配目标电视分辨率，避免浪费带宽）")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
@@ -493,7 +493,13 @@ struct MainWindowView: View {
                             }
                         }
                         .pickerStyle(.segmented)
-                        let qualitySpec = effectiveCapabilityDevice?.resolutionSpec
+                        let qualitySpec = effectiveCapabilityDevice.map { device in
+                            if castController.selectedMode == .extend,
+                               let fit = castController.desktopFit(for: device) {
+                                return DeviceResolutionSpec(width: fit.width, height: fit.height)
+                            }
+                            return device.screenSpec
+                        }
                         Text(
                             castController.qualityTier.detailDescription(
                                 maxWidth: qualitySpec?.width ?? 3840,
@@ -686,7 +692,7 @@ struct MainWindowView: View {
         } else {
             statusText = "空闲就绪"
         }
-        return "\(target.resolutionSpec.compactLabel) · \(target.host):\(String(target.port)) · \(statusText)"
+        return "\(target.screenSpec.compactLabel) · \(target.host):\(String(target.port)) · \(statusText)"
     }
 
     private var isTargetLockedBusy: Bool {
@@ -1049,14 +1055,14 @@ struct DesktopFitControls: View {
 
     var selection: Resolution.ID {
         let edge = controller.desktopShortEdge
-        return edge == 0 || edge == 2160 ? .maximum(controller.desktopScale) : .reduced(edge)
+        return edge == 0 ? .maximum(controller.desktopScale) : .reduced(edge)
     }
 
     var resolutions: [Resolution] {
         guard let maximum = target.fit(cap: cap) else { return [] }
         let pixels = "\(maximum.width)×\(maximum.height)"
-        let prefix = max(maximum.width, maximum.height) == 3840 && min(maximum.width, maximum.height) == 2160
-            ? "4K " : ""
+        let spec = DeviceResolutionSpec(width: maximum.width, height: maximum.height)
+        let prefix = spec.supports4K ? spec.tierBadge + " " : ""
         var result = [Resolution(shortEdge: 0, scale: 0, title: "自动匹配 · \(pixels)")]
         for scale in [200, 150] {
             guard let mode = target.fit(cap: cap, scalePercent: scale) else { continue }
@@ -1064,10 +1070,19 @@ struct DesktopFitControls: View {
             result.append(Resolution(shortEdge: 0, scale: scale, title: label))
         }
         result.append(Resolution(shortEdge: 0, scale: 100, title: "\(prefix)原生 1:1 · \(pixels)"))
-        for edge in [1440, 1080] where min(maximum.width, maximum.height) > edge || controller.desktopShortEdge == edge {
+        var reduced: [DeviceResolutionSpec: Int] = [:]
+        for edge in [2160, 1440, 1080] {
             if let mode = target.fit(cap: cap, shortEdge: edge) {
-                let label = "\(mode.width)×\(mode.height) · \(edge == 1080 ? "低延迟" : "均衡")"
-                result.append(Resolution(shortEdge: edge, scale: controller.desktopScale, title: label))
+                guard mode.width < maximum.width || mode.height < maximum.height || controller.desktopShortEdge == edge else { continue }
+                let key = DeviceResolutionSpec(width: mode.width, height: mode.height)
+                let label = "\(mode.width)×\(mode.height) · \(edge == 1080 ? "低延迟" : edge == 2160 ? "4K 上限" : "均衡")"
+                let option = Resolution(shortEdge: edge, scale: controller.desktopScale, title: label)
+                if let index = reduced[key] {
+                    if controller.desktopShortEdge == edge { result[index] = option }
+                } else {
+                    reduced[key] = result.count
+                    result.append(option)
+                }
             }
         }
         return result
@@ -1112,6 +1127,10 @@ struct DesktopFitControls: View {
                 Text(verbatim: info)
                     .font(compact ? .caption2 : .caption).foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
+                if controller.desktopShortEdge == 0 && (active.width < target.width - 1 || active.height < target.height - 1) {
+                    Text("受当前设备或编解码能力限制，已按目标屏比例降低输出分辨率。")
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
                 if !compact {
                     let backing = "\(mode.backingPixelWidth)×\(mode.backingPixelHeight)"
                     let render = preview ? "" : " · \(mode.isHiDPI ? "Retina 2× " : "")渲染 \(backing)"
@@ -1185,13 +1204,13 @@ struct DeviceCardRow: View {
                     }
                 }
                 HStack(spacing: 6) {
-                    Text(device.resolutionSpec.compactLabel)
+                    Text(device.screenSpec.compactLabel)
                         .font(.caption2.weight(.medium).monospacedDigit())
-                        .foregroundStyle(device.resolutionSpec.supports4K ? .green : .secondary)
+                        .foregroundStyle(device.screenSpec.supports4K ? .green : .secondary)
                         .padding(.horizontal, 5)
                         .padding(.vertical, 1)
                         .background(
-                            device.resolutionSpec.supports4K ? Color.green.opacity(0.15) : Color.secondary.opacity(0.14),
+                            device.screenSpec.supports4K ? Color.green.opacity(0.15) : Color.secondary.opacity(0.14),
                             in: RoundedRectangle(cornerRadius: 4)
                         )
                         .fixedSize()

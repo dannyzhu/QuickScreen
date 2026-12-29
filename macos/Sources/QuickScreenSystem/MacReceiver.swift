@@ -2,6 +2,7 @@ import Foundation
 import CoreBridge
 import QuickScreenKit
 import Observation
+import VideoToolbox
 
 /// One foreground receiver. Session identifiers and sender names never enter the standby UI.
 @MainActor @Observable
@@ -60,6 +61,8 @@ public final class MacReceiver {
         }
         public var diagnostics = false
         public var airPlay = true
+        public var airPlayResolution = "auto"
+        public var airPlayFPS = "auto"
         public var dlna = true
         public var dynamicPin = false
         public var debug = false
@@ -167,6 +170,8 @@ public final class MacReceiver {
               ["none", "pan", "breathe", "both"].contains(value.wallpaperMotion),
               ["classic", "minimal", "meeting"].contains(value.template),
               ["fit", "fill", "stretch"].contains(value.aspect),
+              ["auto", "1080p", "2k", "4k", "5k"].contains(value.airPlayResolution),
+              ["auto", "30", "60"].contains(value.airPlayFPS),
               (40...120).contains(value.loadingScalePct),
               (0...100).contains(value.volume), value.wallpaperInterval == 0 || (5...3600).contains(value.wallpaperInterval),
               ["dark", "light", "auto"].contains(value.cardTheme),
@@ -366,6 +371,13 @@ public final class MacReceiver {
 
     private func advertise() {
         endpoint?.displayPixels = displayState.current.map { "\($0.width)x\($0.height)@\($0.hz)" }
+        // max_res describes the current output. Codec ceilings stay valid if
+        // the authenticated session later moves to a different display.
+        let avc = DeviceResolutionSpec(width: 3840, height: 2160)
+        let hevc = VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC) ? DisplayTarget.pixelLimit : avc
+        let fit = displayState.current?.fit(cap: hevc)
+        endpoint?.maxResolution = fit.map { "\($0.width)x\($0.height)@\($0.hz)" } ?? "3840x2160@60"
+        endpoint?.codecCapabilities = "h265:\(hevc.width)x\(hevc.height)@60,h264:3840x2160@60"
         endpoint?.isBusy = busy
         announcement.update(endpoint)
     }
@@ -409,7 +421,7 @@ public final class MacReceiver {
                 "device_id": d.id, "room_name": self.settings.broadcastName, "lan_ip": d.host,
                 "control_port": d.port, "web_port": d.webPort ?? 0, "app_version": d.appVersion,
                 "cast_state": self.sending ? "BUSY" : (self.connected || self.external) ? "CASTING" : "IDLE",
-                "max_res": d.maxResolution, "supported_codecs": ["h264", "h265"],
+                "max_res": d.maxResolution, "codec_caps": d.codecCapabilities, "supported_codecs": ["h264", "h265"],
                 "diagnostics_supported": true, "diagnostics_v1": self.settings.diagnostics && !self.busy,
                 "diagnostics_pin_required": d.requiresPin, "platform": "macos"
             ]

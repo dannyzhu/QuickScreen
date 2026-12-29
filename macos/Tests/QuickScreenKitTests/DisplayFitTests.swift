@@ -29,7 +29,9 @@ final class DisplayFitTests: XCTestCase {
         XCTAssertEqual(auto.logicalWidth, 2560)
         XCTAssertEqual(auto.logicalHeight, 1440)
         XCTAssertEqual(auto.preset.backingPixelWidth, 5120)
-        XCTAssertEqual(auto.preset.pixelWidth,3840)
+        XCTAssertEqual(auto.preset.pixelWidth,5120)
+        XCTAssertEqual(target.fit(shortEdge: 2160)?.width,3840)
+        XCTAssertEqual(target.fit(cap: .init(width: 3840,height: 2160))?.width,3840)
         let wide = DisplayTarget(id:"wide",width:3440,height:1440,logicalWidth:3440,logicalHeight:1440,hz:75)
         let scaled = try XCTUnwrap(wide.fit(shortEdge:1080, scalePercent:200))
         XCTAssertEqual(scaled.width,2580)
@@ -41,8 +43,9 @@ final class DisplayFitTests: XCTestCase {
     }
 
     func testAutomaticDesktopFitsActiveMonitorInsteadOfTheWindow() throws {
-        for (w,h,x,y) in [(5120,2880,3840,2160),(3456,2234,3342,2160),(3440,1440,3440,1440),
-                           (5120,1440,3840,1080),(2560,1600,2560,1600),(2880,5120,2160,3840),
+        for (w,h,x,y) in [(5120,2880,5120,2880),(3456,2234,3456,2234),(3440,1440,3440,1440),
+                           (5120,1440,5120,1440),(2560,1600,2560,1600),(2880,5120,2880,5120),
+                           (6016,3384,6016,3384),(7680,4320,7680,4320),(5121,2881,5120,2880),
                            (1440,2560,1440,2560),(1600,1200,1600,1200)] {
             let target = DisplayTarget(id:"test",width:w,height:h,logicalWidth:w,logicalHeight:h,hz:120)
             let fit = try XCTUnwrap(target.fit())

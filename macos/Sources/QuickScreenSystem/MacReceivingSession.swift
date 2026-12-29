@@ -4,6 +4,7 @@ import CoreVideo
 import Foundation
 import Observation
 import QuickScreenKit
+import VideoToolbox
 
 @MainActor @Observable
 public final class MacReceivingSession {
@@ -32,6 +33,9 @@ public final class MacReceivingSession {
     @ObservationIgnored private var appliedMute: Bool?
     public let display: ReceiverWindow
     private var route = ReceiverDisplayRoute()
+    private var mirrorTarget: DisplayTarget?
+    private var mirrorFallback: String?
+    private var failedMirrorKeys = 0
     private let lastScreenFile: URL
     @ObservationIgnored var readMonitors: @MainActor () -> [ReceiverMonitor] = ReceiverMonitor.connected
     @ObservationIgnored private var displayChange: Task<Void, Never>?
@@ -52,6 +56,18 @@ public final class MacReceivingSession {
             ["id": $0.id, "label": "\($0.name) · \($0.target.width)×\($0.target.height)"]
         }
         service.updateDisplayState(route.state)
+        // Don't renegotiate while mirroring or during a video handoff.
+        // clear() resolves the latest preferences once the session ends.
+        if source != "AirPlay" && route.remote == nil {
+            if mirrorTarget != route.current?.target || !air.isRunning {
+                mirrorTarget = route.current?.target
+                mirrorFallback = nil
+            }
+            var effective = config
+            if let mirrorFallback { effective.airPlayResolution = mirrorFallback }
+            air.configureMirror(.resolve(effective, target: mirrorTarget,
+                                         hardwareHEVC: VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC)))
+        }
         display.followsWindow = config.outputScreen == "auto" && route.remote == nil && remote == nil
         let wasUnavailable = display.screenUnavailable
         display.screenID = route.current?.number ?? UInt32.max
@@ -239,6 +255,11 @@ public final class MacReceivingSession {
         }
         playback.onNeedsKeyFrame = { [weak self] in self?.service.requestKeyFrame() }
         playback.onDropped = { [weak self] pts in self?.streamMetrics.drop(pts) }
+        playback.onDecodeFailure = { [weak self] in self?.streamMetrics.decodeFailures += 1 }
+        playback.onKeyDecodeFailure = { [weak self] in
+            guard let self, self.source == "AirPlay", !self.player.isActive, self.frameCount == 0 else { return }
+            self.failedMirrorKeys += 1
+        }
         playback.onDecoded = { [weak self] pts, time, hardware in
             self?.streamMetrics.decoded(pts, time: time, hardware: hardware)
         }
@@ -270,7 +291,7 @@ public final class MacReceivingSession {
             display.show(player: nil, fullscreen: display.presentation == .fullscreen)
         }
         streamMetrics.video(data.count, codec: codec, key: key, pts: pts)
-        playback.video(data, codec: codec, key: key, config: false, ptsMs: pts)
+        playback.mirrorVideo(data, codec: codec, key: key, ptsMs: pts)
     }
 
     private func adjustRate(_ value: Float) {
@@ -318,6 +339,7 @@ public final class MacReceivingSession {
     }
 
     private func begin(_ name: String) {
+        failedMirrorKeys = 0
         if name != "AirPlay" || player.isActive { cancelHandoff() }
         playback.stop()
         remote.revoke()
@@ -335,7 +357,11 @@ public final class MacReceivingSession {
         if display.window == nil || display.showingStandby {
             display.show(player: nil, fullscreen: display.presentation == .fullscreen)
         }
-        guard display.display(image) else { streamMetrics.drop(); return }
+        guard display.display(image) else {
+            streamMetrics.displayRefusals += 1
+            streamMetrics.drop()
+            return
+        }
         frameCount += 1
         if frameCount == 1 { updateHUD() }
     }
@@ -364,6 +390,13 @@ public final class MacReceivingSession {
     }
 
     private func clear() {
+        if source == "AirPlay", frameCount == 0, failedMirrorKeys >= 2 {
+            let mode = air.mirrorMode
+            let long = max(mode.width, mode.height), short = min(mode.width, mode.height)
+            if long > 3840 || short > 2160 { mirrorFallback = "4k" }
+            else if long > 1920 || short > 1080 { mirrorFallback = "1080p" }
+        }
+        failedMirrorKeys = 0
         prepareHandoff()
         remote.revoke()
         source = ""
@@ -392,9 +425,13 @@ public final class MacReceivingSession {
 
     private func applySettings() {
         let config = service.settings
+        let previous = display.standbyStyle
+        if config.airPlayResolution != previous.airPlayResolution || config.airPlayFPS != previous.airPlayFPS {
+            mirrorFallback = nil
+            failedMirrorKeys = 0
+        }
         routeDisplay()
         updateStandbyPlaylist()
-        let previous = display.standbyStyle
         if previous != config { display.standbyStyle = config }
         if previous.preferredDisplayMode != config.preferredDisplayMode {
             applyPreferredDisplayMode()
@@ -452,13 +489,32 @@ public final class MacReceivingSession {
         } else {
             if let hardware = streamMetrics.hardware {
                 values[6] += hardware ? " · 当前硬解" : " · 当前软解"
+            } else if streamMetrics.hardwareRequestFailed {
+                values[6] += " · 硬解请求失败，使用兼容解码"
+            } else if frameCount > 0 {
+                values[6] += " · 解码方式未知"
             }
             let direct = source == "Direct" ? service : nil
             values += streamMetrics.lines(direct: direct, picture: display.pictureSize, output: frameCount,
-                                          playback: direct?.audioEnabled == true ? playback.playbackStats : nil)
+                                          playback: direct?.audioEnabled == true ? playback.playbackStats : nil,
+                                          catchup: playback.videoCatchupDrops)
         }
-        let text = ReceiverHUD.text(values, standby: idle, direct: source == "Direct" && !player.isActive,
+        var text = ReceiverHUD.text(values, standby: idle, direct: source == "Direct" && !player.isActive,
                                     startup: source == "AirPlay" ? player.startupHUD : nil)
+        if airReady && (idle || (source == "AirPlay" && !player.isActive)) {
+            let mode = air.mirrorMode
+            text += "\n镜像协商: 声明 \(mode.width)×\(mode.height) @\(mode.fps) fps"
+            if mirrorFallback != nil { text += " · 解码兼容回退" }
+            if !idle, frameCount > 0, let size = display.pictureSize, size.width > 0, size.height > 0 {
+                let w = Int(size.width), h = Int(size.height)
+                text += " | 实收 \(w)×\(h)"
+                if let target = route.current?.target {
+                    let fit = min(Double(target.width) / size.width, Double(target.height) / size.height)
+                    text += String(format: " · 适配目标屏 %.2f×", fit)
+                }
+                if w != mode.width || h != mode.height { text += " · 发送尺寸不同" }
+            }
+        }
         if display.debugText != text { display.debugText = text }
     }
 

@@ -428,6 +428,22 @@ input[type=checkbox]{flex-shrink:0}
         <div class="card">
           <h3 data-en="Casting protocols">接收协议</h3>
           <label class="switch-row">AirPlay<input type="checkbox" id="airPlay"></label>
+          <label class="field"><span data-en="AirPlay mirroring resolution">AirPlay 镜像分辨率</span>
+            <select id="airPlayResolution">
+              <option value="auto" data-en="Match display (up to 4K)">自动匹配显示器（最高 4K）</option>
+              <option value="1080p" data-en="1080p · Low latency">1080p · 低延迟</option>
+              <option value="2k" data-en="2K · Balanced">2K · 均衡（1440p）</option>
+              <option value="4k" data-en="4K · High detail">4K · 高清</option>
+              <option value="5k" data-en="5K · Experimental">5K · 实验性</option>
+            </select>
+          </label>
+          <label class="field"><span data-en="Maximum frame rate">镜像最高帧率</span>
+            <select id="airPlayFPS">
+              <option value="auto" data-en="Automatic">自动</option>
+              <option value="30">30 fps</option><option value="60">60 fps</option>
+            </select>
+          </label>
+          <p class="muted" data-en="Reconnect to apply. Automatic mode requests up to 4K at 60 fps. At 5K, automatic frame rate is capped at 30 fps. The sender chooses the codec and actual frame rate. If 5K H.264 stutters, try 4K or use QuickScreen Direct for 5K. Video streaming is unaffected.">保存后重新连接镜像生效。自动模式最高 4K 60 fps。选择 5K 时，自动帧率上限为 30 fps。实际编码和帧率由发送端决定。如果 5K H.264 卡顿，建议改用 4K，或用 QuickScreen Direct 投送 5K。视频直投不受影响。</p>
           <label class="switch-row">DLNA<input type="checkbox" id="dlna"></label>
           <p class="muted warn" id="restricted" data-en="A PIN restricts casting to QuickScreen Direct. AirPlay and DLNA resume according to these preferences when PIN protection is off.">启用 PIN 后仅允许 QuickScreen Direct 投屏。解除 PIN 后将按以上偏好恢复 AirPlay 和 DLNA。</p>
         </div>
@@ -759,7 +775,7 @@ input[type=checkbox]{flex-shrink:0}
     }
   };
   const displayFields = ['presentation', 'displayMode', 'alwaysOnTop', 'allowDisplaySelection', 'outputScreen'];
-  const fields = ['name', 'policy', 'airPlay', 'dlna', ...displayFields, 'aspect', 'loadingScalePct', 'volume', 'muted',
+  const fields = ['name', 'policy', 'airPlay', 'airPlayResolution', 'airPlayFPS', 'dlna', ...displayFields, 'aspect', 'loadingScalePct', 'volume', 'muted',
     ...templateKeys, 'diagnostics', 'dynamicPin', 'debug', 'keepScreenOn', 'controlPort', 'webPort', 'oledPixelShift', 'customBroadcastName', 'showWifiHint', 'wifiSsid'];
   let saving = false, statusPending = false, message = '', debugState = 'idle';
   const debugMessages = {

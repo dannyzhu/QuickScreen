@@ -43,6 +43,8 @@ class WindowsServiceTests(test_receiver.ServiceTests):
             data = read(size)
         finally:
             timeout.cancel()
+        if kind == b"D" and data[:1].isdigit() and data.count(b" ") == 2:
+            return kind, data
         if kind in (b"D", b"N"):
             self.assertIn(b"features=" if kind == b"D" else b"ch=", data)
             return self.event()

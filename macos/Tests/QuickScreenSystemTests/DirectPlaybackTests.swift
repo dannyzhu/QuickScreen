@@ -70,6 +70,54 @@ final class DirectPlaybackTests: XCTestCase {
         XCTAssertEqual(widths, [640, 320])
     }
 
+    func testMirrorSpacesBurstAcrossTimestampWrapAndCancelsTailOnStop() async throws {
+        let player = DirectPlayback()
+        defer { player.stop() }
+        let frame = try synthetic(.h264).reduce(into: Data()) { $0.append($1.annexBData) }
+        var shown = [ContinuousClock.Instant]()
+        player.onFrame = { _ in shown.append(.now) }
+        func send(_ pts: UInt32) {
+            player.mirrorVideo(frame, codec: .h264, key: true, ptsMs: pts)
+        }
+        send(UInt32.max - 20)
+        for _ in 0..<100 where shown.isEmpty { try await Task.sleep(for: .milliseconds(5)) }
+        let first = try XCTUnwrap(shown.first)
+        send(12)
+        send(45)
+        for _ in 0..<100 where shown.count < 3 { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(shown.count, 3)
+        XCTAssertGreaterThanOrEqual(first.duration(to: try XCTUnwrap(shown.last)), .milliseconds(45))
+        send(78)
+        try await Task.sleep(for: .milliseconds(4))
+        player.stop()
+        try await Task.sleep(for: .milliseconds(65))
+        XCTAssertEqual(shown.count, 3)
+    }
+
+    func testMirrorDeliversSixFrameBurstWithoutStarvingNextUpdate() async throws {
+        let player = DirectPlayback()
+        defer { player.stop() }
+        let frame = try synthetic(.h264).reduce(into: Data()) { $0.append($1.annexBData) }
+        var shown = [ContinuousClock.Instant]()
+        var drops = 0
+        player.onFrame = { _ in shown.append(.now) }
+        player.onDropped = { _ in drops += 1 }
+        for i in 0..<6 {
+            player.mirrorVideo(frame, codec: .h264, key: true, ptsMs: UInt32(i * 33))
+        }
+        try await Task.sleep(for: .milliseconds(210))
+        XCTAssertEqual(shown.count, 6)
+        XCTAssertEqual(drops, 0)
+        for (a, b) in zip(shown, shown.dropFirst()) {
+            XCTAssertGreaterThanOrEqual(a.duration(to: b), .milliseconds(10))
+        }
+        let last = ContinuousClock.now
+        player.mirrorVideo(frame, codec: .h264, key: true, ptsMs: 1500)
+        for _ in 0..<80 where shown.count < 7 { try await Task.sleep(for: .milliseconds(2)) }
+        XCTAssertEqual(shown.count, 7)
+        XCTAssertLessThan(last.duration(to: try XCTUnwrap(shown.last)), .milliseconds(50))
+    }
+
     func testMissingConfigRequestsSingleRecoveryFrameAndResumes() async throws {
         let player = DirectPlayback()
         defer { player.stop() }

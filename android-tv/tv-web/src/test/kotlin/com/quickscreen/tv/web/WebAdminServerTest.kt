@@ -130,6 +130,7 @@ class WebAdminServerTest {
         apkUpdateValidator: ApkUpdateValidator = ApkUpdateValidator(),
         configRepository: QuickScreenConfigRepository? = null,
         diagnosticsAvailable: () -> Boolean? = { null },
+        discoveryStatus: () -> DiscoveryStatus = { DiscoveryStatus() },
         block: suspend (baseUrl: String, wsUrl: String, server: WebAdminServer, coordinator: CastSessionCoordinator, client: HttpClient, mdnsNames: MutableList<String>) -> Unit,
     ) = runBlocking {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -147,6 +148,7 @@ class WebAdminServerTest {
         val server = WebAdminServer(
             configRepository = repo,
             diagnosticsAvailable = diagnosticsAvailable,
+            discoveryStatus = discoveryStatus,
             coordinator = coordinator,
             mediaDir = tempDir.resolve("media"),
             updatesDir = tempDir.resolve("updates"),
@@ -185,6 +187,90 @@ class WebAdminServerTest {
         assertTrue(mayEnableDiagnostics(initial, "127.0.0.1"))
         assertTrue(mayEnableDiagnostics(initial.copy(adminPasswordHash = "configured"), "192.168.1.10"))
         assertTrue(mayEnableDiagnostics(initial.copy(managedPairingRequired = true), "192.168.1.10"))
+    }
+
+    @Test
+    fun discoveryProbeAdvertisedOnlyForIdleReadyReceiver(@TempDir tempDir: Path) {
+        var status = DiscoveryStatus()
+        withRunningServer(tempDir, discoveryStatus = { status }) { base, _, _, coordinator, client, _ ->
+            suspend fun allowed(): Boolean {
+                val data = json.parseToJsonElement(client.get("$base/api/v1/bootstrap").bodyAsText()).jsonObject
+                assertFalse(data.containsKey("last_peer_seconds"))
+                return data.getValue("discovery_probe").jsonPrimitive.boolean
+            }
+            assertFalse(allowed())
+            status = DiscoveryStatus(backend = "local", registered = listOf("AIRPLAY"))
+            assertTrue(allowed())
+            status = status.copy(busy = true)
+            assertFalse(allowed())
+            coordinator.requestAirPlayMirror("private-test-sender")
+            status = status.copy(busy = false)
+            assertFalse(allowed())
+        }
+    }
+
+    @Test
+    fun discoveryStatusIsProtectedAndDistinguishesUnknownFromFailure(@TempDir tempDir: Path) {
+        withRunningServer(tempDir) { base, _, _, _, client, _ ->
+            val path = "$base/api/v1/discovery"
+            val response = client.get(path)
+            assertEquals(HttpStatusCode.OK, response.status)
+            val view = json.parseToJsonElement(response.bodyAsText()).jsonObject
+            assertEquals("unknown", view.getValue("reception").jsonPrimitive.content)
+            assertEquals("pending", view.getValue("addresses").jsonPrimitive.content)
+            assertFalse(view.containsKey("remote_address"))
+            client.patch("$base/api/v1/config") {
+                contentType(ContentType.Application.Json)
+                setBody("""{"security":{"new_admin_password":"secret-room-pass"}}""")
+            }
+            assertEquals(HttpStatusCode.Unauthorized, client.get(path).status)
+        }
+    }
+
+    @Test
+    fun mirrorOfferDefaultsAndPersistsOnlySupportedChoices(@TempDir tempDir: Path) {
+        withRunningServer(tempDir) { base, _, _, _, client, _ ->
+            suspend fun system() = json.parseToJsonElement(client.get("$base/api/v1/config").bodyAsText())
+                .jsonObject.getValue("config").jsonObject.getValue("system").jsonObject
+            suspend fun save(res: String, fps: String) = client.patch("$base/api/v1/config") {
+                contentType(ContentType.Application.Json)
+                setBody("""{"system":{"airplay_resolution":"$res","airplay_fps":"$fps"}}""")
+            }.status
+            assertEquals("auto", system().getValue("airplay_resolution").jsonPrimitive.content)
+            assertEquals("auto", system().getValue("airplay_fps").jsonPrimitive.content)
+            for (res in listOf("1080p","2k","4k","5k")) assertEquals(HttpStatusCode.OK, save(res,"60"))
+            assertEquals(HttpStatusCode.BadRequest,save("8k","30"))
+            assertEquals(HttpStatusCode.BadRequest,save("auto","120"))
+        }
+        withRunningServer(tempDir) { base, _, _, _, client, _ ->
+            val saved = json.parseToJsonElement(client.get("$base/api/v1/config").bodyAsText())
+                .jsonObject.getValue("config").jsonObject.getValue("system").jsonObject
+            assertEquals("5k", saved.getValue("airplay_resolution").jsonPrimitive.content)
+            assertEquals("60", saved.getValue("airplay_fps").jsonPrimitive.content)
+        }
+    }
+
+    @Test
+    fun discoveryModePersistsAndRejectsInvalidChanges(@TempDir tempDir: Path) {
+        withRunningServer(tempDir) { base, _, _, _, client, _ ->
+            suspend fun read() = json.parseToJsonElement(client.get("$base/api/v1/config").bodyAsText())
+                .jsonObject.getValue("config").jsonObject.getValue("system").jsonObject
+                .getValue("discovery_mode").jsonPrimitive.content
+            suspend fun change(mode: String) = client.patch("$base/api/v1/config") {
+                contentType(ContentType.Application.Json)
+                setBody("""{"system":{"discovery_mode":"$mode"}}""")
+            }.status
+            assertEquals("auto", read())
+            for (mode in listOf("prefer_ipv4", "ipv4_only")) {
+                assertEquals(HttpStatusCode.OK, change(mode))
+                assertEquals(mode, read())
+            }
+            assertEquals(HttpStatusCode.BadRequest, change("unknown"))
+            assertEquals("ipv4_only", read())
+        }
+        withRunningServer(tempDir) { base, _, _, _, client, _ ->
+            assertTrue(client.get("$base/api/v1/config").bodyAsText().contains("ipv4_only"))
+        }
     }
 
     @Test

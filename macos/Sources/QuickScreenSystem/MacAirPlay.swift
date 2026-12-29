@@ -58,6 +58,16 @@ import CryptoKit
     }
 
     public private(set) var port: UInt16?
+    private(set) var mirrorMode = AirPlayMirrorMode(width: 1920, height: 1080, fps: 60)
+
+    func configureMirror(_ mode: AirPlayMirrorMode) {
+        guard mode != mirrorMode else { return }
+        if isRunning {
+            do { try commands?.write(contentsOf: Data("D \(mode.wireValue)\n".utf8)) }
+            catch { return }
+        }
+        mirrorMode = mode
+    }
     var waitForDecoder: (() async -> Void)?
     public var onVideo: ((Data, Bool, UInt32) -> Void)?
     public var onHEVC: ((Data, Bool, UInt32) -> Void)?
@@ -94,6 +104,9 @@ import CryptoKit
         let input = Pipe(), output = Pipe()
         task.executableURL = executable
         task.arguments = [name, Self.identity()]
+        var environment = ProcessInfo.processInfo.environment
+        environment["QS_MIRROR_MODE"] = mirrorMode.wireValue
+        task.environment = environment
         task.standardInput = input
         task.standardOutput = output
         task.standardError = FileHandle.nullDevice

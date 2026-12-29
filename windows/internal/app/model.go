@@ -333,6 +333,9 @@ func ExtendPresetLabel(id string) string {
 
 // ResolutionPresetLabel returns the localized display title for a MirrorResolutionPreset ID.
 func ResolutionPresetLabel(id string) string {
+	if id == "native" {
+		return "自动匹配目标屏（原生像素）"
+	}
 	switch id {
 	case "1080p":
 		return "1080p 流畅（1920×1080）"

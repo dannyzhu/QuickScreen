@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
+	"os"
+	"path/filepath"
 	"quickscreen/internal/app"
 	"quickscreen/internal/receiver"
 	"strings"
@@ -387,5 +389,67 @@ func TestAirPlayHandoffShowsLoadingWithoutOldVideo(t *testing.T) {
 	v.AirHandoff = false
 	if v.Visible() || waitingForPicture(v) {
 		t.Fatal("disconnected silent receiver did not hide")
+	}
+}
+
+func TestSubtitleBottomMenu(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "settings.json"), []byte(`{"subtitleFont":"mono","subtitleSize":125}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s := receiver.New(dir, "test")
+	defer s.Close()
+	gap := func() []*mygo.MenuItem {
+		v := s.Status()
+		v.OnDemand = true
+		items := outputMenu(v, func(action string, params map[string]any) {
+			if action != "configure" || s.Configure(params) != nil {
+				t.Fatal("subtitle action failed", action, params)
+			}
+		})
+		for _, name := range []string{"字幕", "底部间距"} {
+			var children []*mygo.MenuItem
+			for _, item := range items {
+				if item.Label == name {
+					children = item.Submenu
+				}
+			}
+			if len(children) == 0 {
+				t.Fatal("missing menu", name)
+			}
+			items = children
+		}
+		return items
+	}
+	if gap()[0].Label != "当前 3 dp" || s.Status().SubtitleSize != 125 {
+		t.Fatal("default gap")
+	}
+	click := func(label string) {
+		for _, item := range gap() {
+			if item.Label == label && !item.Disabled {
+				item.Click(item, nil)
+				return
+			}
+		}
+		t.Fatal("missing action", label)
+	}
+	click("增加 1 dp")
+	if gap()[0].Label != "当前 4 dp" {
+		t.Fatal("step up")
+	}
+	for i := 0; i < 4; i++ {
+		click("减少 1 dp")
+	}
+	if gap()[0].Label != "当前 0 dp" || !gap()[2].Disabled {
+		t.Fatal("lower bound")
+	}
+	reopened := receiver.New(dir, "test")
+	defer reopened.Close()
+	if reopened.Status().SubtitleBottomDp != 0 {
+		t.Fatal("zero gap was not saved")
+	}
+	click("恢复默认（3 dp）")
+	if gap()[0].Label != "当前 3 dp" || s.Configure(map[string]any{"subtitleBottomDp": 101}) == nil {
+		t.Fatal("invalid gap")
 	}
 }

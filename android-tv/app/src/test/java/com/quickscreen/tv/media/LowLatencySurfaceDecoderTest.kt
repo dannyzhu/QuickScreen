@@ -13,6 +13,26 @@ import org.junit.Test
 import java.nio.ByteBuffer
 
 class LowLatencySurfaceDecoderTest {
+    @Test fun mirrorBurstSchedulesEarlyPicturesAndRebasesAfterIdle() {
+        val codec = RecordingDecoderCodec(MediaFormat.MIMETYPE_VIDEO_AVC)
+        codec.ready.addAll(listOf(1, 2, 3, 50))
+        val decoder = LowLatencySurfaceDecoder(surfaceValidator = { true }).apply {
+            decoderCodecFactoryForTest = { codec }
+            mirrorSessionActive = { true }
+        }
+        try {
+            decoder.configureAndStart(Surface(SurfaceTexture(0)), codec.mimeType, 3840, 2160)
+            val deadline = System.nanoTime() + 1_000_000_000L
+            while (codec.outputs.size < 4 && System.nanoTime() < deadline) Thread.sleep(5)
+            assertEquals(listOf(1, 2, 3, 50), codec.outputs.filter { it.second }.map { it.first })
+            assertTrue(codec.scheduledMs.getValue(2) in 10L..50L)
+            assertTrue(codec.scheduledMs.getValue(3) in 10L..90L)
+            assertTrue(codec.scheduledMs.getValue(50) <= 2L)
+        } finally {
+            decoder.release(clearCsd = true)
+        }
+    }
+
     @Test fun directCatchesUpToAudioButAlwaysShowsLastDesktopFrame() {
         val codec = RecordingDecoderCodec(MediaFormat.MIMETYPE_VIDEO_AVC)
         codec.ready.addAll(1..9)

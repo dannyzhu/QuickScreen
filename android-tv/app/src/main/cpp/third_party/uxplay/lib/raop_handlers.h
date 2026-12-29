@@ -39,6 +39,11 @@ raop_handler_info(raop_conn_t *conn,
                   char **response_data, int *response_datalen)
 {
     raop_t *raop = conn->raop;
+#ifdef QS_TV_MIRROR_MODE
+    /* QuickScreen: apply the pending display offer on the RTSP thread. */
+    extern void qs_tv_apply_mirror_mode(raop_t *);
+    qs_tv_apply_mirror_mode(raop);
+#endif
     assert(raop->dnssd);
 
     /* There are three possible RTSP/1.0  GET/info requests

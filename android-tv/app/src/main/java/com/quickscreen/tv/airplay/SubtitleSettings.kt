@@ -1,6 +1,7 @@
 package com.quickscreen.tv.airplay
 
 import java.util.Locale
+import kotlin.math.roundToInt
 
 internal data class SubtitleLanguage(val tag: String, val isDefault: Boolean = false)
 
@@ -16,17 +17,26 @@ internal data class SubtitleSettings(
     val language: String = "off",
     val size: Int = 1,
     val background: Int = 1,
+    val bottomDp: Int = DEFAULT_BOTTOM_DP,
 ) {
-    // Only a language tag and style indices are persisted, never a title, URI or track label.
-    fun encode() = "$language|$size|$background"
+    // Only a language tag and style preferences are persisted, never a title, URI or track label.
+    fun encode() = "$language|$size|$background|$bottomDp"
+
+    fun bottomPixels(density: Float) = (bottomDp * density).roundToInt()
+
+    fun stepBottom(direction: Int) = copy(bottomDp = if (direction == 0) DEFAULT_BOTTOM_DP
+        else (bottomDp + direction).coerceIn(0, 100))
 
     companion object {
+        const val DEFAULT_BOTTOM_DP = 3
+
         fun restore(value: String?): SubtitleSettings {
             val parts = value?.split('|') ?: return SubtitleSettings()
-            if (parts.size != 3 || !parts[0].matches(Regex("[a-zA-Z0-9-]{1,63}"))) return SubtitleSettings()
+            if (parts.size !in 3..4 || !parts[0].matches(Regex("[a-zA-Z0-9-]{1,63}"))) return SubtitleSettings()
             val size = parts[1].toIntOrNull()?.takeIf { it in 0..2 } ?: return SubtitleSettings()
             val background = parts[2].toIntOrNull()?.takeIf { it in 0..2 } ?: return SubtitleSettings()
-            return SubtitleSettings(parts[0], size, background)
+            val bottom = parts.getOrNull(3)?.toIntOrNull()?.takeIf { it in 0..100 } ?: DEFAULT_BOTTOM_DP
+            return SubtitleSettings(parts[0], size, background, bottom)
         }
     }
 

@@ -672,3 +672,25 @@ progress {
   color: var(--muted);
   overflow-wrap: anywhere;
 }
+
+.discovery-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.discovery-heading h3 { margin: 0; }
+#discovery-card { display: grid; gap: 12px; }
+#discovery-card[hidden], #discovery-grid[hidden] { display: none; }
+.discovery-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  margin: 0;
+  border-block: 1px solid var(--border);
+  gap: 14px 12px;
+  padding: 14px 0;
+}
+.discovery-grid dt { color: var(--muted); font-size: 12px; }
+.discovery-grid dd { margin: 4px 0 0; font-weight: 600; overflow-wrap: anywhere; font-size: 14px; }
+.discovery-grid div:last-child { grid-column: 1 / -1; }
+#discovery-address { color: #93c5fd; }
+#discovery-card.warning :is(#discovery-hint, #discovery-reception) { color: #fcd34d; }
+@media (min-width: 610px) {
+  .discovery-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .discovery-grid div:last-child { grid-column: auto; }
+}

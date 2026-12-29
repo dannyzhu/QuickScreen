@@ -198,7 +198,33 @@ data class SecurityConfig(
 }
 
 @Serializable
+enum class DiscoveryMode {
+    @SerialName("auto") AUTO,
+    @SerialName("prefer_ipv4") PREFER_IPV4,
+    @SerialName("ipv4_only") IPV4_ONLY,
+}
+
+@Serializable
+enum class MirrorResolution(val longEdge: Int, val shortEdge: Int) {
+    @SerialName("auto") AUTO(3840, 2160),
+    @SerialName("1080p") HD(1920, 1080),
+    @SerialName("2k") QHD(2560, 1440),
+    @SerialName("4k") UHD(3840, 2160),
+    @SerialName("5k") FIVE_K(5120, 2880),
+}
+
+@Serializable
+enum class MirrorFrameRate {
+    @SerialName("auto") AUTO,
+    @SerialName("30") FPS30,
+    @SerialName("60") FPS60,
+}
+
+@Serializable
 data class SystemConfig(
+    @SerialName("airplay_resolution") val airPlayResolution: MirrorResolution = MirrorResolution.AUTO,
+    @SerialName("airplay_fps") val airPlayFps: MirrorFrameRate = MirrorFrameRate.AUTO,
+    @SerialName("discovery_mode") val discoveryMode: DiscoveryMode = DiscoveryMode.AUTO,
     @SerialName("auto_start_on_boot") val autoStartOnBoot: Boolean = true,
     @SerialName("keep_screen_on") val keepScreenOn: Boolean = true,
     @SerialName("oled_pixel_shift") val oledPixelShift: Boolean = false,

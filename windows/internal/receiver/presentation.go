@@ -89,3 +89,71 @@ func (s *Service) SetMode(mode string) {
 		s.mu.Unlock()
 	}
 }
+
+// MirrorMode is the offer for the next AirPlay /info request. Use the selected
+// monitor's physical pixels even for a small, scaled or picture-in-picture window.
+func (v State) MirrorMode() string {
+	m := v.Current
+	if m == nil || min(m.Width, m.Height) < 240 || max(m.Width, m.Height) > 32768 {
+		return "1920 1080 30"
+	}
+	long, short := 3840, 2160
+	switch v.AirPlayResolution {
+	case "1080p":
+		long, short = 1920, 1080
+	case "2k":
+		long, short = 2560, 1440
+	case "5k":
+		long, short = 5120, 2880
+	}
+	w, h := fitPixels(m, long, short)
+	fps := 60
+	if v.AirPlayFPS == "30" || m.Hz < 50 || (v.AirPlayFPS != "60" && (max(w, h) > 3840 || min(w, h) > 2160)) {
+		fps = 30
+	}
+	return fmt.Sprintf("%d %d %d", w, h, fps)
+}
+
+func fitPixels(m *Screen, long, short int) (int, int) {
+	scale := min(1.0, float64(long)/float64(max(m.Width, m.Height)), float64(short)/float64(min(m.Width, m.Height)))
+	w, h := int(float64(m.Width)*scale)&^1, int(float64(m.Height)*scale)&^1
+	if min(w, h) < 240 {
+		return 1920, 1080
+	}
+	return w, h
+}
+
+// A failed mirror can reduce the next offer without rewriting saved settings.
+// Seeing a frame even once rules out a startup failure for this session.
+type mirrorRetry struct {
+	screen                           Screen
+	resolution, fps, fallback, offer string
+}
+
+func (r *mirrorRetry) next(v State) string {
+	if v.Current == nil {
+		return v.MirrorMode()
+	}
+	if r.screen != *v.Current || r.resolution != v.AirPlayResolution || r.fps != v.AirPlayFPS {
+		*r = mirrorRetry{screen: *v.Current, resolution: v.AirPlayResolution, fps: v.AirPlayFPS}
+	}
+	if r.fallback != "" {
+		v.AirPlayResolution = r.fallback
+	}
+	r.offer = v.MirrorMode()
+	return r.offer
+}
+func (r *mirrorRetry) finish(keys int, ready bool) {
+	if keys < 2 || ready {
+		return
+	}
+	var w, h int
+	if _, err := fmt.Sscan(r.offer, &w, &h); err != nil {
+		return
+	}
+	if max(w, h) > 3840 || min(w, h) > 2160 {
+		r.fallback = "4k"
+	} else if max(w, h) > 1920 || min(w, h) > 1080 {
+		r.fallback = "1080p"
+	}
+}

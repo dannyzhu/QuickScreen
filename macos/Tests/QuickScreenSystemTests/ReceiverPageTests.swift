@@ -131,6 +131,8 @@ extension ReceiverPageTests {
                   id('reset').click();
                   const reset=id('name').value==='Room & <b>厅</b>' && id('save').disabled;
                   set('presentation','standby');set('policy','lock');set('name','Tangerine');
+                  if(id('airPlayResolution')?.value!=='auto'||id('airPlayFPS')?.value!=='auto')return [];
+                  set('airPlayResolution','5k');set('airPlayFPS','30');
                   set('airPlay',false);set('dlna',false);set('dynamicPin',true);
                   set('volume',38);set('loadingScalePct',63);set('muted',true);set('debug',true);set('alwaysOnTop',true);
                   set('template','meeting');set('aspect','fill');set('wallpaperInterval',52);
@@ -158,6 +160,8 @@ extension ReceiverPageTests {
             XCTAssertEqual(s.policy.rawValue, "lock")
             XCTAssertTrue(s.diagnostics && s.dynamicPin && s.debug && s.alwaysOnTop && s.muted)
             XCTAssertFalse(s.airPlay || s.dlna)
+            XCTAssertEqual(s.airPlayResolution, "5k")
+            XCTAssertEqual(s.airPlayFPS, "30")
             XCTAssertEqual(s.volume,38)
             XCTAssertEqual(s.loadingScalePct,63)
             XCTAssertEqual(s.wallpaperInterval,52)

@@ -23,16 +23,20 @@ public struct DisplayTarget: Codable, Hashable, Sendable, Identifiable {
         guard fit() != nil else { return nil }
     }
 
-    public func fit(cap: DeviceResolutionSpec = .init(width: 3840, height: 2160),
-                    shortEdge: Int = 2160, scalePercent: Int = 0) -> DesktopFit? {
+    // Bound untrusted monitor metadata independently of the peer's codec limits.
+    public static let pixelLimit = DeviceResolutionSpec(width: 8192, height: 4320)
+
+    public func fit(cap: DeviceResolutionSpec = Self.pixelLimit,
+                    shortEdge: Int = 0, scalePercent: Int = 0) -> DesktopFit? {
         guard (240...32768).contains(width), (240...32768).contains(height),
-              (1...1000).contains(hz), (240...2160).contains(shortEdge) else { return nil }
+              (1...1000).contains(hz), shortEdge == 0 || (240...4320).contains(shortEdge) else { return nil }
         let long = max(width, height), short = min(width, height)
-        let scale = min(1, Double(min(cap.width, 3840)) / Double(long),
-                        Double(min(cap.height, shortEdge)) / Double(short))
+        let maxLong = min(cap.width, shortEdge == 0 ? Self.pixelLimit.width : 3840)
+        let maxShort = min(cap.height, shortEdge == 0 ? Self.pixelLimit.height : shortEdge)
+        let scale = min(1, Double(maxLong) / Double(long), Double(maxShort) / Double(short))
         func even(_ size: Int) -> Int {
             min(Int((Double(size) * scale / 2).rounded()) * 2,
-                min(size, size == long ? min(cap.width, 3840) : min(cap.height, shortEdge)) & ~1)
+                min(size, size == long ? maxLong : maxShort) & ~1)
         }
         let w = even(width), h = even(height)
         guard min(w,h) >= 240 else { return nil }

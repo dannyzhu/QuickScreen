@@ -21,6 +21,7 @@ import QuickScreenKit
             "preempt": d.preemptionPolicy.rawValue, "ver": d.appVersion
         ]
         txt["display_px"] = d.displayPixels
+        txt["codec_caps"] = d.codecCapabilities
         let data = NetService.data(fromTXTRecord: txt.mapValues { Data($0.utf8) })
         guard data != lastTXT else { return }
         _ = service?.setTXTRecord(data)

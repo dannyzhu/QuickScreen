@@ -1,6 +1,7 @@
 import AVFoundation
 import XCTest
 import CryptoKit
+import QuickScreenKit
 @testable import QuickScreenSystem
 
 @MainActor
@@ -14,6 +15,149 @@ func installedAirPlayForTesting() throws -> MacAirPlay {
 }
 
 final class MacAirPlayTests: XCTestCase {
+    @MainActor
+    func testMirroringReportsActualDecodedPixelsSeparatelyFromOffer() async throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["QS_TEST_AIRPLAY"] == "1")
+        try XCTSkipUnless(VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC))
+        guard let encoder = ["/opt/homebrew/bin/ffmpeg", "/usr/local/bin/ffmpeg"]
+            .first(where: FileManager.default.isExecutableFile) else { throw XCTSkip("Needs ffmpeg") }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let s = MacReceivingSession(directory: root, display: ReceiverWindow(present: false), air: try integrationReceiver())
+        defer { s.stop(); try? FileManager.default.removeItem(at: root) }
+        var settings = s.service.settings
+        settings.dlna = false
+        settings.debug = true
+        settings.name = "QuickScreen Local Test"
+        settings.airPlayResolution = "5k"
+        try s.service.save(settings)
+        let screen = try XCTUnwrap(s.monitors.first)
+        s.readMonitors = {
+            [ReceiverMonitor(number: screen.number, name: "Studio", frame: screen.frame,
+                target: DisplayTarget(id: "local", width: 5120, height: 2880, logicalWidth: 2560, logicalHeight: 1440, hz: 60))]
+        }
+        try s.service.start(host: "127.0.0.1", port: 0)
+        s.refresh()
+        for (w,h,hevc) in [(5120,2880,false),(5120,2880,true),(3840,2160,true),(1920,1080,false)] {
+            let ff = Process(), out = Pipe()
+            ff.executableURL = URL(fileURLWithPath: encoder)
+            ff.standardOutput = out
+            ff.arguments = ["-v","error","-f","lavfi","-i","color=navy:size=\(w)x\(h)","-frames:v","1","-an",
+                            "-c:v",hevc ? "libx265" : "libx264","-preset","ultrafast"] +
+                (hevc ? ["-x265-params","log-level=error:pools=2"] : []) + ["-f", hevc ? "hevc" : "h264","pipe:1"]
+            try ff.run()
+            var data = out.fileHandleForReading.readDataToEndOfFile()
+            if w == 5120 && hevc {
+                // HEVC filler_data NAL pushes the access unit past the Direct 4 MiB limit.
+                data += Data([0,0,1,76,1])
+                data += Data(repeating: 255, count: 4 * 1024 * 1024)
+                data.append(128)
+            }
+            ff.waitUntilExit()
+            XCTAssertEqual(ff.terminationStatus, 0)
+            let callback = try XCTUnwrap(hevc ? s.air.onHEVC : s.air.onVideo)
+            callback(data, true, 0)
+            for _ in 0..<150 where s.frameCount == 0 { try await Task.sleep(for: .milliseconds(20)) }
+            XCTAssertEqual(s.display.pictureSize, CGSize(width:w,height:h))
+            XCTAssertTrue(s.display.debugText.contains("声明 5120×2880 @30"))
+            XCTAssertTrue(s.display.debugText.contains("实收 \(w)×\(h)"))
+            XCTAssertTrue(s.display.debugText.contains(hevc ? "H.265" : "H.264"))
+            if w == 5120 {
+                let hud = s.display.debugText
+                for line in hud.components(separatedBy: "\n") where line.contains("硬件解码") || line.contains("解码延迟") {
+                    print("5K \(hevc ? "HEVC" : "AVC") \(line)")
+                }
+                XCTAssertTrue(hud.contains("排队 ") && hud.contains("处理 ") && hud.contains("主线程 "))
+                XCTAssertTrue(hud.contains("追赶 0") && hud.contains("解码失败 0") && hud.contains("显示拒帧 0"))
+                XCTAssertTrue(hud.contains("当前硬解") || hud.contains("当前软解") || hud.contains("硬解请求失败"))
+                if !hevc && (hud.contains("当前软解") || hud.contains("硬解请求失败")) {
+                    XCTAssertTrue(hud.contains("建议 4K 或 Direct 5K"))
+                    XCTAssertFalse(hud.contains("质量 优秀"))
+                } else if hud.contains("当前硬解") {
+                    XCTAssertFalse(hud.contains("建议 4K 或 Direct 5K"))
+                }
+            }
+            if w == 3840 { XCTAssertTrue(s.display.debugText.contains("1.33×")) }
+            if w == 1920 {
+                settings.airPlayResolution = "1080p"
+                try s.service.save(settings)
+                XCTAssertTrue(s.display.debugText.contains("声明 5120×2880"))
+                XCTAssertGreaterThan(s.frameCount, 0)
+            }
+            s.air.onEnd?()
+            XCTAssertNil(s.display.pictureSize)
+        }
+        XCTAssertEqual(s.air.mirrorMode.width, 1920)
+    }
+
+    @MainActor
+    func testReceiverOffersDisplayPixelsAndChangesModeWithoutRestarting() async throws {
+        try XCTSkipUnless(ProcessInfo.processInfo.environment["QS_TEST_AIRPLAY"] == "1")
+        try XCTSkipUnless(VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC))
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let s = MacReceivingSession(directory: root, display: ReceiverWindow(present: false), air: try integrationReceiver())
+        defer { s.stop(); try? FileManager.default.removeItem(at: root) }
+        var settings = s.service.settings
+        settings.dlna = false
+        settings.name = "QuickScreen Local Test"
+        try s.service.save(settings)
+        s.readMonitors = {
+            [ReceiverMonitor(number: 23, name: "Studio", frame: .init(x: 0,y: 0,width: 2560,height: 1440),
+                target: DisplayTarget(id: "local", width: 5120, height: 2880, logicalWidth: 2560, logicalHeight: 1440, hz: 60))]
+        }
+        try s.service.start(host: "127.0.0.1", port: 0)
+        s.refresh()
+        let port = try XCTUnwrap(s.air.port)
+        func offer() throws -> [Int] {
+            let fd = try connectAirPlayTestSocket(port: port)
+            let socket = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            defer { try? socket.close() }
+            try socket.write(contentsOf: Data("GET /info RTSP/1.0\r\nCSeq: 1\r\n\r\n".utf8))
+            var data = Data()
+            var p = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            while data.count < 65536, poll(&p, 1, 1500) == 1 {
+                let bytes = socket.availableData
+                if bytes.isEmpty { break }
+                data += bytes
+                guard let split = data.range(of: Data("\r\n\r\n".utf8)),
+                      let info = try? PropertyListSerialization.propertyList(from: data[split.upperBound...], format: nil) as? [String: Any],
+                      let display = (info["displays"] as? [[String: Any]])?.first else { continue }
+                return ["widthPixels","heightPixels","maxFPS"].compactMap { display[$0] as? Int }
+            }
+            throw URLError(.cannotParseResponse)
+        }
+        XCTAssertEqual(try offer(), [3840,2160,60])
+        settings.airPlayResolution = "5k"
+        settings.airPlayFPS = "60"
+        try s.service.save(settings)
+        for _ in 0..<30 {
+            if try offer() == [5120,2880,60] { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(s.air.port, port)
+        XCTAssertEqual(try offer(), [5120,2880,60])
+        XCTAssertEqual(MacReceiver(directory: root).settings.airPlayResolution, "5k")
+        // Two undecodable HEVC keyframes before the first picture. Only the
+        // next handshake may change, and the user's 5K preference must survive.
+        let receive = try XCTUnwrap(s.air.onHEVC)
+        for (previous, next) in [(5120,3840),(3840,1920)] {
+            for t: UInt32 in [0,1000] {
+                receive(Data([0,0,0,1,38,1,42]), true, t)
+                try await Task.sleep(for: .milliseconds(80))
+            }
+            XCTAssertEqual(try offer().first, previous)
+            s.air.onEnd?()
+            for _ in 0..<25 {
+                if try offer().first == next { break }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            XCTAssertEqual(try offer().first, next)
+            XCTAssertEqual(s.service.settings.airPlayResolution, "5k")
+        }
+        settings.airPlayResolution = "4k"
+        try s.service.save(settings)
+        XCTAssertEqual(s.air.mirrorMode.width, 3840)
+    }
+
     @MainActor
     func testAbsentOptionalHelperLeavesReceiverStopped() async throws {
         let adapter = MacAirPlay(helperURL: URL(fileURLWithPath: "/nonexistent/quickscreen-airplay"))

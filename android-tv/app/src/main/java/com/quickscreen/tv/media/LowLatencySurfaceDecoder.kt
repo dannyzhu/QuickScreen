@@ -304,6 +304,7 @@ class LowLatencySurfaceDecoder(
 
     @Volatile
     internal var directAudioPositionMs: (() -> Long?)? = null
+    @Volatile internal var mirrorSessionActive: (() -> Boolean)? = null
 
     private data class SyncSample(val audioAheadMs: Long, val sampledNs: Long)
     @Volatile private var directSync: SyncSample? = null
@@ -1102,6 +1103,8 @@ class LowLatencySurfaceDecoder(
         var spare = MediaCodec.BufferInfo()
         var pending: Int? = null
         var skipped = 0
+        var mirrorPtsUs: Long? = null
+        var mirrorTargetNs = 0L
         while (running.get() && !Thread.currentThread().isInterrupted) {
             try {
                 val outIndex = pending ?: decoder.dequeueOutputBuffer(info, 10_000)
@@ -1110,11 +1113,13 @@ class LowLatencySurfaceDecoder(
                     outIndex >= 0 -> {
                         consecutiveInputTimeouts.set(0)
                         val frameMs = info.presentationTimeUs / 1_000L
-                        val audioMs = directAudioPositionMs?.invoke()?.takeIf { frameMs - it in -1_999L..499L }
+                        val mirror = mirrorSessionActive?.invoke() == true
+                        val audioMs = if (mirror) null else directAudioPositionMs?.invoke()?.takeIf { frameMs - it in -1_999L..499L }
                         // Only skip decoded pictures with a newer, due replacement.
                         // Never drop encoded references or the final static desktop.
                         val skipLimit = when {
-                            audioMs == null -> 3 // unchanged for AirPlay, muted and audio-free sessions
+                            mirror && mirrorTargetNs - System.nanoTime() < 65_000_000L -> 0
+                            audioMs == null -> 3
                             frameMs < audioMs - 40L -> 8
                             else -> 0
                         }
@@ -1148,7 +1153,22 @@ class LowLatencySurfaceDecoder(
                         // horizon so an audio stall cannot pin the decoder queue.
                         val leadMs = if (audioMs == null) 0L else (frameMs - audioMs).coerceIn(0L, 40L)
                         directSync = audioMs?.let { SyncSample(it + leadMs - frameMs, releaseNs) }
-                        decoder.releaseOutputBufferAtTime(outIndex, releaseNs + leadMs * 1_000_000L)
+                        // Schedule short AirPlay bursts on the Surface clock. Bound
+                        // outstanding work and rebase after idle or a PTS reset.
+                        val targetNs = if (mirror) {
+                            val deltaUs = mirrorPtsUs?.let { info.presentationTimeUs - it } ?: 0L
+                            mirrorPtsUs = info.presentationTimeUs
+                            val stepUs = if (mirrorTargetNs > releaseNs + 25_000_000L) 16_000L else 50_000L
+                            mirrorTargetNs = if (deltaUs in 1L..100_000L) {
+                                (mirrorTargetNs + minOf(deltaUs, stepUs) * 1_000L)
+                                    .coerceIn(releaseNs, releaseNs + 85_000_000L)
+                            } else releaseNs
+                            mirrorTargetNs
+                        } else {
+                            mirrorPtsUs = null
+                            releaseNs + leadMs * 1_000_000L
+                        }
+                        decoder.releaseOutputBufferAtTime(outIndex, targetNs)
                         if ((pending ?: -1) >= 0) {
                             val old = info
                             info = spare

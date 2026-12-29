@@ -17,6 +17,10 @@ type playback struct {
 	output          *player.Player
 	air             *airplay.Receiver
 	airHealth       airRecovery
+	mirrorMode      string
+	mirrorRetry     mirrorRetry
+	mirrorKeys      int
+	mirrorReady     bool
 	renderer        *dlna.Renderer
 	active          *liveSession
 	url             bool
@@ -60,6 +64,7 @@ func (s *Service) clear() {
 		}
 	}
 	l.url = false
+	l.mirrorKeys, l.mirrorReady = 0, false
 	s.state.Source = ""
 	s.state.Video = false
 	s.state.Media = player.Status{}
@@ -264,7 +269,8 @@ func (s *Service) syncProtocols() {
 	} else if l.air == nil && (health.message == "" || !health.retryAt.IsZero() && !time.Now().Before(health.retryAt)) {
 		var a *airplay.Receiver
 		var err error
-		a, err = airplay.Start(s.cfg.name(), l.id, s.state.Host, func(e airplay.Event) {
+		l.mirrorMode = l.mirrorRetry.next(s.snapshot())
+		a, err = airplay.StartMirror(s.cfg.name(), l.id, s.state.Host, l.mirrorMode, func(e airplay.Event) {
 			var room <-chan struct{}
 			s.mu.Lock()
 			if s.lan == l && l.air == a && a != nil {
@@ -282,6 +288,11 @@ func (s *Service) syncProtocols() {
 			health.message = ""
 			health.started = time.Now()
 			health.retryAt = time.Time{}
+		}
+	}
+	if l.air != nil && s.state.Source != "AirPlay" {
+		if mode := l.mirrorRetry.next(s.snapshot()); mode != l.mirrorMode && l.air.SetMirrorMode(mode) == nil {
+			l.mirrorMode = mode
 		}
 	}
 	if !eligible || !s.cfg.DLNA {
@@ -360,6 +371,10 @@ func (s *Service) awaitMirrorDecoder(l *listener, a *airplay.Receiver, room <-ch
 // iOS can stop one stream just before sending the next. Drop the media
 // immediately, keeping only the empty fullscreen or PiP window through this gap.
 func (s *Service) airStreamEnded() {
+	l := s.lan
+	if !l.url && s.state.Video && time.Since(l.start) > 2*time.Second {
+		l.mirrorRetry.finish(l.mirrorKeys, l.mirrorReady || s.state.Media.PictureReady)
+	}
 	hold := s.state.Video && s.cfg.Presentation == "silent" && s.snapshot().Mode != "window"
 	s.clear()
 	if hold {
@@ -391,6 +406,9 @@ func (s *Service) airEvent(l *listener, e airplay.Event) <-chan struct{} {
 	}
 	switch e.Kind {
 	case "h264", "hevc":
+		if e.Key {
+			l.mirrorKeys++
+		}
 		room, err := p.MirrorVideo(e.Data, e.Kind, e.PTS, e.Key)
 		if err != nil {
 			if !errors.Is(err, player.ErrNeedKey) {

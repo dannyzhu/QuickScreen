@@ -1,6 +1,8 @@
 package com.quickscreen.tv.service
 
 import android.net.nsd.NsdManager
+import com.quickscreen.tv.config.DiscoveryMode
+import com.quickscreen.tv.web.DiscoveryStatus
 import android.net.nsd.NsdManager.RegistrationListener
 import android.net.nsd.NsdServiceInfo
 import android.os.SystemClock
@@ -22,8 +24,11 @@ import javax.jmdns.impl.constants.DNSRecordClass
 import javax.jmdns.JmDNS
 import javax.jmdns.ServiceInfo
 
-internal fun needsDiscoveryAnnouncement(boundIp: String, currentIp: String, recentSources: List<String>) =
-    currentIp.isNotEmpty() && boundIp == currentIp && recentSources.none { it != currentIp }
+internal fun externalRecordAge(boundIp: String, currentIp: String, source: String?, ageMs: Long): Long? {
+    if (currentIp.isBlank() || boundIp != currentIp || source == null || source == currentIp ||
+        source.startsWith("127.") || source == "0.0.0.0") return null
+    return ageMs.takeIf { it in 0L..15_000L }
+}
 
 internal fun lanService(
     type: String, name: String, port: Int, attributes: Map<String, ByteArray>,
@@ -45,7 +50,7 @@ internal fun lanService(
 // JmDNS binds one address per responder. Apple clients also ask for AAAA
 // when resolving the SRV target. Include the same link's IPv6 address in
 // responses that carry our A record, without starting another publisher.
-internal fun addLocalIpv6(packet: DNSOutgoing, host: String, addresses: List<InetAddress>) {
+internal fun addLocalIpv6(packet: DNSOutgoing, host: String, addresses: List<InetAddress>, withdraw: Boolean = false) {
     if (!packet.isResponse) return
     val local = packet.allAnswers.filter { it.name.equals(host, ignoreCase = true) }
     val ipv4 = local.filterIsInstance<DNSRecord.IPv4Address>().firstOrNull() ?: return
@@ -53,12 +58,50 @@ internal fun addLocalIpv6(packet: DNSOutgoing, host: String, addresses: List<Ine
     val address = addresses.filterIsInstance<Inet6Address>().firstOrNull { it.isLinkLocalAddress } ?: return
     val named = Inet6Address.getByAddress(host, address.address, address.scopeId)
     val info = HostInfo.newHostInfo(named, null, host)
-    val record = info.answers(DNSRecordClass.CLASS_IN, ipv4.isUnique, ipv4.getTTL()).singleOrNull() ?: return
+    val record = info.answers(DNSRecordClass.CLASS_IN, ipv4.isUnique, if (withdraw) 0 else ipv4.getTTL()).singleOrNull() ?: return
     packet.addAnswer(record, 0L)
 }
 
-private class TvLanResponder(address: InetAddress, host: String) : JmDNSImpl(address, host) {
-    val reception = MulticastReception()
+/** One SRV target is shared by all services. Only withdraw its previous AAAA on multicast. */
+internal class DiscoveryAddresses(initial: DiscoveryMode = DiscoveryMode.AUTO) {
+    @Volatile var applied = initial
+        private set
+    @Volatile var dual = initial == DiscoveryMode.AUTO
+        private set
+    @Volatile var published = false
+        private set
+    private var last: Inet6Address? = null
+
+    @Synchronized fun update(mode: DiscoveryMode, fallback: Boolean, stable: Boolean, idle: Boolean): Boolean {
+        if (!idle) return false
+        val before = dual
+        applied = mode
+        dual = when (mode) {
+            DiscoveryMode.AUTO -> !fallback
+            DiscoveryMode.PREFER_IPV4 -> stable && !fallback
+            DiscoveryMode.IPV4_ONLY -> false
+        }
+        return before != dual
+    }
+
+    @Synchronized fun append(packet: DNSOutgoing, host: String, addresses: List<InetAddress>) {
+        if (packet.allAnswers.none { it is DNSRecord.IPv4Address && it.name.equals(host, true) }) return
+        val address = addresses.filterIsInstance<Inet6Address>().firstOrNull { it.isLinkLocalAddress }
+        if (dual && address != null) {
+            addLocalIpv6(packet, host, listOf(address))
+            last = address
+            published = true
+        } else if (packet.isMulticast && last != null) {
+            addLocalIpv6(packet, host, listOfNotNull(last), withdraw = true)
+            published = false
+            last = null
+        }
+    }
+}
+
+private class TvLanResponder(address: InetAddress, host: String, mode: DiscoveryMode) : JmDNSImpl(address, host) {
+    val addresses = DiscoveryAddresses(mode)
+    @Volatile var sentAt: Long? = null
     private val membership = MulticastMembership()
 
     fun refreshMembership(refresh: Boolean) {
@@ -79,13 +122,14 @@ private class TvLanResponder(address: InetAddress, host: String) : JmDNSImpl(add
         if (out.isResponse) {
             try {
                 val link = NetworkInterface.getByInetAddress(inetAddress)
-                if (link != null) addLocalIpv6(out, localHost.name, link.inetAddresses.toList())
+                addresses.append(out, localHost.name, link?.inetAddresses?.toList().orEmpty())
             } catch (e: Exception) {
                 // Interface changes or a full packet must not prevent the IPv4 reply.
                 Log.w("QuickScreenDiscovery", "IPv6 addition skipped: ${e.javaClass.simpleName}")
             }
         }
         super.send(out)
+        if (out.isResponse) sentAt = SystemClock.elapsedRealtime()
     }
 }
 
@@ -100,13 +144,34 @@ class TvServicePublisher internal constructor(
     private val address: () -> String,
     private val idle: () -> Boolean,
     private val refreshLock: () -> Unit,
+    private val mode: () -> DiscoveryMode,
 ) : AutoCloseable {
     private val worker = Executors.newSingleThreadScheduledExecutor()
     @Volatile internal var path: DiscoveryPath? = null
         private set
     internal val canSwitch: Boolean get() = path != null && platform != null
     private val registrations = mutableMapOf<RegistrationListener, ServiceInfo>()
-    private var responder: JmDNS? = null
+    @Volatile private var responder: TvLanResponder? = null
+    private var reception = MulticastReception()
+    @Volatile private var lastPeerAt: Long? = null
+    @Volatile private var snapshot = DiscoveryStatus()
+    @Volatile internal var rebuildRequested = false
+        private set
+    private var probes = 0
+    private var repairs = 0
+    private var lastRepair: String? = null
+
+    internal fun status(): DiscoveryStatus {
+        val now = SystemClock.elapsedRealtime()
+        fun age(t: Long?) = t?.let { (now - it).coerceAtLeast(0L) / 1000 }
+        return when (path) {
+            DiscoveryPath.SYSTEM -> snapshot.copy(backend = "system", applied = DiscoveryMode.AUTO,
+                addresses = "system", reception = "unknown", fallback = false)
+            DiscoveryPath.LOCAL -> snapshot.copy(backend = "local",
+                lastPeerSeconds = age(lastPeerAt), lastSendSeconds = age(responder?.sentAt))
+            null -> DiscoveryStatus()
+        }
+    }
     val selfAnnouncing: Boolean get() = path == DiscoveryPath.LOCAL
     private val platformListeners = mutableSetOf<RegistrationListener>()
 
@@ -125,33 +190,56 @@ class TvServicePublisher internal constructor(
     // can resolve the receiver without a second round trip. Use the same socket and names
     // as regular answers. No additional listeners or changes to the casting session.
     private fun announceIfIsolated() {
-        val dns = responder as? TvLanResponder ?: return
+        val dns = responder ?: return
         if (!dns.isAnnounced || registrations.isEmpty()) return
         val bound = dns.inetAddress.hostAddress ?: return
         val active = address()
         if (bound != active) return
         val now = System.currentTimeMillis()
-        val recent = dns.cache.allValues().mapNotNull {
-            (it as? DNSRecord)?.takeIf { record -> now - record.created in 0L..15_000L }?.recordSource?.hostAddress
-        }
-        val peer = !needsDiscoveryAnnouncement(bound, active, recent)
+        val peerAge = dns.cache.allValues().asSequence().filterIsInstance<DNSRecord>()
+            .mapNotNull { externalRecordAge(bound, active, it.recordSource?.hostAddress, now - it.created) }
+            .minOrNull()
+        val peer = peerAge != null
         val wifiIdle = idle() && isWifi(bound)
-        if (peer && !dns.reception.observed) Log.i("QuickScreenDiscovery", "External mDNS reception confirmed")
-        val action = dns.reception.tick(SystemClock.elapsedRealtime(), peer, wifiIdle)
+        if (peer && !reception.observed) Log.i("QuickScreenDiscovery", "External mDNS reception confirmed")
+        val elapsed = SystemClock.elapsedRealtime()
+        if (peerAge != null) {
+            lastPeerAt = elapsed - peerAge
+            rebuildRequested = false
+        }
+        val action = reception.tick(elapsed, peer, wifiIdle)
+        val changed = dns.addresses.update(mode(), action.ipv4Fallback, reception.stable(elapsed), idle())
         if (action.recovered) Log.i("QuickScreenDiscovery", "External mDNS reception resumed")
         if (wifiIdle && idle()) {
             if (action.rejoin) {
                 Log.w("QuickScreenDiscovery", "No external mDNS responses after three probes, renewing Wi-Fi multicast")
                 refreshLock()
+                repairs++
+                lastRepair = "rejoin"
+                if (action.rebuild) rebuildRequested = true
             }
             dns.refreshMembership(action.rejoin)
             if (action.query) {
-                runCatching { dns.send(airPlayDiscoveryQuestion()) }.onFailure {
+                runCatching { dns.send(airPlayDiscoveryQuestion()); probes++ }.onFailure {
                     Log.w("QuickScreenDiscovery", "External probe failed: ${it.javaClass.simpleName}")
                 }
             }
         }
-        if (!action.announce) return
+        fun report() {
+            snapshot = DiscoveryStatus(
+                applied = dns.addresses.applied,
+                addresses = if (dns.addresses.published) "dual" else "ipv4",
+                reception = when {
+                    peer -> "recent"
+                    !reception.observed -> "unknown"
+                    action.ipv4Fallback -> "silent"
+                    else -> "probing"
+                },
+                fallback = action.ipv4Fallback && dns.addresses.applied != DiscoveryMode.IPV4_ONLY,
+                probes = probes, repairs = repairs, lastRepair = lastRepair,
+            )
+        }
+        if (!action.announce && !changed) return report()
         val host = dns.localHost
         for (service in registrations.values.filterIsInstance<ServiceInfoImpl>()) {
             if (!service.isAnnounced) continue
@@ -161,11 +249,13 @@ class TvServicePublisher internal constructor(
             for (record in records) packet.addAnswer(record, 0L)
             dns.send(packet)
         }
+        report()
     }
 
     private fun choosePath(): DiscoveryPath {
         val ip = address()
         val wifi = ip.isNotBlank() && isWifi(ip)
+        if (mode() != DiscoveryMode.AUTO && ip.isNotBlank()) return DiscoveryPath.LOCAL
         val multicast = wifi && runCatching {
             val link = NetworkInterface.getByInetAddress(InetAddress.getByName(ip))
             link != null && link.isUp && !link.isLoopback && link.supportsMulticast()
@@ -182,12 +272,16 @@ class TvServicePublisher internal constructor(
         }
     }
 
-    private fun open(): JmDNS {
+    private fun open(): TvLanResponder {
         val ip = address()
         check(ip.isNotEmpty())
         val host = "qs-" + ip.replace('.', '-')
         val lan = InetAddress.getByAddress(host, InetAddress.getByName(ip).address)
-        return TvLanResponder(lan, host).also { responder = it }
+        val initial = mode()
+        return TvLanResponder(lan, host, initial).also {
+            it.addresses.update(initial, reception.fallback, false, true)
+            responder = it
+        }
     }
 
     fun registerService(
@@ -257,11 +351,25 @@ class TvServicePublisher internal constructor(
 
     // Serialized before the three new registrations. Ordinary repairs keep the
     // selected backend. A different interface or address requires a fresh choice.
+    internal fun noteRepair(reason: String) {
+        worker.execute {
+            repairs++
+            lastRepair = reason
+            snapshot = snapshot.copy(repairs = repairs, lastRepair = reason)
+        }
+    }
+
     internal fun reset(reason: String) {
         worker.execute {
+            rebuildRequested = false
             clearRegistrations()
+            if (reason == "network" || reason == "switch") {
+                reception = MulticastReception()
+                lastPeerAt = null
+            }
+            snapshot = DiscoveryStatus(probes = probes, repairs = repairs, lastRepair = lastRepair)
             path = when (reason) {
-                "network" -> null
+                "network", "policy" -> null
                 "switch" -> if (path == DiscoveryPath.SYSTEM) DiscoveryPath.LOCAL else DiscoveryPath.SYSTEM
                 else -> path
             }

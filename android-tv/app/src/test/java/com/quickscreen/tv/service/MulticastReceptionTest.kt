@@ -16,7 +16,7 @@ class MulticastReceptionTest {
         tick(0, peer = true)
         for (s in listOf(16L, 24L, 32L)) {
             assertTrue(local.missing(ip, types, types, emptySet(), types).isEmpty())
-            assertTrue(needsDiscoveryAnnouncement(ip, ip, listOf(ip)))
+            assertNull(externalRecordAge(ip, ip, ip, 0))
             val action = tick(s)
             assertTrue(action.query)
             assertFalse(action.rejoin)
@@ -57,5 +57,27 @@ class MulticastReceptionTest {
         assertEquals("_airplay._tcp.local.", packet.questions.single().name)
         assertFalse(packet.questions.single().isUnique)
         assertTrue(packet.data().contentEquals(DiscoveryProbe.question(DiscoveryService.AIRPLAY)))
+    }
+
+    @Test fun isolatesOnlyAfterMissedProbesAndWaitsForSustainedRecoveryWhileIdle() {
+        tick(0, peer = true)
+        for (s in listOf(16L, 24L, 32L)) assertFalse(tick(s).ipv4Fallback)
+        assertTrue(tick(40).ipv4Fallback)
+        assertTrue(tick(42, peer = true).ipv4Fallback)
+        assertTrue(tick(48).ipv4Fallback)
+        assertTrue(tick(50, peer = true).ipv4Fallback)
+        assertTrue(tick(70, peer = true, idle = false).ipv4Fallback)
+        assertFalse(tick(72, peer = true).ipv4Fallback)
+        assertFalse(MulticastReception().tick(90_000, false, true).ipv4Fallback)
+    }
+
+    @Test fun persistentLossEscalatesOnlyOnceAndNeverWhileBusy() {
+        tick(0, peer = true)
+        val actions = (16L..300L step 2).map { tick(it, idle = it !in 102L..146L) }
+        assertTrue(actions.first { it.rejoin }.rebuild.not())
+        assertEquals(1, actions.count { it.rebuild })
+        assertTrue(actions.none { it.rebuild && !it.rejoin })
+        assertTrue((0L..60L step 2).none { tick(302 + it, idle = false).rejoin })
+        assertFalse(tick(364, peer = true).rebuild)
     }
 }

@@ -310,13 +310,13 @@ struct MenuBarPopoverView: View {
                                         Text(device.roomName)
                                             .font(.subheadline.weight(isSelected ? .semibold : .regular))
                                             .lineLimit(1)
-                                        Text(device.resolutionSpec.tierBadge)
+                                        Text(device.screenSpec.tierBadge)
                                             .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-                                            .foregroundStyle(device.resolutionSpec.supports4K ? .green : .secondary)
+                                            .foregroundStyle(device.screenSpec.supports4K ? .green : .secondary)
                                             .padding(.horizontal, 4)
                                             .padding(.vertical, 1)
                                             .background(
-                                                device.resolutionSpec.supports4K ? Color.green.opacity(0.15) : Color.secondary.opacity(0.14),
+                                                device.screenSpec.supports4K ? Color.green.opacity(0.15) : Color.secondary.opacity(0.14),
                                                 in: RoundedRectangle(cornerRadius: 4)
                                             )
                                             .fixedSize()
@@ -495,7 +495,7 @@ struct MenuBarPopoverView: View {
                     .controlSize(.small)
                     .disabled(allowedExtendPresets.count <= 1)
 
-                    if let spec = effectiveCapabilityDevice?.resolutionSpec, allowedExtendPresets.count <= 1 {
+                    if let spec = effectiveCapabilityDevice?.screenSpec, allowedExtendPresets.count <= 1 {
                         Text("当前电视最高支持 \(spec.dimensionsText)，已自动限制清晰度上限以避免浪费带宽。")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
@@ -531,7 +531,7 @@ struct MenuBarPopoverView: View {
                     }
                     .pickerStyle(.segmented)
                     .controlSize(.small)
-                } else if let spec = effectiveCapabilityDevice?.resolutionSpec {
+                } else if let spec = effectiveCapabilityDevice?.screenSpec {
                     Text("清晰度上限：\(spec.compactLabel)（已匹配目标电视分辨率，避免浪费带宽）")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
@@ -539,7 +539,7 @@ struct MenuBarPopoverView: View {
                 }
 
                 if castController.mirrorAspectMode == .fit16x9 {
-                    Text("电脑将临时切为 16:9（无拉伸），断开自动恢复")
+                    Text("临时切为 16:9，最高 4K，断开自动恢复")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
@@ -596,7 +596,7 @@ struct MenuBarPopoverView: View {
                     }
                     .pickerStyle(.segmented)
                     .controlSize(.small)
-                } else if let spec = effectiveCapabilityDevice?.resolutionSpec {
+                } else if let spec = effectiveCapabilityDevice?.screenSpec {
                     Text("清晰度上限：\(spec.compactLabel)（已匹配目标电视分辨率，避免浪费带宽）")
                         .font(.caption2)
                         .foregroundStyle(.secondary)

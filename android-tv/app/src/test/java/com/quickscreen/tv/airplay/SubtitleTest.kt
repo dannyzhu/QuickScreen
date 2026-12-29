@@ -7,6 +7,20 @@ import org.junit.Test
 class SubtitleTest {
     private val tracks = listOf(SubtitleLanguage("en", true), SubtitleLanguage("zh-TW"), SubtitleLanguage("zh-Hans"))
 
+    @Test fun subtitleBottomGapDefaultsToThreeAndStepsByOneWithoutChangingTheTrack() {
+        val legacy = SubtitleSettings.restore("zh-CN|2|0")
+        assertEquals(3, legacy.bottomDp)
+        assertEquals(6, legacy.bottomPixels(2f))
+        val up = legacy.stepBottom(1)
+        assertEquals(4, up.bottomDp)
+        assertEquals(legacy, up.stepBottom(-1))
+        assertEquals(up, SubtitleSettings.restore(up.encode()))
+        assertEquals(legacy, SubtitleSettings.restore("zh-CN|2|0|101"))
+        assertEquals(0, legacy.copy(bottomDp = 0).stepBottom(-1).bottomDp)
+        assertEquals(100, legacy.copy(bottomDp = 100).stepBottom(1).bottomDp)
+        assertEquals(legacy, up.stepBottom(0))
+    }
+
     @Test fun savedLanguageSurvivesTrackReorderingAndDoesNotForceAnUnrelatedLanguage() {
         val chosen = SubtitleSettings("zh-CN", size = 2, background = 0)
         assertEquals(chosen, SubtitleSettings.restore(chosen.encode()))

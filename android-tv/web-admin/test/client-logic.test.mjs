@@ -295,3 +295,18 @@ test('formatCastStatusLabel distinguishes grace countdown waiting first frame an
     'Carol · mirror（电视后台）'
   );
 });
+
+test('discovery distinguishes outgoing records, external reception and deferred changes', async () => {
+  const { discoveryView } = await import('../src/client-logic.mjs');
+  const info = { backend: 'local', applied: 'auto', addresses: 'ipv4', local: 'ok',
+    last_send_seconds: 2, reception: 'unknown', repairs: 0, registered: ['DIRECT'] };
+  assert.match(discoveryView({ ...info, busy: true }, 'auto').local, /暂停/);
+  assert.match(discoveryView({ ...info, applied: 'ipv4_only', reception: 'silent' }, 'ipv4_only').hint, /路由器/);
+  assert.match(discoveryView(info, 'auto').reception, /尚未/);
+  assert.match(discoveryView({ ...info, busy: true }, 'ipv4_only').hint, /空闲/);
+  const degraded = discoveryView({ ...info, fallback: true, reception: 'silent', last_peer_seconds: 63 }, 'auto');
+  assert.match(degraded.address, /IPv4/);
+  assert.match(degraded.reception, /63/);
+  assert.equal(degraded.warning, true);
+  assert.match(discoveryView({ ...info, backend: 'system' }, 'ipv4_only').hint, /系统/);
+});

@@ -225,6 +225,10 @@ class UxPlayBridge(
         }
     }
 
+    internal fun configureMirror(width: Int, height: Int, fps: Int) {
+        if (nativeLoaded) nativeConfigureMirror(width, height, fps)
+    }
+
     fun updatePin(pinOrNull: String?): Boolean {
         if (!nativeLoaded) return false
         return nativeSetPin(pinOrNull?.takeIf { it.isNotBlank() })
@@ -773,6 +777,7 @@ class UxPlayBridge(
     ): Int
 
     private external fun nativeUpdateBroadcastName(newBroadcastName: String): Boolean
+    private external fun nativeConfigureMirror(width: Int, height: Int, fps: Int)
     private external fun nativeSetPin(pinOrNull: String?): Boolean
     private external fun nativeSelfTestCallbacks(): Boolean
     private external fun nativeDisconnectCurrent(reason: String)

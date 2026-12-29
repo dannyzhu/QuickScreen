@@ -453,6 +453,51 @@
 
     <!-- Tab 4: System, Clone & Update -->
     <section id="tab-system" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-system" tabindex="0" hidden>
+      <div class="card" id="airplay-mirror-card" hidden>
+        <h3>AirPlay 屏幕镜像</h3>
+        <label class="field"><span>镜像分辨率</span>
+          <select id="airplay_resolution">
+            <option value="auto">自动匹配显示器（最高 4K）</option>
+            <option value="1080p">1080p · 兼容</option>
+            <option value="2k">2K · 均衡</option>
+            <option value="4k">4K · 高清</option>
+            <option value="5k">5K · 实验性</option>
+          </select>
+        </label>
+        <label class="field"><span>镜像最高帧率</span>
+          <select id="airplay_fps">
+            <option value="auto">自动</option>
+            <option value="30">30 fps</option>
+            <option value="60">60 fps</option>
+          </select>
+        </label>
+        <p class="muted">重新连接镜像后生效。自动最高 4K 60 fps，5K 自动最高 30 fps。电视会按屏幕和硬解能力限制请求，实际输出由发送端决定。视频直投不受影响。</p>
+      </div>
+      <div class="card" id="discovery-card">
+        <div class="discovery-heading">
+          <h3 id="discovery-title">投屏发现与网络诊断</h3>
+          <button id="discovery-refresh" type="button" class="btn btn-ghost">刷新</button>
+        </div>
+        <div id="discovery-mode" class="segmented" role="radiogroup" aria-labelledby="discovery-title">
+          <button type="button" class="seg-btn" role="radio" aria-checked="false" data-mode="auto">自动</button>
+          <button type="button" class="seg-btn" role="radio" aria-checked="false" data-mode="prefer_ipv4">IPv4 优先</button>
+          <button type="button" class="seg-btn" role="radio" aria-checked="false" data-mode="ipv4_only">仅 IPv4</button>
+        </div>
+        <p class="muted" id="discovery-help"></p>
+        <dl id="discovery-grid" class="discovery-grid mono" hidden>
+          <div><dt>当前广播地址</dt><dd id="discovery-address"></dd></div>
+          <div><dt>收到外部组播</dt><dd id="discovery-reception"></dd></div>
+          <div><dt>本机自检</dt><dd id="discovery-local"></dd></div>
+          <div><dt>最近发出回应</dt><dd id="discovery-send"></dd></div>
+          <div><dt>广播方式</dt><dd id="discovery-backend"></dd></div>
+          <div><dt>Wi-Fi 组播锁</dt><dd id="discovery-lock"></dd></div>
+          <div><dt>主动探测</dt><dd id="discovery-probes"></dd></div>
+          <div><dt>恢复尝试</dt><dd id="discovery-repairs"></dd></div>
+          <div><dt>已注册服务</dt><dd id="discovery-services"></dd></div>
+        </dl>
+        <p class="muted" role="status" id="discovery-hint">正在读取发现状态…</p>
+      </div>
+
       <div class="card">
         <h3>电视系统守护</h3>
         <div class="slider-group">

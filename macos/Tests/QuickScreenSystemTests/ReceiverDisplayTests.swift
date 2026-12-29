@@ -4,6 +4,34 @@ import QuickScreenKit
 import XCTest
 
 final class ReceiverDisplayTests: XCTestCase {
+    func testAirPlayFollowsPhysicalDisplayWithConservativeAutomaticLimits() {
+        var prefs = MacReceiver.Settings()
+        func mode(_ target: DisplayTarget?, hevc: Bool = true) -> AirPlayMirrorMode {
+            .resolve(prefs, target: target, hardwareHEVC: hevc)
+        }
+        XCTAssertEqual(mode(studio.target), .init(width: 3840, height: 2160, fps: 60))
+        XCTAssertEqual(mode(nil), .init(width: 1920, height: 1080, fps: 60))
+        XCTAssertEqual(mode(wide.target), .init(width: 3440, height: 1440, fps: 60))
+        prefs.airPlayFPS = "30"
+        XCTAssertEqual(mode(studio.target), .init(width: 3840, height: 2160, fps: 30))
+        prefs.airPlayFPS = "auto"
+        prefs.airPlayResolution = "5k"
+        XCTAssertEqual(mode(studio.target), .init(width: 5120, height: 2880, fps: 30))
+        prefs.airPlayFPS = "60"
+        XCTAssertEqual(mode(studio.target), .init(width: 5120, height: 2880, fps: 60))
+        XCTAssertEqual(mode(studio.target, hevc: false), .init(width: 1920, height: 1080, fps: 60))
+        XCTAssertEqual(mode(.init(hint: "3840x2160@30")), .init(width: 3840, height: 2160, fps: 30))
+        XCTAssertEqual(mode(.init(hint: "2560x1440@60")), .init(width: 2560, height: 1440, fps: 60))
+        prefs.airPlayResolution = "2k"
+        XCTAssertEqual(mode(studio.target), .init(width: 2560, height: 1440, fps: 60))
+        prefs.airPlayResolution = "4k"
+        XCTAssertEqual(mode(.init(hint: "2880x5120@60")), .init(width: 2160, height: 3840, fps: 60))
+        XCTAssertEqual(mode(.init(hint: "3456x2234@120")), .init(width: 3340, height: 2160, fps: 60))
+        prefs.airPlayResolution = "1080p"
+        prefs.airPlayFPS = "30"
+        XCTAssertEqual(mode(studio.target), .init(width: 1920, height: 1080, fps: 30))
+    }
+
     private let studio = ReceiverMonitor(number: 21, name: "Private", frame: CGRect(x: 0, y: 0, width: 2560, height: 1440),
         target: DisplayTarget(id: "studio", width: 5120, height: 2880, logicalWidth: 2560, logicalHeight: 1440, hz: 60))
     private let wide = ReceiverMonitor(number: 22, name: "Private", frame: CGRect(x: 2560, y: 0, width: 3440, height: 1440),

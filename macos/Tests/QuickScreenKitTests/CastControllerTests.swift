@@ -86,6 +86,8 @@ private final class SpyVirtualDisplayManager: VirtualDisplayManaging, @unchecked
 }
 
 private final class SpyScreenCapturer: ScreenCapturing, @unchecked Sendable {
+    var hardwareHEVC = true
+    func supportsHardwareHEVC(width: Int, height: Int, fps: Int) -> Bool { hardwareHEVC }
     enum RecordedTarget: Equatable {
         case display(UInt32)
         case window(UInt32)
@@ -1667,6 +1669,43 @@ extension CastControllerTests {
         XCTAssertEqual(session.height, 1080)
         XCTAssertEqual(session.width % 2, 0)
         XCTAssertEqual(session.height % 2, 0)
+        await controller.disconnect()
+    }
+
+    func testMissingNativeHEVCEncoderUsesAdvertisedAVCLimit() async throws {
+        let (controller, _, capture, _, wire) = makeController()
+        var device = sampleTV
+        device.displayPixels = "5120x2880@60"
+        device.maxResolution = "5120x2880@60"
+        device.codecCapabilities = "h265:8192x4320@60,h264:3840x2160@60"
+        capture.hardwareHEVC = false
+        wire.nextOutcome = .welcome(SessionWelcome(sessionID:"old",sessionToken:"id",selectedCodec:.h264,
+                                                   udpMediaPort:9871,initialBitrateKbps:16000))
+        await controller.connect(to: device)
+        XCTAssertEqual(wire.lastConnectRequest?.supportedCodecs.first, .h264)
+        XCTAssertEqual(wire.lastConnectRequest?.width, 3840)
+        XCTAssertEqual(capture.startedDisplays.last?.width, 3840)
+        await controller.disconnect()
+    }
+
+    func testNativeMirrorPreservesSourceAndFollowsAuthenticatedTarget() async throws {
+        let (controller, _, capture, _, wire) = makeController()
+        var device = sampleTV
+        device.displayPixels = "5120x2880@60"
+        device.maxResolution = "5120x2880@60"
+        device.codecCapabilities = "h265:8192x4320@60,h264:3840x2160@60"
+        wire.output = DisplayState(current: DisplayTarget(id:"wide",width:5120,height:2880,logicalWidth:2560,logicalHeight:1440,hz:60))
+        controller.selectedMode = .mirror
+        controller.selectedMirrorDisplayID = 200
+        controller.mirrorResolutionPreset = .native
+        await controller.connect(to: device)
+        XCTAssertEqual(wire.lastConnectRequest?.width, 5120)
+        XCTAssertEqual(capture.startedDisplays.last?.width, 5120)
+        XCTAssertEqual(capture.startedDisplays.last?.height, 2880)
+        wire.output = DisplayState(current: DisplayTarget(id:"small",width:2560,height:1440,logicalWidth:2560,logicalHeight:1440,hz:60))
+        await controller.refreshRemoteDisplay()
+        XCTAssertEqual(capture.startedDisplays.last?.width, 2560)
+        XCTAssertEqual(capture.startedDisplays.last?.height, 1440)
         await controller.disconnect()
     }
 

@@ -20,6 +20,7 @@ use tokio::{
 };
 use tokio_rustls::server::TlsStream;
 mod desktop;
+mod discovery;
 mod network;
 
 const FRAME_LIMIT: usize = 1024 * 1024;
@@ -329,8 +330,10 @@ fn local(ip: IpAddr) -> bool {
         }
     }
 }
-async fn supported(addr: SocketAddr) -> Option<bool> {
+async fn supported(addr: SocketAddr, question: Option<SocketAddr>) -> Option<(bool, Option<bool>)> {
+    let started = Instant::now();
     let mut s = TcpStream::connect(addr).await.ok()?;
+    let local = s.local_addr().ok()?.ip();
     s.write_all(
         format!("GET /api/v1/bootstrap HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")
             .as_bytes(),
@@ -344,7 +347,23 @@ async fn supported(addr: SocketAddr) -> Option<bool> {
     }
     let start = bytes.windows(4).position(|x| x == b"\r\n\r\n")? + 4;
     let json: serde_json::Value = serde_json::from_slice(&bytes[start..]).ok()?;
-    Some(json["diagnostics_supported"].as_bool() == Some(true))
+    // Keep mDNS optional and inside the existing preflight deadline, even for a slow Web endpoint.
+    let reply = match question {
+        Some(group)
+            if json["discovery_probe"] == true
+                && started.elapsed() < Duration::from_millis(650) =>
+        {
+            timeout(
+                Duration::from_millis(600),
+                discovery::responds(local, group, addr.ip()),
+            )
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+        }
+        _ => None,
+    };
+    Some((json["diagnostics_supported"].as_bool() == Some(true), reply))
 }
 fn split_frames(mut bytes: &[u8]) -> Option<Vec<&[u8]>> {
     if bytes.len() > MEDIA_LIMIT {
@@ -380,12 +399,14 @@ async fn probe(req: &Request, frames: &[u8], elapsed: u64) -> Result<Report> {
     );
     let expected = (!req.fingerprint.is_empty()).then(|| req.fingerprint.clone());
     let started = Instant::now();
+    let question = (!full && ip.is_ipv4() && !ip.is_loopback())
+        .then_some(SocketAddr::from(([224, 0, 0, 251], 5353)));
     let (tls, support) = tokio::join!(
         async {
             let tls = connect_tls_client(addr, expected, Duration::from_secs(2)).await;
             (tls, started.elapsed().as_millis())
         },
-        timeout(Duration::from_millis(1300), supported(web))
+        timeout(Duration::from_millis(1300), supported(web, question))
     );
     let (mut io, fp) = tls.0?;
     let mut r = Report {
@@ -398,7 +419,15 @@ async fn probe(req: &Request, frames: &[u8], elapsed: u64) -> Result<Report> {
         && !req.device_id.starts_with("manual-")
         && !req.device_id.starts_with("bonjour-")
         && req.device_id != req.host;
-    if !matches!(support, Ok(Some(true))) {
+    let (supported, reply) = support.ok().flatten().unwrap_or_default();
+    if let Some(received) = reply {
+        r.detail.push_str(if received {
+            "已收到目标的 AirPlay 发现回应。"
+        } else {
+            "直连可用，未收到目标的 AirPlay 发现回应。请在电视 Web 设置中查看网络诊断。"
+        });
+    }
+    if !supported {
         r.detail.push_str("未发现兼容的诊断服务，仅验证连接。");
         if stable && fp.len() == 64 && fp.eq_ignore_ascii_case(&req.fingerprint) {
             r.verified_fingerprint = Some(fp)

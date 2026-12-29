@@ -48,3 +48,37 @@ func TestLoadingScale(t *testing.T) {
 		t.Fatal("custom scale lost")
 	}
 }
+
+func TestMirrorSettingsUsePhysicalScreenAndApplyAfterReload(t *testing.T) {
+	dir := t.TempDir()
+	s := receiver.New(dir, "test")
+	defer s.Close()
+	screens := []receiver.Screen{{ID: "a", Width: 5120, Height: 2880, Hz: 60, LogicalWidth: 2560, LogicalHeight: 1440}}
+	s.SetScreens(screens, "a")
+	if got := s.Status().MirrorMode(); got != "3840 2160 60" {
+		t.Fatal(got)
+	}
+	if err := s.Configure(map[string]any{"airPlayResolution": "5k", "airPlayFPS": "auto"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.Status().MirrorMode(); got != "5120 2880 30" {
+		t.Fatal(got)
+	}
+	if err := s.Configure(map[string]any{"airPlayFPS": "60"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Configure(map[string]any{"airPlayFPS": "90"}); err == nil {
+		t.Fatal("accepted 90")
+	}
+	again := receiver.New(dir, "test")
+	defer again.Close()
+	again.SetScreens(screens, "a")
+	if got := again.Status().MirrorMode(); got != "5120 2880 60" {
+		t.Fatal(got)
+	}
+	screens[0].Width, screens[0].Height, screens[0].Hz = 1440, 5120, 30
+	again.SetScreens(screens, "a")
+	if got := again.Status().MirrorMode(); got != "1440 5120 30" {
+		t.Fatal(got)
+	}
+}

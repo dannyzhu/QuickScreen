@@ -1007,6 +1007,30 @@ void teardownNativeLocked(std::unique_lock<std::mutex> &lock) {
 
 extern "C" {
 
+// One atomic snapshot prevents a simultaneous display/configuration change
+// from mixing the width, height and refresh rate of different modes.
+static std::atomic<uint32_t> mirrorMode{(1920u << 16) | (1080u << 1)};
+JNIEXPORT void JNICALL
+Java_com_quickscreen_tv_airplay_UxPlayBridge_nativeConfigureMirror(
+    JNIEnv *, jobject, jint width, jint height, jint fps
+) {
+    if (width < 240 || height < 240 || width > 5120 || height > 5120 ||
+        (width > 2880 && height > 2880) || ((width | height) & 1) ||
+        (fps != 30 && fps != 60)) return;
+    mirrorMode.store((uint32_t(width) << 16) | (uint32_t(height) << 1) | (fps == 60));
+}
+
+#ifdef HAVE_UXPLAY_CORE
+void qs_tv_apply_mirror_mode(raop_t *raop) {
+    const uint32_t mode = mirrorMode.load();
+    const int fps = (mode & 1) ? 60 : 30;
+    raop_set_plist(raop, "width", mode >> 16);
+    raop_set_plist(raop, "height", (mode >> 1) & 0x7fff);
+    raop_set_plist(raop, "refreshRate", fps);
+    raop_set_plist(raop, "maxFPS", fps);
+}
+#endif
+
 JNIEXPORT jint JNICALL
 Java_com_quickscreen_tv_airplay_UxPlayBridge_nativeStart(
     JNIEnv *env,
@@ -1106,10 +1130,7 @@ Java_com_quickscreen_tv_airplay_UxPlayBridge_nativeStart(
         return 0;
     }
 
-    raop_set_plist(g_ctx.raop, "width", 1920);
-    raop_set_plist(g_ctx.raop, "height", 1080);
-    raop_set_plist(g_ctx.raop, "refreshRate", 60);
-    raop_set_plist(g_ctx.raop, "maxFPS", 60);
+    qs_tv_apply_mirror_mode(g_ctx.raop);
     raop_set_plist(g_ctx.raop, "hls", 1);
     raop_set_lang(g_ctx.raop, "zh-Hans:zh:en", "zh-Hans:zh:en", "zh-Hans:zh:en");
 

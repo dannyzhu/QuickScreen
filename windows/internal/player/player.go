@@ -24,6 +24,7 @@ type Track struct {
 }
 type Status struct {
 	PictureReady                      bool
+	SoftwareDecode                    bool
 	drops                             float64
 	mediaGrade                        string
 	Position, Duration, Rate, FPS     float64
@@ -57,6 +58,8 @@ type Player struct {
 	overlay          bool
 	pauseWidth       int
 	pauseHeight      int
+	subtitleBottomDp int
+	subtitlePosition string
 	mu               sync.Mutex
 	backend          engine
 	relay            *Relay
@@ -149,8 +152,13 @@ func (p *Player) video(data []byte, codec string, pts uint32, key, mirror bool) 
 			return ErrNeedKey
 		}
 		p.stopVideo()
-		s := NewStream()
-		s.audioClock = p.clock
+		var s *Stream
+		if mirror {
+			s = NewMirrorStream()
+		} else {
+			s = NewStream()
+			s.audioClock = p.clock
+		}
 		src, unreg, e := p.backend.register(s)
 		if e != nil {
 			return e
@@ -401,7 +409,7 @@ func (p *Player) Subtitle(id int) error {
 	}
 	return p.backend.set("sid", strconv.Itoa(id))
 }
-func (p *Player) SubtitleStyle(font string, size int, effect string) error {
+func (p *Player) SubtitleStyle(font string, size int, effect string, bottomDp int) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.backend == nil {
@@ -409,7 +417,7 @@ func (p *Player) SubtitleStyle(font string, size int, effect string) error {
 	}
 	fonts := map[string]string{"auto": "sans-serif", "sans": "Arial", "mono": "Consolas", "serif": "Times New Roman"}
 	face := fonts[font]
-	if face == "" || size < 50 || size > 200 {
+	if face == "" || size < 50 || size > 200 || bottomDp < 0 || bottomDp > 100 {
 		return errSource
 	}
 	edge, shadow, bg := "2", "0", "#00000000"
@@ -426,13 +434,39 @@ func (p *Player) SubtitleStyle(font string, size int, effect string) error {
 	default:
 		return errSource
 	}
-	for k, v := range map[string]string{"sub-font": face, "sub-scale": fmt.Sprint(float64(size) / 100), "sub-outline-size": edge, "sub-shadow-offset": shadow, "sub-back-color": bg} {
+	for k, v := range map[string]string{"sub-margin-y": "0", "sub-use-margins": "yes", "sub-font": face, "sub-scale": fmt.Sprint(float64(size) / 100), "sub-outline-size": edge, "sub-shadow-offset": shadow, "sub-back-color": bg} {
 		if err := p.backend.set(k, v); err != nil {
 			return err
 		}
 	}
+	p.subtitleBottomDp = bottomDp
+	p.subtitlePosition = ""
+	return p.syncSubtitlePosition()
+}
+
+// libmpv's integer margins scale with its reference canvas. Use the fractional
+// position of the bottom edge so even a one-DIP step survives a resize.
+func (p *Player) syncSubtitlePosition() error {
+	height := number(p.backend.get("osd-height"))
+	if height <= 0 {
+		return nil // the video surface isn't ready yet
+	}
+	scale := number(p.backend.get("display-hidpi-scale"))
+	if scale <= 0 {
+		scale = 1
+	}
+	pos := max(0, 100-float64(p.subtitleBottomDp)*scale*100/height)
+	value := strconv.FormatFloat(pos, 'f', 6, 64)
+	if p.subtitlePosition == value {
+		return nil
+	}
+	if err := p.backend.set("sub-pos", value); err != nil {
+		return err
+	}
+	p.subtitlePosition = value
 	return nil
 }
+
 func (p *Player) Aspect(mode string) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -561,6 +595,7 @@ func (p *Player) Status() Status {
 	if decoder == "" || decoder == "no" {
 		decoder = "软件"
 	}
+	s.SoftwareDecode = decoder == "软件" && s.Width > 0
 	rawDrops := get("frame-drop-count")
 	s.drops = number(rawDrops)
 	s.Details = fmt.Sprintf("视频  %s %d×%d · %.1f fps · 解码 %s · 丢帧 %.0f\n", s.Codec, s.Width, s.Height, s.FPS, decoder, s.drops) + s.Details
@@ -603,6 +638,9 @@ func (p *Player) Status() Status {
 		s.QualityHeight = p.relay.selectedHeight()
 		s.FixedTracks = p.relay.local
 		s.SubtitleID = int(number(get("sid")))
+		if s.SubtitleID > 0 {
+			_ = p.syncSubtitlePosition()
+		}
 		n := min(128, int(number(get("track-list/count"))))
 		for i := 0; i < n; i++ {
 			k := fmt.Sprintf("track-list/%d/", i)

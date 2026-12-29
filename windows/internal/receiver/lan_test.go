@@ -36,7 +36,7 @@ func TestDirectListenerAdvertisesOnlyPublicReceiverMetadata(t *testing.T) {
 		if strings.Contains(text, "secretNeverPublic") || strings.Contains(text, "3719") || strings.Contains(text, "monitor") {
 			t.Fatal("private metadata on LAN")
 		}
-		if p == "/api/v1/bootstrap" && (!strings.Contains(text, "5120x2160@60") || !strings.Contains(text, "Office") || !strings.Contains(text, "IDLE")) {
+		if p == "/api/v1/bootstrap" && (!strings.Contains(text, "h265:5120x2160@60,h264:3840x2160@60") || !strings.Contains(text, "Office") || !strings.Contains(text, "IDLE")) {
 			t.Fatal(text)
 		}
 		if p != "/api/v1/bootstrap" && p != "/guide" && r.StatusCode != 404 {
@@ -107,5 +107,26 @@ func TestStandbyHUDTracksRapidToggleAndDisplayMode(t *testing.T) {
 	text := s.Tick().HUD
 	if !strings.Contains(text, "3456×1972@60Hz · 画中画") || !strings.Contains(text, "等待投屏") {
 		t.Fatal(text)
+	}
+}
+
+func TestDirectDisplayChoiceKeepsLargerScreenReachable(t *testing.T) {
+	s := receiver.New(t.TempDir(), "test")
+	defer s.Close()
+	s.SetScreens([]receiver.Screen{{ID: "primary", Width: 1920, Height: 1080, Hz: 60}, {ID: "other", Width: 5120, Height: 2880, Hz: 60}}, "primary")
+	if e := s.Configure(map[string]any{"allowDisplaySelection": true}); e != nil {
+		t.Fatal(e)
+	}
+	if e := s.Start("127.0.0.1", 0); e != nil {
+		t.Fatal(e)
+	}
+	r, e := http.Get(fmt.Sprintf("http://127.0.0.1:%d/api/v1/bootstrap", s.Status().WebPort))
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer r.Body.Close()
+	data, _ := io.ReadAll(r.Body)
+	if !strings.Contains(string(data), "h265:5120x2880@60") || !strings.Contains(string(data), `"display_px":"1920x1080@60"`) {
+		t.Fatal(string(data))
 	}
 }

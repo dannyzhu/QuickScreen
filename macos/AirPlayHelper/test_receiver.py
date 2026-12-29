@@ -39,6 +39,16 @@ class ServiceTests(unittest.TestCase):
         return kind, read(int.from_bytes(read(4), "big"))
 
     def test_screen_sender_can_read_device_info(self):
+        self.assert_display(1920, 1080, 60)
+
+    def test_new_handshakes_see_updated_resolution_on_same_port(self):
+        for w, h, fps in [(3840,2160,30), (5120,2880,60), (3440,1440,60), (1920,1080,60)]:
+            value = f"{w} {h} {fps}".encode()
+            self.service.stdin.write(b"D " + value + b"\n")
+            self.assertEqual(self.event(), (b"D", value))
+            self.assert_display(w, h, fps)
+
+    def assert_display(self, w, h, fps):
         with socket.create_connection(("127.0.0.1", self.port), timeout=3) as client:
             client.sendall(b"GET /info RTSP/1.0\r\nCSeq: 1\r\n\r\n")
             with client.makefile("rb") as stream:
@@ -47,7 +57,10 @@ class ServiceTests(unittest.TestCase):
                 info = plistlib.loads(stream.read(int(headers["Content-Length"])))
                 self.assertTrue(-144 <= info["initialVolume"] <= 0)
                 display = info["displays"][0]
-                self.assertEqual((display["width"], display["height"], display["maxFPS"]), (1920,1080,60))
+                self.assertEqual((display["width"], display["height"], display["maxFPS"]), (w,h,fps))
+                self.assertEqual((display["widthPixels"], display["heightPixels"]), (w,h))
+                self.assertAlmostEqual(display["refreshRate"], 1 / fps)
+                self.assertTrue(info["features"] & (1 << 42))
 
     def reverse(self, session):
         channel = socket.create_connection(("127.0.0.1", self.port), timeout=2)
